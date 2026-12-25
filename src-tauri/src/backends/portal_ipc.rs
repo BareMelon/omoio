@@ -52,11 +52,18 @@ pub type Slot = Option<(u16, u16)>;
 pub struct Server {
     port: u16,
     slots: usize,
+    #[cfg(unix)]
+    socket: Option<std::path::PathBuf>,
 }
 
 impl Server {
     pub fn new(port: u16, slots: usize) -> Self {
-        Self { port, slots }
+        Self { port, slots, #[cfg(unix)] socket: None }
+    }
+
+    #[cfg(unix)]
+    pub fn native(socket: std::path::PathBuf, slots: usize) -> Self {
+        Self { port: 0, slots, socket: Some(socket) }
     }
 
     #[cfg(test)]
@@ -91,6 +98,23 @@ impl Server {
     /// Microsoft's "Using SO_REUSEADDR and SO_EXCLUSIVEADDRUSE" says and
     /// answers this way; RPCS3 binds again each time a game boots.
     pub fn ask(&self, command: &str) -> Result<Vec<String>, Failed> {
+        // The text protocol has one command per connection. In particular,
+        // newlines in a native filename must never start a second command.
+        if command.contains(['\n', '\r', '\0']) || command.len() >= 4096 {
+            return Err(Failed::Refused("invalid command".into()));
+        }
+        #[cfg(unix)]
+        if let Some(path) = &self.socket {
+            use std::os::unix::net::UnixStream;
+            let mut stream = UnixStream::connect(path).map_err(|_| Failed::Unreached)?;
+            let _ = stream.set_write_timeout(Some(ANSWER_WAIT));
+            let _ = stream.set_read_timeout(Some(ANSWER_WAIT));
+            stream.write_all(format!("{command}\n").as_bytes()).map_err(|_| Failed::NoAnswer)?;
+            let _ = stream.shutdown(Shutdown::Write);
+            let mut answer = Vec::new();
+            let _ = stream.take(LONGEST_ANSWER).read_to_end(&mut answer);
+            return reply(&answer);
+        }
         let address = SocketAddr::from(([127, 0, 0, 1], self.port));
         let mut stream = TcpStream::connect_timeout(&address, CONNECT_WAIT).map_err(|_| Failed::Unreached)?;
         let _ = stream.set_write_timeout(Some(ANSWER_WAIT));

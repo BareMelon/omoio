@@ -45,6 +45,7 @@ pub mod relay;
 mod scripted;
 #[cfg(windows)]
 pub mod sound;
+#[cfg(windows)]
 mod strip;
 pub mod visitors;
 #[cfg(windows)]
@@ -570,6 +571,7 @@ pub fn starting(app: &AppHandle, game: &Game) -> Result<(), String> {
             on.seat = Some(Seated::new(&game.title_id, place));
             on.game(Now::Starting);
             drop(on);
+            #[cfg(windows)]
             strip::open(app);
             return Ok(());
         }
@@ -618,6 +620,7 @@ pub fn put_away(app: &AppHandle) {
         if let Err(err) = crate::controllers::put_back(app) {
             crate::omoio_log::line(&format!("The players from before a friend joined aren't back: {err}"));
         }
+        #[cfg(windows)]
         strip::close(app);
         visitors::tidy(app);
     }

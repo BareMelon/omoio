@@ -1,3 +1,4 @@
+import { platform } from "../platform";
 import {
   controllerView,
   forgetController,
@@ -650,7 +651,7 @@ export async function renderController(): Promise<View> {
   const checked = document.createElement("div");
   checked.className = "pad-status";
   checked.setAttribute("role", "status");
-  if ((store.get().games ?? []).some((game) => game.toy_menu)) actions.append(menuButtonCheck(checked));
+  if (platform.os === "windows" && (store.get().games ?? []).some((game) => game.toy_menu)) actions.append(menuButtonCheck(checked));
   head.append(choices, actions);
   // The library still has the game's page open when this was opened from it.
   if (game && store.get().selected === scope) {

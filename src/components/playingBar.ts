@@ -96,7 +96,12 @@ export function renderPlayingBar(playing: Playing): HTMLElement {
     store.setGameFullscreen(next);
   };
 
-  void showMenuKey(bar.querySelector<HTMLElement>("#portal-pad")!);
+  if (platform.os === "windows") {
+    void showMenuKey(bar.querySelector<HTMLElement>("#portal-pad")!);
+  } else {
+    portalButton.title = "Open saved figures in a separate window";
+    portalButton.querySelectorAll(".cap").forEach((cap) => cap.remove());
+  }
   const stopWatching = store.subscribe(({ games, playing: now, gameFullscreen }) => {
     if (now?.title_id !== playing.title_id) {
       queueMicrotask(() => stopWatching());

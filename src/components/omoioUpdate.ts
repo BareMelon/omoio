@@ -7,7 +7,11 @@ export function onUpdateChange(_listener: () => void): () => void { return () =>
 export async function restartToUpdate(): Promise<string | null> { return null; }
 export function startUpdateChecks(): void {}
 
-export const builds = `https://github.com/BareMelon/omoio/actions/workflows/${platform.os === "linux" ? "linux" : platform.os === "macos" ? "macos" : "build"}.yml`;
+export const builds = platform.os === "linux"
+  ? "https://github.com/BareMelon/omoio/actions/workflows/linux.yml"
+  : platform.os === "macos"
+    ? "https://github.com/BareMelon/omoio/actions/workflows/macos.yml"
+    : "https://github.com/BareMelon/omoio/actions";
 
 export function updateControls(): HTMLElement[] {
   const link = document.createElement("a");

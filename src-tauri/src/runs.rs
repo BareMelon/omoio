@@ -208,7 +208,7 @@ pub struct Modes {
 pub async fn game_modes(app: AppHandle, title_id: String) -> Result<Modes, String> {
     aside(move || {
         let (backend, game) = game_and_emulator(&app, &title_id)?;
-        let offered = figures::offers_portal_menu(backend.features(), game.console, &game.title)
+        let offered = cfg!(windows) && figures::offers_portal_menu(backend.features(), game.console, &game.title)
             && figures::game_from_title(&game.title).is_some();
         let _held = hold(&FILES);
         let all = all(&dir(&app)?);

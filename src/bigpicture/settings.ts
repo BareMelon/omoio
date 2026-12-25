@@ -408,7 +408,7 @@ export function settingsScreen(kit: Kit, cap: (input: string) => string, start: 
     // One button opens every toy's menu, so the row names the menus of the
     // games in the library.
     const games = store.get().games ?? [];
-    const menus = TOY_MENUS.filter(({ toy }) => games.some((game) => game.toy_menu && game.toy === toy));
+    const menus = TOY_MENUS.filter(({ toy }) => platform.os === "windows" && games.some((game) => game.toy_menu && game.toy === toy));
     if (menus.length > 0 && controllers) {
       const known = controllers;
       const current = h("span", "bp-row-value bp-caps");

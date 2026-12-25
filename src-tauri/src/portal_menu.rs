@@ -1187,6 +1187,13 @@ pub fn close_card(app: &AppHandle) {
 /// screen tao tries first, and with two scales that can be the wrong screen
 /// (`WindowBuilder`'s position, platform_impl/windows/window.rs, `init`, tao
 /// 0.35.3).
+#[cfg(unix)]
+fn cover_screen(_: &AppHandle, _: &WebviewWindow) -> Result<(), String> {
+    // The native menu has its own resizable window.
+    Ok(())
+}
+
+#[cfg(windows)]
 fn cover_screen(app: &AppHandle, menu: &WebviewWindow) -> Result<(), String> {
     let main = app.get_webview_window("main").ok_or("Omoio's window isn't there.")?;
     let monitor = main
@@ -1234,16 +1241,20 @@ fn open_page(app: &AppHandle, wanted: Page) -> Result<(), String> {
         crate::session::quiet_game(app);
         return Ok(());
     }
-    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PathBuf::from(wanted.file())))
-        .title(wanted.title())
+    let builder = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PathBuf::from(wanted.file())))
+        .title(wanted.title());
+    #[cfg(unix)]
+    let builder = builder.inner_size(1120., 720.).min_inner_size(720., 480.);
+    #[cfg(windows)]
+    let builder = builder
         .decorations(false)
         .transparent(true)
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
-        .content_protected(hidden_from_capture(app))
-        .focused(true)
+        .content_protected(hidden_from_capture(app));
+    let window = builder.focused(true)
         .visible(false)
         .build()
         .map_err(|e| e.to_string())?;

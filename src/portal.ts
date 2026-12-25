@@ -816,7 +816,7 @@ function buildTabs() {
   // a run is on.
   const modesTab: Tab = { label: "Game modes", mark: "modes", entries: [], modes: true };
   if (modes.running()) tabs.unshift(modesTab);
-  else if (game) tabs.push(modesTab);
+  else if (game && offers.length > 0) tabs.push(modesTab);
   if (searching) {
     // Everything the menu can put on, and the user's files that no character
     // stands for: one they brought goes by the name they gave it, and a
@@ -1429,7 +1429,9 @@ function renderBody(): HTMLElement {
             ? field.value.trim()
               ? "No figure found. Try fewer letters."
               : "Type a name, an element or an occasion, such as Christmas."
-            : "No saved figures yet. Choose a character under its element and it is saved here."
+            : offers.length === 0
+              ? "No saved figures yet. Import your figure files in Omoio first."
+              : "No saved figures yet. Choose a character under its element and it is saved here."
       )
     );
     return body;

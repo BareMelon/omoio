@@ -1,3 +1,4 @@
+import { platform } from "../platform";
 import { getFirmwareVersion, launchGame, launchWarning, type Game } from "../api";
 import { picturesAnswered, picturesToOffer, readOnPage } from "./figureRead";
 import { firmwareActions } from "./firmware";
@@ -138,7 +139,7 @@ export function startsWith(
     play.disabled = true;
     closeToyGuide();
     const toy = game.toy ?? "skylanders";
-    if (game.toy_menu && (await toyGuideDue(toy))) {
+    if (platform.os === "windows" && game.toy_menu && (await toyGuideDue(toy))) {
       showStarting(play);
       return openToyGuide(toy, () => void pressed());
     }

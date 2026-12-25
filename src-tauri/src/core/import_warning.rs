@@ -207,14 +207,17 @@ pub fn warning(game: &Imported, lists: &[List]) -> Option<Warning> {
 pub fn warning_for_host(game: &Imported, lists: &[List]) -> Option<Warning> {
     let mut result = warning(game, lists)?;
     if cfg!(unix) {
-        result.portal = native_portal_note(&game.title).unwrap_or_default();
+        result.portal = native_portal_note(game.console, &game.title).unwrap_or_default();
         result.better = rated(game, lists).unwrap_or_default().1.replace(", and the portal menu works in it", "");
         if !result.problem.is_empty() { result.better.clear(); }
     }
     Some(result)
 }
 
-pub fn native_portal_note(title: &str) -> Option<String> {
+pub fn native_portal_note(console: Console, title: &str) -> Option<String> {
+    if console == Console::Ps3 && has_portal_menu(console, title) {
+        return Some("Import existing figures, then click Portal menu in Omoio while playing. Use RPCS3's Skylanders Manager to create figures.".into());
+    }
     figures::is_skylanders(title).then(|| "Omoio's automated portal menu is available on Windows. On Linux and macOS, use the emulator's own Skylanders portal tools to load figures.".into())
 }
 

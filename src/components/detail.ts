@@ -1,3 +1,4 @@
+import { platform } from "../platform";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import {
@@ -479,7 +480,7 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
   // The button that opens the toy's menu over the game, the portal menu over
   // a Skylanders game, shown only for a game the menu works in. One button
   // opens every toy's menu, so each game's page sets the same one.
-  if (game.toy_menu && game.set_up) {
+  if (platform.os === "windows" && game.toy_menu && game.set_up) {
     card.classList.remove("gone");
     body.querySelector("#detail-menu")!.classList.remove("gone");
     body.querySelector<HTMLElement>("#detail-portal-pick")!.textContent = menu.pick;
@@ -509,7 +510,7 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
 
   // Runs with Skylanders drawn for the player, played from the portal menu.
   // Picking one starts the game like Play, and the menu opens at it.
-  if (game.portal_menu && game.set_up && game.available) {
+  if (platform.os === "windows" && game.portal_menu && game.set_up && game.available) {
     const modes = body.querySelector<HTMLButtonElement>("#detail-modes")!;
     void gameModes(game.title_id)
       .then(({ offered, on }) => {

@@ -814,7 +814,7 @@ fn entry_with(app: &AppHandle, game: Game, played: crate::core::playtime::Played
         features,
         portal_menu,
         portal_note: if cfg!(unix) {
-            import_warning::native_portal_note(&game.title)
+            import_warning::native_portal_note(game.console, &game.title)
         } else if own_portal {
             Some(crate::own_portal::NOTE.to_string())
         } else {
@@ -824,7 +824,7 @@ fn entry_with(app: &AppHandle, game: Game, played: crate::core::playtime::Played
         toy: crate::core::toys::toy_of(game.console, &game.title_id, &game.title),
         toy_menu: !own_portal && crate::core::toys::offers_menu(features, game.console, &game.title_id, &game.title),
         toy_note: crate::core::toys::page_note(game.console, &game.title_id, &game.title),
-        figure_pictures: crate::figure_pictures::offered(features, game.console, &game.title_id, &game.title),
+        figure_pictures: cfg!(windows) && crate::figure_pictures::offered(features, game.console, &game.title_id, &game.title),
         tested: crate::core::tested::played(game.console, &game.title),
         friend: cfg!(windows).then(|| crate::core::coop::shown::with_friend(game.console, &game.title, portal_menu)).flatten(),
         game,
@@ -3081,7 +3081,7 @@ pub fn pads_held(app: AppHandle, window: tauri::Window) -> Vec<&'static str> {
     let mut ours = vec![std::process::id()];
     ours.extend(app.state::<Session>().pid());
     let focused = if cfg!(windows) { crate::backends::rpcs3::overlay::front_belongs_to(&ours) } else {
-        app.get_webview_window("main").is_some_and(|w| w.is_focused().unwrap_or(false))
+        window.is_focused().unwrap_or(false)
     };
     if !focused {
         return Vec::new();
@@ -3110,6 +3110,11 @@ pub async fn figure_characters(app: AppHandle) -> Result<Vec<crate::core::figure
     let game = crate::core::figures::game_from_title(&playing.title);
     let handle = app.clone();
     let asked = std::time::Instant::now();
+    // The native RPCS3 socket accepts saved files, with no figure maker.
+    #[cfg(unix)]
+    if playing.console == crate::core::console::Console::Ps3 {
+        return Ok(Vec::new());
+    }
     let characters = tauri::async_runtime::spawn_blocking(move || {
         crate::portal_menu::characters(&handle, backend, playing.console, game, pid)
     })
@@ -3670,7 +3675,10 @@ mod tests {
         for (_, page) in pages().iter().filter(|(_, page)| page.contains("openUrl(")) {
             links.extend(page.split('"').filter(|text| text.starts_with("https://")).map(str::to_string));
         }
-        assert!(links.iter().any(|link| link.ends_with("/omoio/releases")), "the pages were read: {links:?}");
+        for workflow in ["linux.yml", "macos.yml"] {
+            let build = format!("https://github.com/BareMelon/omoio/actions/workflows/{workflow}");
+            assert!(links.contains(&build), "missing {build}: {links:?}");
+        }
         for link in links {
             assert!(opens(&link), "{link}");
         }

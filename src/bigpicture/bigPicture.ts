@@ -1,3 +1,4 @@
+import { platform } from "../platform";
 import { sizeText } from "../sizeText";
 import "../styles/bigpicture.css";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -429,7 +430,7 @@ function start(game: Game, launch?: () => Promise<void>): Promise<void> {
 /// A game with part of it gone, or that nobody can answer, says so first and
 /// starts only if asked to.
 async function askThenBegin(game: Game, launch?: () => Promise<void>): Promise<void> {
-  if (game.toy_menu && (await toyGuideDue(game.toy ?? "skylanders"))) {
+  if (platform.os === "windows" && game.toy_menu && (await toyGuideDue(game.toy ?? "skylanders"))) {
     return showToyGuide(game, () => void start(game, launch));
   }
   if (await picturesToOffer(game)) {
@@ -1347,7 +1348,7 @@ function gamePage(titleId: string, section: Section): Screen {
         button.textContent = label;
         extras.append(button);
       }
-      if (game.toy_menu && playable(game) && !running) {
+      if (platform.os === "windows" && game.toy_menu && playable(game) && !running) {
         const guide = navButton("bp-btn", "game:toy-guide", () => void showToyGuide(game, () => void play(game)));
         guide.dataset.game = titleId;
         guide.textContent = "How to play without the toys";
@@ -1371,7 +1372,7 @@ function gamePage(titleId: string, section: Section): Screen {
         extras.append(button);
       }
 
-      if (game.portal_menu && playable(game)) {
+      if (platform.os === "windows" && game.portal_menu && playable(game)) {
         const button = navButton("bp-btn", "game:modes", () => void openModes(game));
         button.dataset.game = titleId;
         button.textContent = "Game modes";
@@ -1394,7 +1395,7 @@ function gamePage(titleId: string, section: Section): Screen {
       const menuNote = game.portal_note ?? game.toy_note;
       if (menuNote) notes.append(h("p", "bp-page-note", menuNote));
       if (game.figures_note) notes.append(h("p", "bp-page-note", game.figures_note));
-      if (game.toy_menu && game.figure_pictures && playable(game)) {
+      if (platform.os === "windows" && game.toy_menu && game.figure_pictures && playable(game)) {
         const button = navButton("bp-btn gone", "game:pictures", () =>
           void (figureRead(titleId).running ? stopFigurePictures() : readPictures(game))
         );

@@ -20,7 +20,8 @@ Install new launcher builds manually to keep using this fork.
 Games open in a separate window. Joining a friend's game is experimental
 and depends on WebRTC support in the system webview. Hosting, the automatic
 portal overlay, modes that need that overlay and the picture extractor
-still rely on Windows components. Use the emulator's own portal tools.
+still rely on Windows components. Use **Portal menu** for saved PS3 figures
+or use the emulator's own portal tools.
 On Linux, Dolphin requires Flatpak and X11 or XWayland.
 
 ## Upstream Windows guide

@@ -15,6 +15,7 @@
 //! which `Load` calls at line 1284), and stops the server with the game
 //! (`g_fxo->reset()`, lines 494 and 4230).
 
+#[cfg(any(windows, test))]
 use crate::backends::portal_ipc::free_port;
 pub use crate::backends::portal_ipc::{Failed, Server, Slot};
 use std::path::Path;
@@ -35,12 +36,21 @@ const SLOTS: usize = 8;
 /// held for a game that has no portal. RPCS3's own port is used unless
 /// another program has it, when Windows picks a free one (`free_port`).
 pub fn get_ready(config: &Path, on: bool) -> std::io::Result<()> {
+    #[cfg(unix)]
+    PORT.store(DEFAULT_PORT, Ordering::Relaxed);
     let file = config.join("sky_ipc.yml");
     if !on && !file.exists() {
         // Off is RPCS3's default (`SkylanderPortalIPC_config.h` line 7).
         return Ok(());
     }
+    #[cfg(windows)]
     let port = if on { free_port(DEFAULT_PORT) } else { DEFAULT_PORT };
+    // A non-default PINE slot keeps the fork apart from another RPCS3.
+    #[cfg(unix)]
+    let port = if on {
+        let own = 30000 + (std::process::id() % 30000) as u16;
+        (own..=u16::MAX).find(|&n| !socket_path(n).exists()).ok_or(std::io::ErrorKind::AddrInUse)?
+    } else { DEFAULT_PORT };
     let text = config_text(on, port);
     if std::fs::read_to_string(&file).ok().as_deref() != Some(text.as_str()) {
         crate::core::files::replace(&file, text)?;
@@ -57,7 +67,81 @@ fn config_text(on: bool, port: u16) -> String {
 
 /// The server of the RPCS3 now running.
 pub fn ours() -> Server {
-    Server::new(PORT.load(Ordering::Relaxed), SLOTS)
+    let port = PORT.load(Ordering::Relaxed);
+    #[cfg(windows)]
+    { Server::new(port, SLOTS) }
+    #[cfg(unix)]
+    { Server::native(socket_path(port), SLOTS) }
+}
+
+// RPCS3's 3rdparty/pine/pine_server.h::get_socket_path uses a Unix
+// domain socket, named with the slot suffix except on the default port.
+#[cfg(unix)]
+fn socket_path(port: u16) -> std::path::PathBuf {
+    let env = if cfg!(target_os = "macos") { "TMPDIR" } else { "XDG_RUNTIME_DIR" };
+    let dir = std::path::PathBuf::from(std::env::var_os(env).unwrap_or_else(|| "/tmp".into()));
+    let name = "rpcs3.skylanders.sock";
+    if port == DEFAULT_PORT { dir.join(name) } else { dir.join(format!("{name}.{port}")) }
+}
+
+#[cfg(unix)]
+pub(super) mod native {
+    use super::*;
+    use crate::core::figures;
+
+    fn current() -> Result<Server, String> {
+        let port = PORT.load(Ordering::Relaxed);
+        if port == DEFAULT_PORT {
+            return Err("The portal is off for this game.".into());
+        }
+        Ok(Server::native(socket_path(port), SLOTS))
+    }
+
+    fn problem(error: Failed) -> String {
+        match error {
+            Failed::Refused(why) => format!("RPCS3 declined the figure: {why}"),
+            _ => "Can't reach the RPCS3 portal. Wait for the game to start or use RPCS3's Skylanders Manager.".into(),
+        }
+    }
+
+    fn names(slots: Vec<Slot>) -> Vec<String> {
+        slots.into_iter().map(|slot| {
+            let Some((id, variant)) = slot else { return String::new() };
+            figures::unlisted_name(id, variant).unwrap_or_else(|| format!("Figure {id} ({variant})"))
+        }).collect()
+    }
+
+    pub fn figures() -> Result<Vec<String>, String> {
+        current()?.status().map(names).map_err(problem)
+    }
+
+    pub fn load(slot: usize, file: &Path) -> Result<Vec<String>, String> {
+        if slot >= SLOTS || !file.is_absolute() || !file.is_file() {
+            return Err("Choose an existing figure file and a slot on the portal.".into());
+        }
+        let path = file.to_str().ok_or("The figure path must be valid UTF-8.")?;
+        let server = current()?;
+        match server.load(slot, path) {
+            Ok(_) => {}
+            Err(Failed::Refused(why)) if why == "no free slot" => {
+                server.remove(slot).map_err(problem)?;
+                server.load(slot, path).map_err(problem)?;
+            }
+            Err(error) => return Err(problem(error)),
+        }
+        server.status().map(names).map_err(problem)
+    }
+
+    pub fn clear(slot: usize) -> Result<Vec<String>, String> {
+        if slot >= SLOTS { return Err("Choose a slot on the portal.".into()); }
+        let server = current()?;
+        match server.remove(slot) {
+            Ok(()) => {}
+            Err(Failed::Refused(why)) if why == "slot empty" => {}
+            Err(error) => return Err(problem(error)),
+        }
+        server.status().map(names).map_err(problem)
+    }
 }
 
 #[cfg(test)]
@@ -69,6 +153,31 @@ mod tests {
 
     const STATUS: &str = "slot0 loaded 16 0\nslot1 empty\nslot2 loaded 212 12302\nslot3 empty\n\
                           slot4 empty\nslot5 empty\nslot6 empty\nslot7 loaded 680 20996\nok\n";
+
+    #[cfg(unix)]
+    #[test]
+    fn native_portal_uses_the_pine_socket_and_handles_paths_with_spaces() {
+        use std::os::unix::net::UnixListener;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("sky.sock");
+        let socket = UnixListener::bind(&path).unwrap();
+        let server = Server::native(path, SLOTS);
+        let task = std::thread::spawn(move || {
+            for (request, answer) in [("load 0 /my files/test.sky", "ok 0\n"), ("status", STATUS), ("remove 0", "ok\n")] {
+                let (mut client, _) = socket.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&client).read_line(&mut line).unwrap();
+                assert_eq!(line.trim_end(), request);
+                client.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        assert!(server.load(0, "/abc\nxyz").is_err());
+        assert_eq!(server.load(0, "/my files/test.sky"), Ok(0));
+        assert_eq!(server.status().unwrap()[0], Some((16, 0)));
+        server.remove(0).unwrap();
+        task.join().unwrap();
+        assert!(socket_path(31003).ends_with("rpcs3.skylanders.sock.31003"));
+    }
 
     #[test]
     fn the_file_turns_the_server_on_as_rpcs3_writes_it() {

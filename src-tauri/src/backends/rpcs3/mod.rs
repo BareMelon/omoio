@@ -574,7 +574,7 @@ impl super::EmulatorBackend for Rpcs3 {
             saves: true,
             language: true,
             compatibility: true,
-            portal: cfg!(windows),
+            portal: true,
             // Omoio switches RPCS3's background input off before each game.
             quiet_behind: cfg!(windows),
             // RPCS3's keyboard handler puts the mouse moving on a stick
@@ -612,8 +612,9 @@ impl super::EmulatorBackend for Rpcs3 {
             crate::core::figures::is_skylanders(&game.title) && !crate::own_portal::picked(app, &game.title_id);
         if exe_path(app)?.exists() {
             let config = config_dir(app)?;
-            #[cfg(windows)]
-            let _ = portal_ipc::get_ready(&config, skylanders);
+            if let Err(why) = portal_ipc::get_ready(&config, skylanders) {
+                crate::omoio_log::line(&format!("RPCS3 portal unavailable: {why}"));
+            }
             crate::fps_counter::prepare(app, &config.join("config.yml"), &fps::COUNTER);
         }
         #[cfg(windows)]
@@ -624,6 +625,21 @@ impl super::EmulatorBackend for Rpcs3 {
             }
         }
         Ok(())
+    }
+
+    #[cfg(unix)]
+    fn portal_figures(&self, _pid: u32) -> Result<Vec<String>, String> {
+        portal_ipc::native::figures()
+    }
+
+    #[cfg(unix)]
+    fn portal_load(&self, _pid: u32, slot: usize, figure: &Path) -> Result<Vec<String>, String> {
+        portal_ipc::native::load(slot, figure)
+    }
+
+    #[cfg(unix)]
+    fn portal_clear(&self, _pid: u32, slot: usize) -> Result<Vec<String>, String> {
+        portal_ipc::native::clear(slot)
     }
 
     #[cfg(windows)]

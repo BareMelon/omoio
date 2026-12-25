@@ -48,6 +48,9 @@ Portal** menu. Its main window stays available for Skylanders games.
 - Joining a friend's game is experimental. It requires WebRTC and certificate
   support in the system webview. Input comes from SDL or the focused guest
   window. Use Tab or Insert to open the guest menu.
+- In a supported PS3 Skylanders game, click **Portal menu** in the running
+  game bar. The separate window uses RPCS3's local socket to load and remove
+  imported files. Use RPCS3's Skylanders Manager to create new figures.
 - Hosting uses Windows capture and virtual-controller APIs. The automatic
   in-game portal and its game modes also depend on Windows. The emulator's
   own portal tools remain available.
