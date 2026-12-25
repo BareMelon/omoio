@@ -74,7 +74,19 @@ jobs:
       - name: Build Debian package and AppImage
         env:
           NO_STRIP: true
-        run: npx tauri build
+        run: |
+          set -o pipefail
+          # Tauri downloads AppImage helpers after compiling the application.
+          # Retry a transient download failure, but surface build errors at once.
+          for attempt in 1 2 3; do
+            if npx tauri build 2>&1 | tee "$RUNNER_TEMP/omoio-bundle.log"; then
+              break
+            fi
+            if [ "$attempt" -eq 3 ] || ! grep -Eq 'failed to bundle project: .*http status: 5[0-9]{2}' "$RUNNER_TEMP/omoio-bundle.log"; then
+              exit 1
+            fi
+            sleep "$((attempt * 15))"
+          done
       - name: Native desktop smoke test
         run: |
           set +e
