@@ -2,7 +2,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import "./styles/tokens.css";
 import "./styles/elements.css";
 import "./styles/visit.css";
-import { visitAnswer, visitAskTurn, visitDuel, visitGiveBack, visitHeard, visitKey, visitLeave, visitLine, visitOpen, visitPictures, type PadFamily } from "./api";
+import { visitAnswer, visitAskTurn, visitDuel, visitGiveBack, visitHeard, visitKey, visitLeave, visitLine, visitInput, visitOpen, visitPictures, type PadFamily } from "./api";
 import { MARK } from "./components/icons";
 import { capFace } from "./components/padArt";
 import { nameOf } from "./components/padNames";
@@ -443,6 +443,59 @@ function readCard() {
   held = down;
 }
 
+// Only this WebKit window handles guest input. Keep the emulator mapping
+// and analog conversion in the same Rust code as the Windows guest.
+function readLocalControls() {
+  const keys = new Set<string>();
+  let buttons = 0;
+  let dx = 0;
+  let dy = 0;
+  let scheduled = false;
+  function send(wheel = 0) {
+    if (family === "keyboard" && !visit.ended) {
+      void visitInput([...keys], buttons, Math.round(dx), Math.round(dy), wheel).catch(() => {});
+    }
+    dx = dy = 0;
+  }
+  window.addEventListener("keydown", (event) => {
+    if (event.altKey || event.metaKey || event.repeat) return;
+    if (event.code === "Tab" || event.code === "Insert") {
+      if (card) closeCard();
+      else if (!visit.ended) openCard();
+      return;
+    }
+    if (card || family !== "keyboard") return;
+    keys.add(event.code);
+    send();
+  });
+  window.addEventListener("keyup", (event) => {
+    if (keys.delete(event.code)) send();
+  });
+  window.addEventListener("blur", () => {
+    keys.clear();
+    buttons = 0;
+    send();
+  });
+  window.addEventListener("pointermove", (event) => {
+    if (card || family !== "keyboard") return;
+    dx += event.movementX || 0;
+    dy += event.movementY || 0;
+    if (!scheduled) {
+      scheduled = true;
+      requestAnimationFrame(() => { scheduled = false; send(); });
+    }
+  });
+  for (const name of ["pointerdown", "pointerup"] as const) {
+    window.addEventListener(name, (event) => {
+      buttons = card ? 0 : event.buttons;
+      send();
+    });
+  }
+  window.addEventListener("wheel", (event) => {
+    if (!card) send(Math.sign(event.deltaY));
+  });
+}
+
 const KEYS: Record<string, string> = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Enter: "South", Escape: "East" };
 
 document.addEventListener("keydown", (event) => {
@@ -506,6 +559,9 @@ window.setInterval(async () => {
 drawBar();
 draw();
 visitOpen(told)
-  .then(() => line.fingerprint)
+  .then((native) => {
+    if (native) readLocalControls();
+    return line.fingerprint;
+  })
   .then(visitKey)
   .catch(() => end("broken"));

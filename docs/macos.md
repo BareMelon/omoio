@@ -20,7 +20,7 @@ notarization. If Gatekeeper blocks the app, macOS may offer **Open Anyway** in
 System Settings > Privacy & Security after the first attempt. Only approve the
 fork build you intended to download.
 
-On first start, select RPCS3, Cemu and/or Dolphin. Omoio downloads the official Mac
+On first start, select RPCS3, Cemu, Dolphin or Azahar. Omoio downloads the official Mac
 application bundles, verifies SHA-256 before extraction, and installs them into
 its own data directory. RPCS3 is native to the selected architecture. Cemu 2.6
 ships an Intel executable and needs Apple's **Rosetta** on Apple Silicon;
@@ -37,6 +37,21 @@ profiles, compatibility entries and bundled patches/graphics mods are integrated
 For Skylanders, use Dolphin's own **Tools > Emulated USB Devices > Skylanders
 Portal** menu. Its main window stays available for Skylanders games.
 
+## Omoio 0.5.0
+
+- Import supported, decrypted 3DS dumps for [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1).
+  Omoio checks the download against its pinned SHA-256 digest and keeps saves
+  and settings outside the replaceable program directory.
+- The library tracks play time, reads PS3 trophies and can restore earlier
+  saves. When updating RPCS3, Omoio keeps up to two eligible older builds,
+  at least a week apart. Rolling back replaces only the program.
+- Joining a friend's game is experimental. It requires WebRTC and certificate
+  support in the system webview. Input comes from SDL or the focused guest
+  window. Use Tab or Insert to open the guest menu.
+- Hosting uses Windows capture and virtual-controller APIs. The automatic
+  in-game portal and its game modes also depend on Windows. The emulator's
+  own portal tools remain available.
+
 ## Features and limits
 
 - Game imports, library management, compatibility lists, community packs, game
@@ -44,8 +59,8 @@ Portal** menu. Its main window stays available for Skylanders games.
   existing backends with Mac-specific paths.
 - Games run in separate emulator windows. Starting from Big Picture or enabling
   start-in-fullscreen requests the emulator's own fullscreen mode. Stop asks
-  Dolphin's exact running application to quit first, allowing it to flush saves;
-  a process group is ended if it fails to quit. Omoio records the session log.
+  Dolphin or Azahar to quit first so it can flush saves.
+  A process group is ended if it fails to quit. Omoio records the session log.
 - Controller discovery and mappings use SDL names and GUIDs. SDL is compiled
   into the Mac app, so users do not need Homebrew or a separate SDL install.
   Physical USB/Bluetooth controllers still need testing on your Mac.
@@ -66,6 +81,8 @@ Omoio's data root is `~/Library/Application Support/Omoio`:
 | --- | --- |
 | RPCS3 application | `rpcs3/RPCS3.app` |
 | RPCS3 firmware, virtual disk, settings and saves | `rpcs3/home/Library/Application Support/rpcs3` |
+| Azahar application | `azahar/Azahar.app` |
+| Azahar settings, logs and saves | `azahar/user` |
 | RPCS3 cache and log | `rpcs3/home/Library/Caches/rpcs3` |
 | Cemu application | `cemu/Cemu.app` |
 | Cemu settings, keys, saves, packs and log | `cemu/home/Library/Application Support/Cemu` |
@@ -102,7 +119,7 @@ Packages appear under `src-tauri/target/release/bundle/macos` and `bundle/dmg`.
 ## Verification scope
 
 The Mac workflow runs Rust tests on Intel and Apple Silicon, exercises Omoio's
-real emulator installers, checks Cemu startup and its private data location,
+real emulator installers, verifies Azahar and its user directory, checks Cemu startup and its private data location,
 builds application and disk-image packages, verifies the app signature, and
 checks packaged desktop startup. The official RPCS3 executable version command
 is exercised on Apple Silicon.

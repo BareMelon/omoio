@@ -268,7 +268,7 @@ async function aboutPage(): Promise<HTMLElement[]> {
   omoio.right.append(value(version), ...updateControls());
 
   const news = row("What's new", "In this version, and in every one before it.");
-  news.right.append(button("All releases", openReleases), button("See what's new", openWhatsNew));
+  news.right.append(button("Fork builds", openReleases), button("See what's new", openWhatsNew));
 
   const icons = row("Icons", "The icons are Lucide's, used under the ISC licence.");
   const licence = document.createElement("pre");

@@ -740,7 +740,7 @@ pub fn visit_in_front(app: &AppHandle) -> bool {
     #[cfg(windows)]
     { visiting(app).is_some_and(|visiting| crate::backends::rpcs3::overlay::front() == visiting.window) }
     #[cfg(unix)]
-    { visiting(app).is_some() && app.get_webview_window(VISIT).is_some_and(|w| w.is_focused().unwrap_or(false)) }
+    { visiting(app).is_some() && crate::platform::focus::visit() }
 }
 
 /// Opens the card in the friend's window, or closes it.

@@ -241,12 +241,19 @@ pub async fn coop_remove(app: AppHandle) -> Result<(), String> {
 
 /// The page is up and hears from Omoio through `to_page` from now on.
 #[tauri::command]
-pub async fn visit_open(app: AppHandle, to_page: Channel<ToPage>) -> Result<(), String> {
+pub async fn visit_open(app: AppHandle, to_page: Channel<ToPage>) -> Result<bool, String> {
     aside(move || {
         page_opened(&app, to_page);
-        Ok(())
+        Ok(cfg!(unix))
     })
     .await
+}
+
+/// Native WebKit sends the guest player's in-window controls here.
+#[cfg(unix)]
+#[tauri::command]
+pub fn visit_input(keys: Vec<String>, buttons: u8, dx: i32, dy: i32, wheel: i32) {
+    crate::raw_input::update(keys, buttons, dx, dy, wheel);
 }
 
 /// The fingerprint of the certificate the page made.

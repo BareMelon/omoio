@@ -3,6 +3,35 @@
 use super::*;
 use sdl2::controller::{Axis, Button, GameController};
 
+// SDL's Y axis points down. Omoio uses positive Y for up, as on XInput.
+fn analog(axis: impl Fn(Axis) -> i16) -> Pushed {
+    let fraction = |a| (f32::from(axis(a)) / f32::from(i16::MAX)).max(-1.0);
+    Pushed {
+        sticks: [
+            fraction(Axis::LeftX),
+            -fraction(Axis::LeftY),
+            fraction(Axis::RightX),
+            -fraction(Axis::RightY),
+        ],
+        triggers: [
+            fraction(Axis::TriggerLeft).max(0.0),
+            fraction(Axis::TriggerRight).max(0.0),
+        ],
+    }
+}
+
+#[test]
+fn sdl_delivers_full_analog_range_to_a_friends_game() {
+    let input = analog(|axis| match axis {
+        Axis::LeftX | Axis::RightY | Axis::TriggerLeft => i16::MIN,
+        Axis::TriggerRight => i16::MAX / 2,
+        _ => i16::MAX,
+    });
+    assert_eq!(input.sticks, [-1.0, -1.0, 1.0, 1.0]);
+    assert_eq!(input.triggers[0], 0.0);
+    assert!((input.triggers[1] - 0.5).abs() < 0.001);
+}
+
 fn held(controller: &GameController, by_label: bool) -> Vec<&'static str> {
     let buttons = [
         (Button::A, if by_label { "East" } else { "South" }),
@@ -48,7 +77,9 @@ fn held(controller: &GameController, by_label: bool) -> Vec<&'static str> {
 }
 
 static LOW: Mutex<Vec<String>> = Mutex::new(Vec::new());
-pub(super) fn low_batteries() -> Vec<String> { LOW.lock().unwrap().clone() }
+pub(super) fn low_batteries() -> Vec<String> {
+    LOW.lock().unwrap().clone()
+}
 
 pub(super) fn watch() {
     static STARTED: OnceLock<()> = OnceLock::new();
@@ -94,8 +125,7 @@ pub(super) fn watch() {
                         continue;
                     }
                     // SDL only reads its own device list; a negative id means it disappeared.
-                    let instance =
-                        unsafe { sdl2::sys::SDL_JoystickGetDeviceInstanceID(index as i32) };
+                    let instance = unsafe { sdl2::sys::SDL_JoystickGetDeviceInstanceID(index as i32) };
                     if instance < 0 {
                         continue;
                     }
@@ -142,6 +172,7 @@ pub(super) fn watch() {
                         xbox_like: false,
                         hid_only: false,
                         held: held(controller, by_label),
+                        pushed: analog(|axis| controller.axis(axis)),
                         cemu: crate::backends::cemu::sdl::Found { uuid, by_label },
                     });
                 }

@@ -26,7 +26,7 @@ pub mod packs;
 #[cfg(windows)]
 pub mod portal;
 #[cfg(unix)]
-mod native;
+pub(super) mod native;
 pub mod release;
 pub mod saves;
 pub mod settings;
@@ -807,10 +807,8 @@ impl super::EmulatorBackend for Dolphin {
         let child = command.spawn().map_err(|e| e.to_string())?;
         // Before `child` is dropped as this returns, which closes the
         // handle the spawn gave it.
-        let launched = crate::process_watch::Launched::from_child(&child);
+        let launched = crate::process_watch::Launched::track(child);
         crate::dsu::follow(launched.pid);
-        #[cfg(unix)]
-        crate::platform::track(child);
         #[cfg(windows)]
         match toy {
             Some(Toy::Skylanders) => portal::prepare(launched.pid),

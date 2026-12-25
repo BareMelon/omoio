@@ -12,10 +12,23 @@
 //! passes over a setting it doesn't know (Utilities/Config.cpp line 507,
 //! RPCS3/rpcs3 7172747, read 22 December 2026).
 
+#[cfg(windows)]
 use crate::archive::safe_join;
 use crate::core::versions::is_newer_release;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
+
+#[cfg(windows)]
+const PROGRAM: &str = "rpcs3.exe";
+#[cfg(target_os = "linux")]
+const PROGRAM: &str = "AppDir/AppRun";
+#[cfg(target_os = "macos")]
+const PROGRAM: &str = "RPCS3.app/Contents/MacOS/rpcs3";
+
+#[cfg(target_os = "linux")]
+const BUNDLE: &str = "AppDir";
+#[cfg(target_os = "macos")]
+const BUNDLE: &str = "RPCS3.app";
 
 /// The first build with the portal server (rpcs3/portal_ipc.rs). Omoio never
 /// goes back past it, since older builds fill the portal much slower.
@@ -35,7 +48,8 @@ fn stamp(install: &Path, version: &str) -> PathBuf {
 
 /// Whether a build such as "0.0.43-20565-eee3f0f7" is new enough to keep.
 fn new_enough(version: &str) -> bool {
-    version.split('-').nth(1).and_then(|build| build.parse::<u32>().ok()).is_some_and(|build| build >= PORTAL_SERVER)
+    version.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'-'))
+        && version.split('-').nth(1).and_then(|build| build.parse::<u32>().ok()).is_some_and(|build| build >= PORTAL_SERVER)
 }
 
 /// Every build kept and when, the latest kept first.
@@ -86,6 +100,7 @@ pub fn keep(install: &Path, version: &str, names: &[String]) -> std::io::Result<
 }
 
 /// Copies each of `names` that is a file in `from` to the same place in `to`.
+#[cfg(windows)]
 fn copy_files(from: &Path, to: &Path, names: &[String]) -> std::io::Result<()> {
     std::fs::create_dir_all(to)?;
     for name in names {
@@ -109,7 +124,7 @@ pub fn before(install: &Path, installed: &str) -> Vec<String> {
         .into_iter()
         .map(|(version, _)| version)
         .filter(|version| {
-            is_newer_release(installed, version) && folder(install).join(version).join("files").join("rpcs3.exe").is_file()
+            is_newer_release(installed, version) && folder(install).join(version).join("files").join(PROGRAM).is_file()
         })
         .collect();
     found.sort_by(|a, b| is_newer_release(b, a).cmp(&is_newer_release(a, b)));
@@ -119,6 +134,7 @@ pub fn before(install: &Path, installed: &str) -> Vec<String> {
 /// Puts `version`, one of `before`, back over the build installed. It stays
 /// kept, as the latest one: it is the build known to work, so the next
 /// updates must not be what takes it away.
+#[cfg(windows)]
 pub fn restore(install: &Path, version: &str) -> std::io::Result<()> {
     let files = folder(install).join(version).join("files");
     let mut names = Vec::new();
@@ -137,6 +153,51 @@ pub fn restore(install: &Path, version: &str) -> std::io::Result<()> {
     std::fs::write(stamp(install, version), "")
 }
 
+// Only the application belongs in a snapshot. Preserve the AppImage's
+// symlinks and the signed Mac bundle, never the private home or game data.
+#[cfg(unix)]
+fn copy_files(from: &Path, to: &Path, _names: &[String]) -> std::io::Result<()> {
+    std::fs::create_dir_all(to)?;
+    let source = from.join(BUNDLE);
+    if !source.symlink_metadata()?.is_dir() || !from.join(PROGRAM).is_file() {
+        return Err(std::io::Error::other("Incomplete RPCS3 application"));
+    }
+    let status = std::process::Command::new("/bin/cp")
+        .arg("-a").arg(source).arg(to.join(BUNDLE)).status()?;
+    if !status.success() || !to.join(PROGRAM).is_file() {
+        return Err(std::io::Error::other("Could not copy the RPCS3 application"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+pub fn keep_native(install: &Path, version: Option<String>) {
+    if let Some(version) = version {
+        if let Err(why) = keep(install, &version, &[]) {
+            crate::omoio_log::line(&format!("RPCS3: couldn't keep {version} to go back to: {why}"));
+        }
+    }
+}
+
+#[cfg(unix)]
+pub fn restore(install: &Path, version: &str) -> std::io::Result<()> {
+    let files = folder(install).join(version).join("files");
+    let stage = tempfile::tempdir_in(install)?;
+    copy_files(&files, stage.path(), &[])?;
+    let current = install.join(BUNDLE);
+    let old = install.join("before-restore");
+    if old.try_exists()? {
+        return Err(std::io::Error::other("Previous RPCS3 restore was interrupted"));
+    }
+    std::fs::rename(&current, &old)?;
+    if let Err(error) = std::fs::rename(stage.path().join(BUNDLE), &current) {
+        std::fs::rename(&old, &current)?;
+        return Err(error);
+    }
+    let _ = std::fs::remove_dir_all(old);
+    std::fs::write(stamp(install, version), "")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -151,7 +212,8 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("qt6")).unwrap();
         std::fs::create_dir_all(dir.join("config")).unwrap();
-        std::fs::write(dir.join("rpcs3.exe"), b"old").unwrap();
+        std::fs::create_dir_all(dir.join(PROGRAM).parent().unwrap()).unwrap();
+        std::fs::write(dir.join(PROGRAM), b"old").unwrap();
         std::fs::write(dir.join("qt6").join("qwindows.dll"), b"old").unwrap();
         std::fs::write(dir.join("config").join("config.yml"), b"mine").unwrap();
         dir
@@ -162,7 +224,7 @@ mod tests {
     }
 
     fn exe() -> Vec<String> {
-        vec!["rpcs3.exe".to_string()]
+        vec![PROGRAM.to_string()]
     }
 
     fn kept_days_ago(dir: &Path, version: &str, days: u64) {
@@ -177,12 +239,15 @@ mod tests {
         keep(&dir, A, &names).unwrap();
         assert_eq!(before(&dir, B), [A]);
 
-        for name in ["rpcs3.exe", "qt6/qwindows.dll", "new.dll", "config/config.yml"] {
+        for name in [PROGRAM, "qt6/qwindows.dll", "new.dll", "config/config.yml"] {
             std::fs::write(dir.join(name), b"new").unwrap();
         }
         restore(&dir, A).unwrap();
-        assert_eq!(read(&dir, "rpcs3.exe"), "old");
+        assert_eq!(read(&dir, PROGRAM), "old");
+        #[cfg(windows)]
         assert_eq!(read(&dir, "qt6/qwindows.dll"), "old");
+        #[cfg(unix)]
+        assert_eq!(read(&dir, "qt6/qwindows.dll"), "new");
         assert_eq!(read(&dir, "config/config.yml"), "new", "the player's own files stay");
         assert!(before(&dir, A).is_empty(), "nothing to go back to from the oldest one");
         let _ = std::fs::remove_dir_all(&dir);

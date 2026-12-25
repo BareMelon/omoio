@@ -109,6 +109,7 @@ opt-level = 3
 libc = "0.2"
 trash = "5"
 socket2 = "0.6"
+tempfile = "3"
 if-addrs = "0.14"
 
 [target.'cfg(target_os = "linux")'.dependencies]

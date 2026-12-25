@@ -272,6 +272,8 @@ struct Seen {
     held: Vec<&'static str>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     cemu: crate::backends::cemu::sdl::Found,
+    #[cfg(unix)]
+    pushed: Pushed,
 }
 
 /// The name gilrs gives each of Sony's pads sony_pad.rs reads, which a
@@ -339,6 +341,8 @@ fn with_unlisted_sonys(
             xbox_like: false,
             #[cfg(unix)]
             cemu: crate::backends::cemu::sdl::Found { uuid: String::new(), by_label: false },
+            #[cfg(unix)]
+            pushed: Pushed::default(),
             hid_only: true,
             held: held(pad.product, nth),
         });
@@ -845,6 +849,14 @@ pub fn state(player: &Player) -> Option<PadState> {
             let slot = (0..4).find(|&slot| xinput_slot(slot).device == *device)?;
             own_xinput_state(slot as u32)?
         }
+        #[cfg(unix)]
+        "SDL" => {
+            watch();
+            let pads = seen().lock().unwrap();
+            let pad = pads.as_ref()?.iter().find(|p| p.pad.device == *device)?;
+            (pad.held.clone(), pad.pushed)
+        }
+        #[cfg(windows)]
         "SDL" => match usb_ids(device)? {
             (NINTENDO, PRO_CONTROLLER, nth) => crate::switch_pro::state(nth)?,
             (vendor, product, nth) => {
@@ -899,6 +911,9 @@ fn through(player: &Player, held: &[&'static str], pushed: &Pushed) -> PadState 
 /// isn't plugged in yet, has nothing that stands in the way.
 pub fn can_pass(player: &Player) -> bool {
     match player.pad.handler.as_str() {
+        #[cfg(unix)]
+        "SDL" => held(&player.pad.device).is_some(),
+        #[cfg(windows)]
         "SDL" => usb_ids(&player.pad.device).is_some_and(|(vendor, product, nth)| {
             if (vendor, product) == (NINTENDO, PRO_CONTROLLER) {
                 crate::switch_pro::state(nth).is_some()
@@ -1121,6 +1136,8 @@ mod tests {
             xbox_like: false,
             #[cfg(unix)]
             cemu: crate::backends::cemu::sdl::Found { uuid: String::new(), by_label: false },
+            #[cfg(unix)]
+            pushed: Pushed::default(),
             hid_only: false,
             held: Vec::new(),
         }

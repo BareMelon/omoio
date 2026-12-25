@@ -7,6 +7,7 @@
 //! Steam's own button brings up Steam. The same two again, or Resume, put the
 //! game back.
 
+#[cfg(windows)]
 use crate::backends::rpcs3::overlay;
 use crate::core::settings::Settings;
 use crate::session::Session;
@@ -144,14 +145,21 @@ fn watch(app: AppHandle) {
         let mut was = false;
         loop {
             std::thread::sleep(Duration::from_millis(50));
-            let mut ours = vec![std::process::id()];
-            ours.extend(app.state::<Session>().pid());
+            #[cfg(windows)]
+            let in_front = {
+                let mut ours = vec![std::process::id()];
+                ours.extend(app.state::<Session>().pid());
+                overlay::front_belongs_to(&ours)
+            };
+            #[cfg(unix)]
+            let in_front = crate::platform::focus::main()
+                || crate::coop::visit_in_front(&app);
             let chord = || {
                 crate::pads::connected()
                     .iter()
                     .any(|pad| crate::pads::held(&pad.device).is_some_and(|held| is_chord(&held)))
             };
-            let (new, held) = look(was, overlay::front_belongs_to(&ours), chord);
+            let (new, held) = look(was, in_front, chord);
             // Over a friend's game the two open the card there: Big Picture
             // is behind that window, on this PC.
             if new && crate::coop::visit_in_front(&app) {

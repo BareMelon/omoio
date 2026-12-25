@@ -16,6 +16,7 @@ commands.allow = [
     "visit_line",
     "visit_off",
     "visit_open",
+    "visit_input",
     "visit_pictures",
     "visit_put",
 ]

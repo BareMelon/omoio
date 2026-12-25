@@ -3,16 +3,15 @@ import { playingGame, whatsNewDue, whatsNewSeen } from "../api";
 import { startWaits } from "../starts";
 import { store } from "../state";
 import { openSheet } from "./sheet";
+import { builds } from "./omoioUpdate";
 import news from "../whats-new.json";
 
 /// What the running version of Omoio brought. The words ship with it, so
 /// someone who downloaded it by hand reads them too.
 export const WHATS_NEW = { title: `New in Omoio ${news.version}`, lines: news.lines };
 
-const RELEASES = "https://github.com/BareMelon/omoio/releases";
-
 export function openReleases(): void {
-  void openUrl(RELEASES);
+  void openUrl(builds);
 }
 
 export function openWhatsNew(): void {
@@ -21,7 +20,7 @@ export function openWhatsNew(): void {
     <div class="sheet-h"></div>
     <ul class="news"></ul>
     <div class="sheet-actions">
-      <button class="btn ghost" id="whats-new-all">All releases</button>
+      <button class="btn ghost" id="whats-new-all">Fork builds</button>
       <button class="btn solid" id="whats-new-done">Done</button>
     </div>
   `;

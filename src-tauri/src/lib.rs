@@ -93,6 +93,12 @@ pub fn run() {
         .on_window_event(|window, event| {
             use tauri::{Manager, WindowEvent};
             let app = window.app_handle();
+            #[cfg(unix)]
+            match event {
+                WindowEvent::Focused(front) => platform::focus::changed(window.label(), *front),
+                WindowEvent::Destroyed => platform::focus::changed(window.label(), false),
+                _ => {}
+            }
             let session = app.state::<session::Session>();
             if matches!(event, WindowEvent::CloseRequested { .. }) && window.label() == "main" {
                 #[cfg(windows)]
@@ -246,6 +252,8 @@ pub fn run() {
             coop::commands::coop_card,
             coop::commands::coop_remove,
             coop::commands::visit_open,
+            #[cfg(unix)]
+            coop::commands::visit_input,
             coop::commands::visit_duel,
             coop::commands::visit_pictures,
             coop::commands::visit_key,

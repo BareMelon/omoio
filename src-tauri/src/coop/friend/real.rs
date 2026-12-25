@@ -5,6 +5,7 @@ use super::{Friend, Linked, Parts, Told};
 use crate::controllers;
 use crate::coop::meeting::{self, Press};
 use crate::coop::path::{Heard, Path};
+#[cfg(windows)]
 use crate::backends::rpcs3::overlay;
 use crate::coop::{hold, publish, relay, tries_a_pad, visit_in_front, Coop, Opened, Running, Visiting, NO_ADDRESS, VISIT};
 use crate::core::console::Console;
@@ -309,6 +310,9 @@ impl Hands {
         if !player.pad.is_keyboard() {
             return Hands::Pad(player);
         }
+        #[cfg(unix)]
+        { Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), raw_input::guest()) }
+        #[cfg(windows)]
         match raw_input::start() {
             Ok(reader) => Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), reader),
             Err(why) => {
@@ -374,7 +378,10 @@ fn feed(app: &AppHandle, page: &Channel<ToPage>, stop: &AtomicBool, pressed: imp
         // Not asked of the window itself: that waits for the main thread,
         // which may be waiting for this one to end (`close_window`).
         let visits = visit_in_front(app);
+        #[cfg(windows)]
         let in_front = visits || (tries_a_pad(app) && overlay::front_belongs_to(&[std::process::id()]));
+        #[cfg(unix)]
+        let in_front = visits || (tries_a_pad(app) && crate::platform::focus::main());
 
         let held = holds.as_ref().and_then(|player| crate::pads::held(&player.pad.device)).is_some_and(|held| held.contains(&opener.as_str()));
         // Asked every time, so a press for another program is used up.

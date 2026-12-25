@@ -124,11 +124,12 @@ fn start(app: &AppHandle, game: &Game) -> Result<crate::process_watch::Launched,
     // Taken before the child goes to start_errors, whose thread lets it go,
     // and with it the handle the spawn gave it, a minute in at most
     // (`start_errors::WATCH`).
+    #[cfg(windows)]
     let launched = crate::process_watch::Launched::from_child(&child);
+    #[cfg(unix)]
+    let launched = crate::process_watch::Launched::track(child);
     let pid = launched.pid;
     crate::dsu::follow(pid);
-    #[cfg(unix)]
-    crate::platform::track(child);
     #[cfg(windows)]
     start_errors::watch(child, game.path.to_string_lossy().into_owned());
     // Any toy's figures go through the server, and so does keeping the game
@@ -1257,8 +1258,9 @@ fn tune_settings(settings: &Path, toy: Option<Toy>, port: u16, omoio: &mut Setti
     ] {
         text = set_setting(&text, &["EmulatedUsbDevices"], device, on(toy == Some(plugged)));
     }
-    if toy.is_some() || setting(&text, &["SkylandersIPC"], "enabled").is_some() {
-        text = set_setting(&text, &["SkylandersIPC"], "enabled", on(toy.is_some()));
+    let server = toy.is_some() && port != 0;
+    if server || setting(&text, &["SkylandersIPC"], "enabled").is_some() {
+        text = set_setting(&text, &["SkylandersIPC"], "enabled", on(server));
         text = set_setting(&text, &["SkylandersIPC"], "port", &port.to_string());
     }
     text = set_setting(&text, &[], "fullscreen", "false");

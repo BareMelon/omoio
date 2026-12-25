@@ -339,9 +339,11 @@ impl super::EmulatorBackend for Azahar {
         true
     }
 
-    #[cfg(windows)]
     fn ask_to_close(&self, pid: u32) -> bool {
-        window::ask_to_close(pid)
+        #[cfg(windows)]
+        { window::ask_to_close(pid) }
+        #[cfg(unix)]
+        { super::dolphin::native::ask_to_close(pid) }
     }
 
     fn detect_version(&self, app: &AppHandle) -> Option<String> {

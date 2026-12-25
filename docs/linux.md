@@ -16,8 +16,8 @@ the desktop launcher and its runtime dependencies. Alternatively, make the
 `.AppImage` executable with `chmod +x Omoio_*.AppImage` and run it. If your system
 has no FUSE, run the launcher with `--appimage-extract-and-run`.
 
-On first start, choose RPCS3, Cemu and/or Dolphin. Omoio installs RPCS3 and Cemu's **official native
-Linux AppImages**, verifies SHA-256, and extracts them once. Emulator launches
+On first start, choose RPCS3, Cemu, Dolphin or Azahar. Omoio installs the **official native
+Linux AppImages** for RPCS3, Cemu and Azahar, verifies SHA-256, and extracts them once. Emulator launches
 therefore do not need FUSE and do not use Wine. PS3 firmware still comes from
 Sony's page and must be selected by you.
 
@@ -35,6 +35,21 @@ SDL controller profiles, compatibility entries and bundled patches/graphics
 mods are integrated. For Skylanders, use **Tools > Emulated USB Devices >
 Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only.
 
+## Omoio 0.5.0
+
+- Import supported, decrypted 3DS dumps for [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1).
+  Omoio checks the download against its pinned SHA-256 digest and keeps saves
+  and settings outside the replaceable program directory.
+- The library tracks play time, reads PS3 trophies and can restore earlier
+  saves. When updating RPCS3, Omoio keeps up to two eligible older builds,
+  at least a week apart. Rolling back replaces only the program.
+- Joining a friend's game is experimental. It requires WebRTC and certificate
+  support in the system webview. Input comes from SDL or the focused guest
+  window. Use Tab or Insert to open the guest menu.
+- Hosting uses Windows capture and virtual-controller APIs. The automatic
+  in-game portal and its game modes also depend on Windows. The emulator's
+  own portal tools remain available.
+
 ## Behavior and limits
 
 - Game imports, the library, compatibility lists, community packs, game settings,
@@ -42,8 +57,8 @@ Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only
 - Games open in separate emulator windows on Linux. Use the emulator's own
   fullscreen shortcut. Omoio's start-in-fullscreen option and games launched
   from Big Picture request fullscreen when starting the emulator.
-- Stop first asks Dolphin's native window to close so it can flush saves.
-  Other emulators, or a Dolphin that fails to close, are stopped as a process group.
+- Stop asks Dolphin or Azahar to close its window so it can flush saves.
+  Other emulators and unresponsive processes are stopped as a process group.
   Omoio reaps child processes,
   detects normal exits, and keeps session logs.
 - Big Picture works as a controller-driven library while Omoio is focused.
@@ -72,8 +87,10 @@ Under `${XDG_DATA_HOME:-$HOME/.local/share}/Omoio`:
 | --- | --- |
 | Library, covers, controller layouts and session logs | Omoio data root |
 | RPCS3 firmware, virtual disk, settings and saves | `rpcs3/xdg-config/rpcs3` |
+| Azahar settings, logs and saves | `azahar/user` |
 | RPCS3 cache and log | `rpcs3/xdg-cache/rpcs3` |
 | Cemu settings, keys, saves, packs and cache | `cemu/xdg/Cemu` |
+| Dolphin settings and saves | `dolphin/User` |
 | Extracted emulator programs | each emulator's `AppDir` |
 
 Each emulator receives private XDG directories. These do not replace the XDG
@@ -106,7 +123,7 @@ Tauri automatically merges `src-tauri/tauri.linux.conf.json`. Packages appear in
 `src-tauri/target/release/bundle/deb` and `bundle/appimage`. No update signing
 secret is needed.
 
-CI runs native Rust tests, installs and checks all three official Linux emulator
+CI runs native Rust tests, installs and checks all four official Linux emulator
 binaries through Omoio's installer code, builds both packages and checks that
 the desktop process stays running under Xvfb. This is build/startup evidence, not a completed
 playthrough with games, physical controllers or a Wayland desktop. Dolphin's

@@ -2332,8 +2332,12 @@ export function onDriver(handler: (driver: Driver) => void): Promise<UnlistenFn>
 // The window with the host's picture in it calls these, and nothing else.
 
 /// Hears from Omoio through `handler` from now on.
-export function visitOpen(handler: (message: ToPage) => void): Promise<void> {
+export function visitOpen(handler: (message: ToPage) => void): Promise<boolean> {
   return invoke("visit_open", { toPage: new Channel<ToPage>(handler) });
+}
+
+export function visitInput(keys: string[], buttons: number, dx: number, dy: number, wheel: number): Promise<void> {
+  return invoke("visit_input", { keys, buttons, dx, dy, wheel });
 }
 
 /// The fingerprint of the page's own certificate.

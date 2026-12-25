@@ -454,6 +454,9 @@ export function join(): Promise<boolean> {
   visited = "";
   return run(async () => {
     if (!myName) myName = await coopSetName(typed.name.trim());
+    if (typeof RTCPeerConnection === "undefined" || typeof RTCPeerConnection.generateCertificate !== "function") {
+      throw "This webview can't join a game. It needs WebRTC with certificate support.";
+    }
     await coopJoin(typed.code.trim());
   }, "Couldn't join. Try again.");
 }

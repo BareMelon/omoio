@@ -5,6 +5,12 @@ on:
     branches: [macos-support]
   pull_request:
   workflow_dispatch:
+    inputs:
+      image:
+        description: macOS runner image
+        type: choice
+        options: ["macos-15", "macos-26"]
+        default: "macos-15"
 
 permissions:
   contents: read
@@ -18,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          - runner: ${{ inputs.image || 'macos-15' }}
             architecture: aarch64
-          - runner: macos-15-intel
+          - runner: ${{ inputs.image || 'macos-15' }}-intel
             architecture: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60

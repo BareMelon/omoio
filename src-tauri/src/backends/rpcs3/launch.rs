@@ -339,7 +339,7 @@ fn with_main_window(toy: Option<Toy>) -> bool {
 /// Left out for a game whose settings leave no sign that it has drawn, since
 /// it would then be said at every start, for as long as the game is played.
 pub fn first_start(app: &AppHandle, title_id: &str) -> Option<&'static str> {
-    let cache = super::install_dir(app).ok()?.join("cache").join(title_id);
+    let cache = super::cache_dir(&super::install_dir(app).ok()?).join(title_id);
     (!has_drawn(&cache) && stores_shaders(&super::game_config::in_use(app, title_id))).then_some(
         "RPCS3 is preparing this game for its first start. It can take many minutes and happens once, so leave it running.",
     )

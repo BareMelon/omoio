@@ -38,10 +38,15 @@ pub(super) async fn install(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<S
         return Err("Downloaded RPCS3 Mac build failed checksum verification.".into());
     }
     emit(&app, "extracting", 0, 1);
+    refuse_while_running(&app)?;
+    let before = detect_version(&app).filter(|now| {
+        !version_from_archive(&asset.name).is_some_and(|new| new == now || new.starts_with(&format!("{now}-")))
+    });
     INSTALLING.store(true, Ordering::Relaxed);
     let _installing = Installing;
     let (from, into) = (archive.clone(), dir.clone());
     let installed = tauri::async_runtime::spawn_blocking(move || {
+        previous::keep_native(&into, before);
         crate::macos::install_7z(&from, &into, "RPCS3.app", "rpcs3")
     })
     .await

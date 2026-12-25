@@ -10,15 +10,23 @@
 on Apple Silicon and Intel. Use the [Linux guide](docs/linux.md) or
 [Mac guide](docs/macos.md) for downloads, installation and platform limits.
 Mac support is experimental, especially Intel RPCS3 runtime compatibility.
-The fork includes upstream's Dolphin update: Dolphin 2609a uses the official
-universal Mac app or an isolated official Flatpak on Linux. Wii/GameCube
-imports, native launching, controller profiles, save backups and bundled
-community packs are available. Linux requires Flatpak and an X11/XWayland
-display. The automated Skylanders portal remains Windows-only; use Dolphin's
-own Tools menu on Linux and Mac.
-The screenshots and Windows feature descriptions below describe the upstream
-app. Use this fork's builds for Linux and Mac; omoio.app hosts upstream Windows
-installers. Launcher updates in this fork are manual.
+This fork follows [Omoio 0.5.0](https://github.com/Bertrram/omoio/releases/tag/v0.5.0).
+It includes the redesigned library, PS3 trophies, play time, save history,
+per-game settings, desktop shortcuts and Nintendo 3DS support through Azahar.
+Get builds from [Linux Actions](https://github.com/BareMelon/omoio/actions/workflows/linux.yml)
+or [macOS Actions](https://github.com/BareMelon/omoio/actions/workflows/macos.yml).
+Install new launcher builds manually to keep using this fork.
+
+Games open in a separate window. Joining a friend's game is experimental
+and depends on WebRTC support in the system webview. Hosting, the automatic
+portal overlay, modes that need that overlay and the picture extractor
+still rely on Windows components. Use the emulator's own portal tools.
+On Linux, Dolphin requires Flatpak and X11 or XWayland.
+
+## Upstream Windows guide
+
+The screenshots, installer and feature descriptions below refer to the
+Windows version at [omoio.app](https://omoio.app).
 
 [![The Omoio video on YouTube, 1 minute 14 seconds](design/screenshots/video.jpg)](https://youtu.be/0TUUBSyC67I)
 
@@ -308,7 +316,7 @@ aren't on Wii U or Wii yet. They are new, so tell us how they go.
 ## Install
 
 Download Omoio from [omoio.app](https://omoio.app), or download
-`Omoio_x.y.z_x64-setup.exe` from [Releases](../../releases), and run it.
+`Omoio_x.y.z_x64-setup.exe` from [upstream releases](https://github.com/Bertrram/omoio/releases), and run it.
 It doesn't need admin rights. On first start it asks which emulators you want.
 PS3 games also need Sony's free firmware: Omoio opens Sony's download page and
 installs the file you pick.

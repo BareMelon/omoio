@@ -17,24 +17,44 @@ pub struct Watched {
 
 impl Launched {
     pub fn from_child(child: &Child) -> Self {
-        Self { pid: child.id(), process: None }
+        Self {
+            pid: child.id(),
+            process: None,
+        }
     }
 
     pub fn track(mut child: Child) -> Self {
         let pid = child.id();
         let status = Arc::new(OnceLock::new());
-        let watched = Watched { pid, started: SystemTime::now(), created: 0, status: status.clone() };
+        let watched = Watched {
+            pid,
+            started: SystemTime::now(),
+            created: 0,
+            status: status.clone(),
+        };
         std::thread::spawn(move || {
             use std::os::unix::process::ExitStatusExt;
-            let ended = child.wait().ok().and_then(|s| s.code().or_else(|| s.signal().map(|n| 128 + n)));
+            let ended = child
+                .wait()
+                .ok()
+                .and_then(|s| s.code().or_else(|| s.signal().map(|n| 128 + n)));
             let _ = status.set(ended.map(|n| n as u32));
         });
-        Self { pid, process: Some(watched) }
+        Self {
+            pid,
+            process: Some(watched),
+        }
     }
 }
 
 impl Watched {
-    pub fn running(&self) -> bool { self.status.get().is_none() }
-    pub fn exit_code(&self) -> Option<u32> { self.status.get().copied().flatten() }
-    pub fn started(&self) -> SystemTime { self.started }
+    pub fn running(&self) -> bool {
+        self.status.get().is_none()
+    }
+    pub fn exit_code(&self) -> Option<u32> {
+        self.status.get().copied().flatten()
+    }
+    pub fn started(&self) -> SystemTime {
+        self.started
+    }
 }

@@ -177,3 +177,26 @@ impl Exclusive<'_> {
         Ok(file)
     }
 }
+
+// Focus events avoid a synchronous call to the UI thread from input readers.
+// The UI thread may be waiting for those readers to stop on close.
+#[cfg(unix)]
+pub mod focus {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static MAIN: AtomicBool = AtomicBool::new(false);
+    static VISIT: AtomicBool = AtomicBool::new(false);
+
+    pub fn changed(label: &str, front: bool) {
+        match label {
+            "main" => MAIN.store(front, Ordering::Relaxed),
+            crate::coop::VISIT => {
+                VISIT.store(front, Ordering::Relaxed);
+                if !front { crate::raw_input::release(); }
+            }
+            _ => {}
+        }
+    }
+
+    pub fn main() -> bool { MAIN.load(Ordering::Relaxed) }
+    pub fn visit() -> bool { VISIT.load(Ordering::Relaxed) }
+}

@@ -52,14 +52,17 @@ impl Tries {
     /// Whether another may be made after the last one. The count starts over
     /// after one that lasted a while, not one that only came to be.
     pub fn another(&mut self, now: Instant) -> bool {
-        if self.connected.take().is_some_and(|since| now.duration_since(since) >= LASTED) {
+        if self
+            .connected
+            .take()
+            .is_some_and(|since| now.duration_since(since) >= LASTED)
+        {
             self.made = 0;
         }
         self.made += 1;
         self.made <= TRIES
     }
 }
-
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Out {

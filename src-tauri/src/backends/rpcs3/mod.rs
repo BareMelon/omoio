@@ -83,11 +83,10 @@ pub fn install_dir(app: &AppHandle) -> Result<PathBuf, String> {
 /// rpcs3qt/game_list_actions.cpp lines 1240 to 1288, RPCS3/rpcs3 c365ea7).
 /// The `ppu-` folders beside them are the game's own program made ready,
 /// which takes minutes, and stay.
-fn prepared_graphics(install: &Path, title_id: &str) -> Prepared {
+fn prepared_graphics(folder: PathBuf, title_id: &str) -> Prepared {
     if !is_plain_id(title_id) {
         return Prepared::default();
     }
-    let folder = install.join("cache");
     Prepared { parts: folders_named(&folder.join(title_id), "shaders_cache"), folder }
 }
 
@@ -241,9 +240,19 @@ pub(crate) fn config_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(if cfg!(windows) { root.join("config") } else { root })
 }
 
+fn cache_dir(install: &Path) -> PathBuf {
+    #[cfg(windows)]
+    let relative = "cache";
+    #[cfg(target_os = "linux")]
+    let relative = "xdg-cache/rpcs3";
+    #[cfg(target_os = "macos")]
+    let relative = "home/Library/Caches/rpcs3";
+    install.join(relative)
+}
+
 fn log_path(app: &AppHandle) -> Result<PathBuf, String> {
     let root = install_dir(app)?;
-    Ok(if cfg!(windows) { root.join("log/RPCS3.log") } else if cfg!(target_os = "macos") { root.join("home/Library/Caches/rpcs3/RPCS3.log") } else { root.join("xdg-cache/rpcs3/RPCS3.log") })
+    Ok(if cfg!(windows) { root.join("log/RPCS3.log") } else { cache_dir(&root).join("RPCS3.log") })
 }
 
 // Asking the binary itself rather than trusting whatever we last installed:
@@ -445,6 +454,7 @@ pub fn go_back(app: &AppHandle, version: &str) -> Result<String, String> {
         crate::omoio_log::line(&format!("RPCS3: couldn't go back: {e}"));
         "Couldn't put the previous RPCS3 back. Try again, or reinstall RPCS3 to get the newest one.".to_string()
     })?;
+    *KNOWN.lock().unwrap() = None;
     read_version(&exe_path(app)?).ok_or_else(|| "RPCS3 is back but didn't say its version. Reinstall RPCS3 to get the newest one.".to_string())
 }
 
@@ -585,7 +595,7 @@ impl super::EmulatorBackend for Rpcs3 {
     }
 
     fn prepared_graphics(&self, app: &AppHandle, game: &crate::core::library::Game) -> Prepared {
-        install_dir(app).map(|dir| prepared_graphics(&dir, &game.title_id)).unwrap_or_default()
+        install_dir(app).map(|dir| prepared_graphics(cache_dir(&dir), &game.title_id)).unwrap_or_default()
     }
 
     /// RPCS3's portal server on for a Skylanders game, unless it is played on
@@ -1083,9 +1093,9 @@ mod tests {
             "cache/ppu-c-liblv2.sprx/v7.obj.gz",
         ]);
         for no_id in ["", "..", "BLES01234/..", "BLES0"] {
-            assert_eq!(prepared_graphics(&tree.0, no_id).clear(), Ok(0), "{no_id:?}");
+            assert_eq!(prepared_graphics(tree.0.join("cache"), no_id).clear(), Ok(0), "{no_id:?}");
         }
-        assert_eq!(prepared_graphics(&tree.0, "BLES01234").clear(), Ok(12));
+        assert_eq!(prepared_graphics(tree.0.join("cache"), "BLES01234").clear(), Ok(12));
         assert_eq!(tree.left(), [
             "cache/BLES01234/ppu-a-EBOOT.BIN/v7-kusa.obj.gz",
             "cache/BLES09999/ppu-a-EBOOT.BIN/shaders_cache/raw/1.fp",
