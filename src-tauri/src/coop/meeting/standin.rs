@@ -211,6 +211,7 @@ fn certificate() -> (Vec<u8>, Vec<u8>) {
 pub struct Rooms {
     rooms: Mutex<Vec<Room>>,
     changed: Condvar,
+    polling: Condvar,
     hold: Duration,
 }
 
@@ -222,17 +223,33 @@ struct Room {
     to_friend: Vec<Vec<u8>>,
     /// Why it is over. Kept for the requests held at that moment.
     over: Option<u8>,
+    /// Live long polls, counted separately for the host and friend.
+    waiting: [usize; 2],
 }
 
 impl Rooms {
     pub fn new(hold: Duration) -> Arc<Rooms> {
-        Arc::new(Rooms { rooms: Mutex::default(), changed: Condvar::new(), hold })
+        Arc::new(Rooms { rooms: Mutex::default(), changed: Condvar::new(), polling: Condvar::new(), hold })
     }
 
     /// Ends every room for `why`, as one of its timers does. 1 is what
     /// everyone hears from a server that has started again.
     pub fn end_all(&self, why: u8) {
         self.rooms.lock().unwrap().iter_mut().filter(|room| room.over.is_none()).for_each(|room| room.over = Some(why));
+        self.changed.notify_all();
+    }
+
+    /// Only calls already waiting hear the reason for an ended room. Seeing
+    /// an incoming request in the HTTP log is too early, and an arbitrary
+    /// sleep can end between polls on a busy runner.
+    pub fn end_while_both_wait(&self, why: u8) {
+        let ready = |room: &Room| room.over.is_none() && room.waiting.iter().all(|count| *count > 0);
+        let (mut rooms, _) = self.polling.wait_timeout_while(
+            self.rooms.lock().unwrap(),
+            Duration::from_secs(8),
+            |rooms| !rooms.iter().any(ready),
+        ).unwrap();
+        rooms.iter_mut().find(|room| ready(room)).expect("both players waiting").over = Some(why);
         self.changed.notify_all();
     }
 
@@ -245,7 +262,7 @@ impl Rooms {
             let number = mine.map_or(20023 + rooms.len() as u16, |at| rooms[at].number);
             if mine.is_none() {
                 let (to_host, to_friend) = (Vec::new(), Vec::new());
-                rooms.push(Room { number, host: ticket.to_vec(), friend: None, to_host, to_friend, over: None });
+                rooms.push(Room { number, host: ticket.to_vec(), friend: None, to_host, to_friend, over: None, waiting: [0; 2] });
             }
             return answer(0x81, &number.to_le_bytes());
         }
@@ -316,7 +333,13 @@ impl Rooms {
             if left.is_zero() {
                 return answer(0x82, &[]);
             }
+            let side = usize::from(host);
+            rooms[at].waiting[side] += 1;
+            if rooms[at].waiting.iter().all(|count| *count > 0) {
+                self.polling.notify_all();
+            }
             rooms = self.changed.wait_timeout(rooms, left).unwrap().0;
+            rooms[at].waiting[side] -= 1;
         }
     }
 }

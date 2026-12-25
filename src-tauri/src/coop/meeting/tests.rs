@@ -533,7 +533,7 @@ fn each_reason_has_its_words() {
     ] {
         let (at, rooms) = rooms();
         let (hosting, joining, _) = up_to_asked(&at);
-        rooms.end_all(why);
+        rooms.end_while_both_wait(why);
         let stopped = hosting.stopped();
         assert_eq!(stopped.words(), host);
         assert_eq!(stopped.can(), [Can::Code]);
