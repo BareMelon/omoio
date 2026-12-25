@@ -8,11 +8,7 @@ use std::sync::{
 
 async fn check(app: &tauri::AppHandle) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
-    let azahar = crate::backends::azahar::install(app.clone(), cancel.clone()).await?;
-    if azahar != crate::backends::azahar::release::VERSION || !crate::backends::azahar::install::user_dir(app)?.is_dir() {
-        return Err("Azahar's version or private user directory is missing".into());
-    }
-    println!("Installed Azahar {azahar}");
+    crate::backends::azahar::install::smoke(app, cancel.clone()).await?;
     let rpc_version = rpcs3::install(app.clone(), cancel.clone()).await?;
     if rpcs3::detect_version(app).as_deref() != Some(&rpc_version) {
         return Err("RPCS3 bundle version detection disagrees with installation".into());

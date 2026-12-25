@@ -4,7 +4,7 @@
     "targets": ["deb", "appimage"],
     "linux": {
       "deb": {
-        "depends": ["libsdl2-2.0-0", "libudev1", "flatpak"]
+        "depends": ["libsdl2-2.0-0", "libudev1", "flatpak", "libjack-jackd2-0 | libjack-0.125", "libopengl0", "libusb-1.0-0"]
       }
     }
   }

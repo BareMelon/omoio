@@ -4,7 +4,9 @@
 
 use super::release;
 use crate::backends::processes::{self, copies};
-use crate::backends::{not_unpacked, not_written, Temporary};
+#[cfg(windows)]
+use crate::backends::not_unpacked;
+use crate::backends::{not_written, Temporary};
 use crate::core::types::Progress;
 use crate::net::or_cancelled;
 use futures_util::StreamExt;
@@ -31,6 +33,33 @@ pub fn exe_path(app: &AppHandle) -> Result<PathBuf, String> {
     #[cfg(target_os = "macos")]
     let binary = "Azahar.app/Contents/MacOS/azahar";
     Ok(install_dir(app)?.join(binary))
+}
+
+#[cfg(unix)]
+pub(super) fn command(app: &AppHandle) -> Result<std::process::Command, String> {
+    let mut cmd = crate::platform::command(&exe_path(app)?);
+    // SetUserPath checks ./user on Unix. This location survives app updates.
+    std::fs::create_dir_all(user_dir(app)?).map_err(|why| why.to_string())?;
+    cmd.current_dir(install_dir(app)?);
+    Ok(cmd)
+}
+
+#[cfg(unix)]
+pub(crate) async fn smoke(app: &AppHandle, cancel: Arc<AtomicBool>) -> Result<(), String> {
+    let version = install(app.clone(), cancel).await?;
+    if version != release::VERSION {
+        return Err("The installed Azahar version differs from the release".into());
+    }
+    let output = command(app)?.arg("--version").output().map_err(|e| e.to_string())?;
+    let text = format!("{} {}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    if !output.status.success() || !text.contains(&version) {
+        return Err(format!("Native Azahar version check failed: {text}"));
+    }
+    if !user_dir(app)?.join("config/qt-config.ini").is_file() {
+        return Err("Azahar did not use Omoio's private settings directory".into());
+    }
+    println!("Azahar {version} startup and private data check passed");
+    Ok(())
 }
 
 /// Where Azahar keeps its settings, saves and logs. A folder named `user`

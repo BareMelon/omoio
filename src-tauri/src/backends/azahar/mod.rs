@@ -310,15 +310,12 @@ impl super::EmulatorBackend for Azahar {
         if !game.path.exists() {
             return Err("This game isn't where it was. Reconnect the drive it's on.".to_string());
         }
+        #[cfg(windows)]
         let mut command = crate::platform::command(&exe);
         #[cfg(unix)]
-        {
-            // Azahar 2127.1.1 SetUserPath checks ./user on Unix. Keep this
-            // outside the bundle so an update preserves settings and saves.
-            std::fs::create_dir_all(install::user_dir(app)?).map_err(|e| e.to_string())?;
-            command.current_dir(install::install_dir(app)?);
-            if crate::platform::start_fullscreen(app) { command.arg("-f"); }
-        }
+        let mut command = install::command(app)?;
+        #[cfg(unix)]
+        if crate::platform::start_fullscreen(app) { command.arg("-f"); }
         #[cfg(windows)]
         command.arg("-f");
         let child = command

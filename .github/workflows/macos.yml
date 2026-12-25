@@ -9,8 +9,8 @@ on:
       image:
         description: macOS runner image
         type: choice
-        options: ["macos-15", "macos-26"]
-        default: "macos-15"
+        options: ["macos-26", "macos-15"]
+        default: "macos-26"
 
 permissions:
   contents: read
@@ -24,9 +24,9 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - runner: ${{ inputs.image || 'macos-15' }}
+          - runner: ${{ inputs.image || 'macos-latest' }}
             architecture: aarch64
-          - runner: ${{ inputs.image || 'macos-15' }}-intel
+          - runner: ${{ inputs.image || 'macos-26' }}-intel
             architecture: x86_64
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60

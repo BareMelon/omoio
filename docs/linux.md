@@ -19,7 +19,9 @@ has no FUSE, run the launcher with `--appimage-extract-and-run`.
 On first start, choose RPCS3, Cemu, Dolphin or Azahar. Omoio installs the **official native
 Linux AppImages** for RPCS3, Cemu and Azahar, verifies SHA-256, and extracts them once. Emulator launches
 therefore do not need FUSE and do not use Wine. PS3 firmware still comes from
-Sony's page and must be selected by you.
+Sony's page and must be selected by you. On Ubuntu, AppImage users who
+want 3DS support need `libjack-jackd2-0` (or another provider of `libjack.so.0`),
+`libopengl0` and `libusb-1.0-0`. The Debian package installs these dependencies.
 
 Dolphin 2609a runs Wii and GameCube games using its **official x86_64 Flatpak**.
 The Debian package depends on Flatpak; AppImage users must install `flatpak`
@@ -108,7 +110,7 @@ Install Node.js 22+, stable Rust, and the Linux dependencies:
 sudo apt update
 sudo apt install build-essential curl file pkg-config libwebkit2gtk-4.1-dev \
   libgtk-3-dev libayatana-appindicator3-dev librsvg2-dev patchelf libssl-dev \
-  libudev-dev libsdl2-dev
+  libudev-dev libsdl2-dev libjack-jackd2-0 libopengl0 libusb-1.0-0 flatpak
 npm ci
 npm run tauri icon Images/Icon/omoio-icon-1024.png
 npm run tauri dev
