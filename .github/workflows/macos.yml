@@ -31,6 +31,8 @@ jobs:
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 60
     env:
+      # Loopback tests each start multiple workers on the hosted Mac.
+      RUST_TEST_THREADS: "2"
       MACOSX_DEPLOYMENT_TARGET: '15.0'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -60,6 +62,22 @@ jobs:
           npm run build
       - name: Rust tests
         run: cargo test --locked --manifest-path src-tauri/Cargo.toml
+      - name: Restore icon rendering on the Intel runner
+        if: matrix.runner == 'macos-26-intel' && runner.environment == 'github-hosted'
+        # https://github.com/actions/runner-images/issues/14751
+        # The virtual GPU can crash IconServices on the first Qt window.
+        # Let this disposable runner's icon agent compile the missing shader.
+        run: |
+          agent=com.apple.iconservices.iconservicesagent
+          domain="gui/$(id -u)"
+          config="$RUNNER_TEMP/$agent.plist"
+          plutil -convert xml1 -o "$config" "/System/Library/LaunchAgents/$agent.plist"
+          plutil -replace EnvironmentVariables.MTL_ERROR_MODE -string nslog "$config" 2>/dev/null || {
+            plutil -insert EnvironmentVariables -dictionary "$config" 2>/dev/null || true
+            plutil -insert EnvironmentVariables.MTL_ERROR_MODE -string nslog "$config"
+          }
+          launchctl bootout "$domain/$agent" || true
+          launchctl bootstrap "$domain" "$config"
       - name: Official macOS emulator installation and private data
         env:
           OMOIO_CI_GITHUB_TOKEN: ${{ github.token }}

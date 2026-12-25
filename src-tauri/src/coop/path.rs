@@ -1568,9 +1568,15 @@ mod tests {
         host.0.reach(KEY, Side::Host, &friend.1.at);
         assert!(up(&host.2, TWO_SECONDS) && up(&friend.2, TWO_SECONDS));
         world.moves(1, "192.168.1.77");
-        std::thread::sleep(Duration::from_millis(1_000));
-        host.0.send(b"\x80there");
-        assert_eq!(packet(&friend.2), Some(b"\x80there".to_vec()));
+        // A datagram sent before the peer discovers the new address can
+        // legitimately go to the old one. Probe until the new path works.
+        let until = Instant::now() + TWO_SECONDS;
+        let delivered = loop {
+            host.0.send(b"\x80there");
+            if let Some(bytes) = packet(&friend.2) { break bytes; }
+            assert!(Instant::now() < until, "the new address wasn't followed");
+        };
+        assert_eq!(delivered, b"\x80there");
     }
 
     #[test]
