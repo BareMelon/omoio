@@ -47,6 +47,9 @@ fn held(controller: &GameController, by_label: bool) -> Vec<&'static str> {
     inputs
 }
 
+static LOW: Mutex<Vec<String>> = Mutex::new(Vec::new());
+pub(super) fn low_batteries() -> Vec<String> { LOW.lock().unwrap().clone() }
+
 pub(super) fn watch() {
     static STARTED: OnceLock<()> = OnceLock::new();
     STARTED.get_or_init(|| {
@@ -85,6 +88,7 @@ pub(super) fn watch() {
                 let mut names: HashMap<String, usize> = HashMap::new();
                 let mut guids: HashMap<String, usize> = HashMap::new();
                 let mut now = Vec::new();
+                let mut low = Vec::new();
                 for index in 0..controllers.num_joysticks().unwrap_or(0) {
                     if !controllers.is_game_controller(index) {
                         continue;
@@ -108,6 +112,15 @@ pub(super) fn watch() {
                         continue;
                     };
                     let name = controller.name();
+                    // The controller remains open and owned by this thread.
+                    let power = unsafe {
+                        let joystick = sdl2::sys::SDL_JoystickFromInstanceID(instance as i32);
+                        (!joystick.is_null()).then(|| sdl2::sys::SDL_JoystickCurrentPowerLevel(joystick))
+                    };
+                    use sdl2::sys::SDL_JoystickPowerLevel::*;
+                    if matches!(power, Some(SDL_JOYSTICK_POWER_EMPTY | SDL_JOYSTICK_POWER_LOW)) {
+                        low.push(name.clone());
+                    }
                     let name_index = names.entry(name.clone()).or_default();
                     let device = format!("{name} {name_index}");
                     *name_index += 1;
@@ -127,10 +140,12 @@ pub(super) fn watch() {
                         vendor,
                         product: controller.product_id(),
                         xbox_like: false,
+                        hid_only: false,
                         held: held(controller, by_label),
                         cemu: crate::backends::cemu::sdl::Found { uuid, by_label },
                     });
                 }
+                *LOW.lock().unwrap() = low;
                 *seen().lock().unwrap() = Some(now);
                 std::thread::sleep(Duration::from_millis(16));
             }

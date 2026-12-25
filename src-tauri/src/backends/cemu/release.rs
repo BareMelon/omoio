@@ -1,5 +1,6 @@
-//! The one Cemu release Omoio installs: the newest it has been checked
-//! against.
+//! The Cemu releases Omoio installs: its own build of the newest Cemu it has
+//! been checked against, and the official release that build is made from, for
+//! a PC the build crashes on.
 //!
 //! Omoio's Cemu code was read out of Cemu's source at one tag: the folders it
 //! uses, the settings it writes, and above all how its SDL input names a pad
@@ -12,52 +13,111 @@
 //! asking, so it goes no further than this release until the next one has
 //! been read and tried.
 //!
-//! The download is a fixed file, so it is checked against the SHA-256 it had
-//! when it was checked (6 October 2026). Cemu publishes no checksum of its own.
+//! The release is Cemu v2.6 with some additions (github.com/Bertrram/Cemu,
+//! branch omoio-portal-ipc, tag v2.6-3): a server on 127.0.0.1 that puts
+//! figures on the emulated Skylanders portal and takes them off, which the
+//! portal menu uses instead of Cemu's windows (portal.rs; v2.6-1, Bertram,
+//! 22 October 2026); Imaginators' last two level pieces and the Mystery
+//! Chests in the figure maker; Trap Team's portal speaker, mixed into
+//! the TV's sound (v2.6-2, 28 October 2026); and what a friend's controller
+//! needs, with a crash fixed
+//! (v2.6-3, 24 December 2026). GitHub's machines build it from that
+//! repository's source with the libraries v2.6 was built with,
+//! SDL2 2.30.3 and wxWidgets 3.2.5 among them, so it names pads as v2.6
+//! does, and packed as Cemu packs a release. An installed v2.6, v2.6-1 or
+//! v2.6-2 is replaced by it, as by any newer release.
+//!
+//! Each download is a fixed file, so it is checked against the SHA-256 it had
+//! when it was published (24 December 2026) or, for Cemu's own, when Omoio
+//! checked it (6 October 2026). GitHub gives no checksum for Cemu's own
+//! Windows build, only for files uploaded later (its `digest` is null, read
+//! 22 December 2026, when the file still had the same SHA-256).
 
-/// The release, by its tag.
-pub const TAG: &str = "v2.6";
+pub struct Release {
+    pub tag: &'static str,
+    /// The Windows build, from the project's GitHub releases.
+    pub download: &'static str,
+    /// The file's name, which is what it is saved as while it downloads.
+    pub file: &'static str,
+    /// SHA-256 of `download`, as hex.
+    pub sha256: &'static str,
+}
 
-/// The Windows build of `TAG`, from Cemu's own GitHub releases.
+/// What everyone gets.
+pub const OMOIO: Release = Release {
+    tag: "v2.6-3",
+    download: "https://github.com/Bertrram/Cemu/releases/download/v2.6-3/cemu-2.6-3-windows-x64.zip",
+    file: "cemu-2.6-3-windows-x64.zip",
+    sha256: "4fd7b957b6b69f58e17c933941d06a6310a30fb9780d0015fcc9403d6c24f34a",
+};
+
+/// The official Cemu, which a player can switch to on the Emulators screen.
+/// It is what Omoio installed until 0.3.3, and the portal menu goes through
+/// its windows as it did then (portal.rs).
 #[cfg(windows)]
-pub const DOWNLOAD: &str = "https://github.com/cemu-project/Cemu/releases/download/v2.6/cemu-2.6-windows-x64.zip";
+pub const OFFICIAL: Release = Release {
+    tag: "v2.6",
+    download: "https://github.com/cemu-project/Cemu/releases/download/v2.6/cemu-2.6-windows-x64.zip",
+    file: "cemu-2.6-windows-x64.zip",
+    sha256: "a6bcc2bc42a362d10213819948f3152fae7d47f70067f25939b51d3ddcfb0896",
+};
 
-/// The file's name, which is what it is saved as while it downloads.
-#[cfg(windows)]
-pub const FILE: &str = "cemu-2.6-windows-x64.zip";
+/// Cemu's own release this one is built from, and Omoio's earlier builds of
+/// it, which name SDL pads the same way and are what an Omoio before this
+/// build installed. A pad stays named while such a Cemu waits to be updated.
+const BUILT_FROM: [&str; 3] = ["2.6", "2.6-1", "2.6-2"];
 
-/// SHA-256 of `DOWNLOAD`, as hex.
-#[cfg(windows)]
-pub const SHA256: &str = "a6bcc2bc42a362d10213819948f3152fae7d47f70067f25939b51d3ddcfb0896";
+/// The first of Omoio's builds of v2.6, by the number after the dash, that
+/// drops a pad's packet for a place past the eighth or from a sender it
+/// didn't ask (`reader_thread`, DSUControllerProvider.cpp, branch
+/// 050-dsu-slots). Those before it, and Cemu's own v2.6, write past the end
+/// of a list for such a packet, so a friend's pad never goes near them. The
+/// build tagged v2.6-3 must have that commit in it.
+pub const CHECKS_PADS: u32 = 3;
 
-#[cfg(target_os = "linux")]
-pub const DOWNLOAD: &str = "https://github.com/cemu-project/Cemu/releases/download/v2.6/Cemu-2.6-x86_64.AppImage";
-#[cfg(target_os = "linux")]
-pub const FILE: &str = "Cemu-2.6-x86_64.AppImage";
-// GitHub's published asset digest, verified on 7 October 2026.
-#[cfg(target_os = "linux")]
-pub const SHA256: &str = "0c20c4aeb800bb13d9bab9474ef45a6f8fcde6402cad9b32ac2a1bbd03186313";
+/// Which of Omoio's builds of v2.6 the Cemu installed is, by the version
+/// `detect_version` reports. `None` for any other Cemu.
+pub fn omoios_build(installed: &str) -> Option<u32> {
+    let installed = installed.trim();
+    installed.strip_prefix('v').unwrap_or(installed).strip_prefix("2.6-")?.parse().ok()
+}
 
-#[cfg(target_os = "macos")]
-pub const DOWNLOAD: &str = "https://github.com/cemu-project/Cemu/releases/download/v2.6/cemu-2.6-macos-12-x64.dmg";
-#[cfg(target_os = "macos")]
-pub const FILE: &str = "cemu-2.6-macos-12-x64.dmg";
-// SHA-256 of the official release asset downloaded on 7 October 2026.
-#[cfg(target_os = "macos")]
-pub const SHA256: &str = "698c4b298f94983e4d6c30e9687ba8ff05094dd3930837c5104cddc0b0a49e4e";
+impl Release {
+    /// The tag as `detect_version` reports a version, without the `v`.
+    pub fn version(&self) -> &'static str {
+        self.tag.strip_prefix('v').unwrap_or(self.tag)
+    }
+}
 
-/// `TAG` as `detect_version` reports a version, without the `v`.
+/// The version of Omoio's own build.
 pub fn version() -> &'static str {
-    TAG.strip_prefix('v').unwrap_or(TAG)
+    OMOIO.version()
+}
+
+/// Whether the Cemu installed is the official one, whoever put it there.
+pub fn is_official(installed: Option<&str>) -> bool {
+    installed == Some(OFFICIAL.version())
+}
+
+/// Whether the Cemu installed is the official one because the player chose
+/// it, so no update replaces it. An official 2.6 nobody chose was left by an
+/// Omoio before 0.3.3 and is updated, and a choice from before another Cemu
+/// was put in its place holds nothing back.
+pub fn chosen_official(chosen: bool, installed: Option<&str>) -> bool {
+    chosen && is_official(installed)
 }
 
 /// Whether the Cemu installed, by the version `detect_version` reports, is
-/// the release Omoio was checked against, so its SDL pads are named the way
-/// sdl.rs names them. Any other version, or one not known, is not: its
-/// PlayStation and Switch pads are then left to stand in for or warn about,
-/// rather than named in a way Cemu may not find.
+/// the release Omoio was checked against, or Cemu's own release it is built
+/// from, so its SDL pads are named the way sdl.rs names them. Any other
+/// version, or one not known, is not: its PlayStation and Switch pads are
+/// then left to stand in for or warn about, rather than named in a way Cemu
+/// may not find.
 pub fn names_sdl_pads_as_checked(installed: Option<&str>) -> bool {
-    installed.is_some_and(|got| got.trim().strip_prefix('v').unwrap_or(got.trim()) == version())
+    installed.is_some_and(|got| {
+        let got = got.trim().strip_prefix('v').unwrap_or(got.trim());
+        got == version() || BUILT_FROM.contains(&got)
+    })
 }
 
 #[cfg(test)]
@@ -66,14 +126,31 @@ mod tests {
     use crate::core::versions::is_newer_release;
 
     #[test]
-    fn the_download_is_the_tagged_release() {
-        assert_eq!(version(), "2.6");
-        assert!(DOWNLOAD.contains(&format!("/releases/download/{TAG}/")));
-        assert!(DOWNLOAD.ends_with(&format!("/{FILE}")));
-        assert!(FILE.ends_with(if cfg!(windows) { "-windows-x64.zip" } else if cfg!(target_os = "macos") { "-macos-12-x64.dmg" } else { "-x86_64.AppImage" }));
-        assert!(FILE.contains(version()));
-        assert_eq!(SHA256.len(), 64);
-        assert!(SHA256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+    fn the_downloads_are_the_tagged_releases() {
+        assert_eq!(version(), "2.6-3");
+        assert_eq!(OFFICIAL.version(), "2.6");
+        assert!(OFFICIAL.download.starts_with("https://github.com/cemu-project/Cemu/"), "Cemu's own");
+        for release in [OMOIO, OFFICIAL] {
+            assert!(release.download.contains(&format!("/releases/download/{}/", release.tag)));
+            assert!(release.download.ends_with(&format!("/{}", release.file)));
+            let suffix = if release.tag == OMOIO.tag || cfg!(windows) { "windows-x64.zip" }
+                else if cfg!(target_os = "macos") { "macos-12-x64.dmg" }
+                else { "x86_64.AppImage" };
+            assert!(release.file.ends_with(&format!("-{}-{suffix}", release.version())));
+            assert_eq!(release.sha256.len(), 64);
+            assert!(release.sha256.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()));
+        }
+        assert_ne!(OMOIO.sha256, OFFICIAL.sha256);
+    }
+
+    #[test]
+    fn only_an_official_cemu_someone_chose_is_kept_from_updates() {
+        assert!(chosen_official(true, Some("2.6")));
+        assert!(!chosen_official(false, Some("2.6")), "left by an older Omoio");
+        assert!(is_official(Some("2.6")), "and is the official one all the same");
+        assert!(!is_official(Some("2.6-2")) && !is_official(None));
+        assert!(!chosen_official(true, Some("2.6-2")), "replaced since");
+        assert!(!chosen_official(true, None), "gone");
     }
 
     #[test]
@@ -82,13 +159,31 @@ mod tests {
         // release.
         assert!(is_newer_release(version(), "2.5"));
         assert!(is_newer_release(version(), "2.0-94"));
-        assert!(!is_newer_release(version(), "2.6"), "the checked release is kept");
+        assert!(is_newer_release(version(), "2.6"), "Cemu's own 2.6 is replaced by Omoio's build");
+        assert!(is_newer_release(version(), "2.6-1"), "and so is Omoio's earlier build");
+        assert!(is_newer_release(version(), "2.6-2"), "the one before this too");
+        assert!(!is_newer_release(version(), "2.6-3"), "the checked release is kept");
         assert!(!is_newer_release(version(), "2.7"), "a newer Cemu is never taken back");
     }
 
     #[test]
+    fn omoios_builds_are_told_from_cemus_own() {
+        assert_eq!(omoios_build("2.6-2"), Some(2));
+        assert_eq!(omoios_build("v2.6-10"), Some(10));
+        assert_eq!(omoios_build(version()), Some(3), "what everyone gets is one of them");
+        for other in ["2.6", "2.7", "2.6.1", "2.0-94", "2.6-", "2.6-3-dirty", ""] {
+            assert_eq!(omoios_build(other), None, "{other}");
+        }
+    }
+
+    #[test]
     fn only_the_checked_release_has_its_sdl_pads_named() {
-        assert!(names_sdl_pads_as_checked(Some("2.6")));
+        assert!(names_sdl_pads_as_checked(Some("2.6-3")));
+        assert!(names_sdl_pads_as_checked(Some("v2.6-3")));
+        assert!(names_sdl_pads_as_checked(Some("2.6-2")), "the build before, until it is updated");
+        assert!(names_sdl_pads_as_checked(Some("2.6-1")), "Omoio's earlier build, until it is updated");
+        assert!(names_sdl_pads_as_checked(Some("v2.6-1")));
+        assert!(names_sdl_pads_as_checked(Some("2.6")), "the release it is built from");
         assert!(names_sdl_pads_as_checked(Some("v2.6")));
         assert!(!names_sdl_pads_as_checked(Some("2.7")), "not read yet");
         assert!(!names_sdl_pads_as_checked(Some("2.5")), "not read either");
@@ -96,3 +191,19 @@ mod tests {
         assert!(!names_sdl_pads_as_checked(None), "no version file");
     }
 }
+
+#[cfg(target_os = "linux")]
+pub const OFFICIAL: Release = Release {
+    tag: "v2.6",
+    download: "https://github.com/cemu-project/Cemu/releases/download/v2.6/Cemu-2.6-x86_64.AppImage",
+    file: "Cemu-2.6-x86_64.AppImage",
+    sha256: "0c20c4aeb800bb13d9bab9474ef45a6f8fcde6402cad9b32ac2a1bbd03186313",
+};
+
+#[cfg(target_os = "macos")]
+pub const OFFICIAL: Release = Release {
+    tag: "v2.6",
+    download: "https://github.com/cemu-project/Cemu/releases/download/v2.6/cemu-2.6-macos-12-x64.dmg",
+    file: "cemu-2.6-macos-12-x64.dmg",
+    sha256: "698c4b298f94983e4d6c30e9687ba8ff05094dd3930837c5104cddc0b0a49e4e",
+};

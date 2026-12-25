@@ -3,11 +3,13 @@
 //! folder, where it keeps everything of its own beside itself.
 
 use super::release;
+use crate::backends::{not_unpacked_7z, not_written, processes, Temporary};
 use crate::core::types::Progress;
+use crate::net::or_cancelled;
 use futures_util::StreamExt;
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::io::AsyncWriteExt;
@@ -158,53 +160,60 @@ pub async fn install(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<String, 
         }
     }
     emit(&app, "checking", 0, 0);
+    #[cfg(windows)]
+    if !crate::vc_runtime::present() {
+        emit(&app, "runtime", 0, 0);
+        crate::vc_runtime::ensure(&cancel, |done, total| emit(&app, "runtime", done, total)).await?;
+        // What goes wrong from here on isn't the runtime's.
+        emit(&app, "downloading", 0, 0);
+    }
     let dir = install_dir(&app)?;
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+    let not_written = |why: std::io::Error| not_written("Dolphin", &why);
+    std::fs::create_dir_all(&dir).map_err(not_written)?;
     let archive = dir.join(release::FILE);
+    let _archive = Temporary(archive.clone());
 
-    let download = reqwest::Client::new()
-        .get(release::DOWNLOAD)
-        .header("User-Agent", "Omoio")
-        .send()
+    let request = crate::net::client().get(release::DOWNLOAD).header("User-Agent", "Omoio").send();
+    let download = or_cancelled(&cancel, request)
         .await
+        .ok_or("cancelled")?
         .map_err(|_| "Couldn't download Dolphin. Check your internet connection and try again.".to_string())?;
     if !download.status().is_success() {
         return Err("Dolphin's download server isn't handing it out right now. Try again in a while.".to_string());
     }
     let total = download.content_length().unwrap_or(0);
-    let mut file = tokio::fs::File::create(&archive).await.map_err(|e| e.to_string())?;
+    let mut file = tokio::fs::File::create(&archive).await.map_err(not_written)?;
     let mut stream = download.bytes_stream();
     let mut done: u64 = 0;
     let mut hasher = Sha256::new();
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
-            drop(file);
-            let _ = std::fs::remove_file(&archive);
+    loop {
+        let Some(next) = or_cancelled(&cancel, stream.next()).await else {
             return Err("cancelled".to_string());
-        }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|_| "The download stopped part way. Try again.".to_string())?;
-        file.write_all(&chunk).await.map_err(|e| e.to_string())?;
+        file.write_all(&chunk).await.map_err(not_written)?;
         hasher.update(&chunk);
         done += chunk.len() as u64;
         emit(&app, "downloading", done, total);
     }
-    file.flush().await.map_err(|e| e.to_string())?;
+    file.flush().await.map_err(not_written)?;
     drop(file);
 
     emit(&app, "verifying", 0, 1);
     let got: String = hasher.finalize().iter().map(|b| format!("{b:02x}")).collect();
     if got != release::SHA256 {
-        let _ = std::fs::remove_file(&archive);
         return Err("The Dolphin download wasn't the file Omoio expects. Try again in a while.".to_string());
     }
 
     if running(&app) {
-        let _ = std::fs::remove_file(&archive);
         return Err("Close Dolphin first. It can't be replaced while it runs.".to_string());
     }
     emit(&app, "extracting", 0, 1);
     let (from, into, stopped) = (archive.clone(), dir.clone(), cancel.clone());
-    let unpacked = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         #[cfg(windows)]
         { let _ = stopped; unpack(&from, &into) }
         #[cfg(target_os = "macos")]
@@ -213,9 +222,7 @@ pub async fn install(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<String, 
         { super::native::install_flatpak(&from, &into, &stopped) }
     })
         .await
-        .map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&archive);
-    unpacked?;
+        .map_err(|e| e.to_string())??;
 
     #[cfg(windows)]
     std::fs::write(dir.join("portable.txt"), "").map_err(|e| e.to_string())?;
@@ -235,13 +242,13 @@ fn unpack(archive: &Path, dest: &Path) -> Result<(), String> {
     sevenz_rust2::decompress_file_with_extract_fn(archive, dest, |entry, reader, path| {
         // The library has already refused any name that climbs out of `dest`.
         match path.strip_prefix(&top) {
-            Ok(inner) if !inner.as_os_str().is_empty() => {
+            Ok(inner) if inner.components().next().is_some_and(|first| !first.as_os_str().eq_ignore_ascii_case("User")) => {
                 sevenz_rust2::default_entry_extract_fn(entry, reader, &dest.join(inner))
             }
             _ => Ok(true),
         }
     })
-    .map_err(|_| "The Dolphin download is damaged. Try again.".to_string())
+    .map_err(|why| not_unpacked_7z("Dolphin", why))
 }
 
 /// Dolphin is a program with windows; without this every start of it from
@@ -280,6 +287,32 @@ pub fn end_running(exe: &Path) {
 #[cfg(all(test, windows))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unpacking_again_replaces_the_program_and_leaves_the_users_folder() {
+        let root = std::env::temp_dir().join(format!("omoio-dolphin-again-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |at: &str, text: &str| {
+            let path = root.join(at);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("new/Dolphin-x64/Dolphin.exe", "new");
+        write("new/Dolphin-x64/user/GC/EUR/Card A/a.gci", "an empty card");
+        write("dolphin/Dolphin.exe", "broken");
+        write("dolphin/User/GC/EUR/Card A/a.gci", "level 20");
+        write("dolphin/User/Config/Dolphin.ini", "settings");
+        let archive = root.join("new.7z");
+        sevenz_rust2::compress_to_path(root.join("new"), &archive).unwrap();
+
+        unpack(&archive, &root.join("dolphin")).unwrap();
+
+        let read = |at: &str| std::fs::read_to_string(root.join("dolphin").join(at)).unwrap();
+        assert_eq!(read("Dolphin.exe"), "new");
+        assert_eq!(read("User/GC/EUR/Card A/a.gci"), "level 20");
+        assert_eq!(read("User/Config/Dolphin.ini"), "settings");
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     /// Needs the release archive on disk, so it runs only by hand:
     /// `OMOIO_DOLPHIN_7Z=<dolphin-2609a-x64.7z> cargo test unpacks_the_release -- --ignored`

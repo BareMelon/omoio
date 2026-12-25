@@ -11,10 +11,20 @@
 //!
 //! The same way, through Cemu's input settings window, it keeps the game from
 //! hearing the pad while the portal menu or Big Picture is over it.
+//!
+//! The build of Cemu made for Omoio (github.com/Bertrram/Cemu, branch
+//! omoio-portal-ipc) also has a portal server like RPCS3's
+//! (backends/portal_ipc.rs), which puts figures on, takes them off, makes
+//! them and keeps the game deaf at once, with no window. When it answers as
+//! the game starts, all of that goes through it; the figure maker's list,
+//! which the server doesn't give, is still read from Cemu's window. Cemu 2.6
+//! has no server, and everything goes through its windows as before.
 
+use crate::backends::portal_ipc::{free_port, Failed, Server, Slot};
 use crate::core::figures::{self, Character};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM};
@@ -45,6 +55,10 @@ const INPUT_SETTINGS: &str = "Input settings";
 const CREATOR: &str = "Skylander Figure Creator";
 const SAVE_FIGURE: &str = "Create Skylander file";
 
+/// The windows Omoio opens in Cemu for the portal, none of them a message
+/// (`start_errors`).
+pub(super) const OWN_WINDOWS: [&str; 4] = [WINDOW, OPEN_FIGURE, CREATOR, SAVE_FIGURE];
+
 /// Asking a list box how many items it has, one item's text and its length,
 /// and the number kept with it. Windows carries these across processes.
 const CB_GETCOUNT: u32 = 0x0146;
@@ -53,6 +67,9 @@ const CB_GETLBTEXTLEN: u32 = 0x0149;
 const CB_GETITEMDATA: u32 = 0x0150;
 
 const LOOKS_DIFFERENT: &str = "Cemu's portal looks different from what Omoio knows.";
+const LOAD_FAILED: &str = "Cemu couldn't put that figure on the portal.";
+const MAKE_FAILED: &str = "Cemu couldn't make that figure.";
+const NOT_ANSWERING: &str = "Cemu's portal isn't answering. Try again.";
 
 /// What a button tells its window when it is clicked, in the high half of a
 /// `WM_COMMAND`'s first number.
@@ -91,6 +108,362 @@ static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
 fn turn() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Whether an errand in Cemu's portal window is under way. Each
+/// reads the messages Cemu puts up for it (`dismiss_message`), so they are
+/// left to it meanwhile (`start_errors`).
+pub(super) fn busy() -> bool {
+    making() || matches!(ONE_AT_A_TIME.try_lock(), Err(TryLockError::WouldBlock))
+}
+
+/// How many errands with Cemu's figure maker are under way or waiting their
+/// turn, so the portal menu closing meanwhile leaves Cemu's windows alone
+/// (`making`).
+static MAKING: AtomicUsize = AtomicUsize::new(0);
+
+/// Counts one errand with the figure maker for as long as it is kept.
+struct Making;
+
+impl Making {
+    fn new() -> Self {
+        MAKING.fetch_add(1, Ordering::SeqCst);
+        Self
+    }
+}
+
+impl Drop for Making {
+    fn drop(&mut self) {
+        MAKING.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Whether Omoio is having Cemu's figure maker make a figure or list its
+/// characters, or is about to. Closing the input settings window `hush`
+/// keeps open meanwhile can't end well.
+///
+/// That window is modal, and the figure maker opened over it is modal too,
+/// with a modal loop of its own inside the first one (`MainWindow.cpp`,
+/// `OnOptionsInput`, and `EmulatedUSBDeviceFrame.cpp`, `CreateSkylander`,
+/// both `ShowModal`, v2.6). wxWidgets ends a modal loop only while it is
+/// the innermost one: closing the outer window ends in `Exit`, which checks
+/// `IsRunning()`, true only for the loop that is running now, and returns
+/// without ending anything (wxWidgets 3.2.5, `evtloopcmn.cpp`,
+/// `wxEventLoopBase::Exit`; `evtloop.h`, `IsRunning`; `dialog.cpp`,
+/// `wxDialog::Show` and `EndModal`). The window is hidden all the same, so
+/// its loop goes on with nothing left to end it: the game stays deaf
+/// (`g_inputConfigWindowHasFocus` is cleared only when the window is
+/// deleted, `InputSettings2.cpp`), Cemu's main window stays turned off, and
+/// Cemu writes "Encountered wxWidgets assert!" to its log
+/// (`CemuApp::OnAssertFailure`; all read 14 October 2026). That is what
+/// closing the menu while a Skylander was being made ran into (GitHub issue
+/// 24, 10 October 2026). So the menu leaves the window as it is until the
+/// maker is done, and Omoio lets the game hear then (`portal_menu::close`,
+/// `take_front`).
+pub fn making() -> bool {
+    MAKING.load(Ordering::SeqCst) > 0
+}
+
+/// Waits, before the figure maker opens, for an input settings window that
+/// is closing because the menu closed just before: opened over it, the
+/// maker would have that window's loop under its own, as above. Once Cemu
+/// has hidden the window, its loop has ended. A window a menu still wants
+/// open is left, as is one still there after `GONE_WAIT`.
+fn input_settings_gone(pid: u32) {
+    until(GONE_WAIT, || {
+        quiet().deaf || !windows_of(pid).into_iter().any(|window| title(window) == INPUT_SETTINGS)
+    });
+}
+
+/// The port asked of the portal server: its own in the build made for
+/// Omoio, one above RPCS3's 28013 so the two never ask for the same one.
+const DEFAULT_PORT: u16 = 28014;
+
+/// The port written for the game now starting.
+static PORT: AtomicU16 = AtomicU16::new(DEFAULT_PORT);
+
+/// What the server answers `hello` with: its name and the version of its
+/// commands. Any other answer, or none, is a Cemu without it.
+const HELLO: &str = "ok cemu-portal 1";
+
+/// How long after Cemu starts its server is asked for. The server starts
+/// only with the game, once Cemu has put its portal in, and stops with it
+/// (`cemu_initForGame` and `ShutdownTitle`, the build's CafeSystem.cpp lines
+/// 382 to 384 and 993, commit 4607241, read 22 October 2026). In the first
+/// minute of a game Cemu is still loading and building shaders
+/// (`START_WAIT`), so it is given that long.
+const SERVER_WAIT: Duration = Duration::from_secs(60);
+/// Between tries at the server while the game starts.
+const SERVER_RETRY: Duration = Duration::from_millis(250);
+
+/// The port the portal server is to listen on for the game now starting,
+/// for settings.xml (`tune_settings`): its own unless another program has
+/// it, when Windows picks a free one, as for RPCS3's.
+pub fn server_port(on: bool) -> u16 {
+    let port = if on { free_port(DEFAULT_PORT) } else { DEFAULT_PORT };
+    PORT.store(port, Ordering::Relaxed);
+    port
+}
+
+fn ours() -> Server {
+    Server::new(PORT.load(Ordering::Relaxed), SLOTS)
+}
+
+/// The Cemu whose start `prepare` saw, and whether its portal server
+/// answered.
+static ANSWERED: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+
+/// The Cemu `prepare` began asking for its server, and when.
+static ASKED: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
+
+/// Cemu's characters with each figure's id and variant, as its figure maker
+/// lists them. The server gives only the numbers, and the menu knows a
+/// figure by the name Cemu's window would show for it.
+static NAMES: Mutex<Vec<Character>> = Mutex::new(Vec::new());
+
+/// Asks the Cemu started as `pid` for its portal server while its game
+/// starts, on a thread of its own, until it answers or `SERVER_WAIT` is up.
+///
+/// Until it answers, the portal goes through Cemu's windows. That way round
+/// the two agree: each row of the window only points at the portal slot
+/// Cemu chose for the figure (`EmulatedUSBDeviceFrame.cpp` lines 283 to
+/// 308, `m_skySlots`; `LoadSkylander`, `Skylander.cpp` lines 796 to 837), so
+/// a figure put on through the window is on the portal the server reports,
+/// if maybe in another slot. The window, though, would show none of the
+/// figures the server put on, so once the server has answered it does every
+/// errand it can for the rest of the game.
+pub fn prepare(pid: u32) {
+    *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, false));
+    *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, Instant::now()));
+    std::thread::spawn(move || {
+        let until = Instant::now() + SERVER_WAIT;
+        let server = ours();
+        loop {
+            // Another Cemu started since has its own asking.
+            if *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) != Some((pid, false)) {
+                return;
+            }
+            if says_hello(&server) {
+                let mut answered = ANSWERED.lock().unwrap_or_else(PoisonError::into_inner);
+                if *answered == Some((pid, false)) {
+                    *answered = Some((pid, true));
+                }
+                return;
+            }
+            if Instant::now() >= until {
+                return;
+            }
+            std::thread::sleep(SERVER_RETRY);
+        }
+    });
+}
+
+fn says_hello(server: &Server) -> bool {
+    server.ask("hello").is_ok_and(|lines| lines == [HELLO])
+}
+
+/// The portal server of `pid`, when it answered. The Infinity Base goes
+/// through it too (infinity.rs), with no Skylanders names to wait for.
+pub(super) fn answered(pid: u32) -> Option<Server> {
+    (*ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) == Some((pid, true))).then(ours)
+}
+
+/// Whether `prepare` asked the Cemu started as `pid` for its server for all
+/// of `SERVER_WAIT` and heard nothing back: a Cemu without the server, or
+/// one that starts it only for the Skylanders portal, as v2.6-2 does
+/// (`Start`, the build's SkylanderPortalIPC.cpp line 426, read 4 November
+/// 2026), in a game played with another toy.
+pub(super) fn never_answered(pid: u32) -> bool {
+    let asked = *ASKED.lock().unwrap_or_else(PoisonError::into_inner);
+    let answered = *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner);
+    gave_up(answered, asked, pid, Instant::now())
+}
+
+fn gave_up(answered: Option<(u32, bool)>, asked: Option<(u32, Instant)>, pid: u32, now: Instant) -> bool {
+    answered == Some((pid, false))
+        && asked.is_some_and(|(seen, since)| seen == pid && now.saturating_duration_since(since) >= SERVER_WAIT)
+}
+
+/// The server, when it answered and the figures it reports can be named.
+/// Otherwise the window does the errand.
+fn server(pid: u32) -> Option<Server> {
+    answered(pid).filter(|_| !NAMES.lock().unwrap_or_else(PoisonError::into_inner).is_empty())
+}
+
+/// Which way the portal of `pid` was filled, for the log kept of the game,
+/// or `None` when `prepare` never saw it start, as for a game with no
+/// portal.
+pub fn way_used(pid: u32) -> Option<&'static str> {
+    match *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some((seen, true)) if seen == pid => Some("Omoio: the portal menu used Cemu's portal server."),
+        Some((seen, false)) if seen == pid => Some("Omoio: the portal menu used Cemu's Emulated USB Devices window."),
+        _ => None,
+    }
+}
+
+fn know_names(characters: Vec<Character>) {
+    if !characters.is_empty() {
+        *NAMES.lock().unwrap_or_else(PoisonError::into_inner) = characters;
+    }
+}
+
+/// Takes Cemu's characters from the list the portal menu keeps of them
+/// (`portal_menu::characters`, `{ "version", "characters" }`). A list kept
+/// from another Cemu names the figures all the same, and the menu reads the
+/// list again from a newer one the first time it opens.
+pub fn know_kept_names(file: &Path) {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        characters: Vec<Character>,
+    }
+    if let Some(kept) = std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<Kept>(&text).ok()) {
+        know_names(kept.characters);
+    }
+}
+
+/// Each slot's name as Cemu's window would show it, and then as the menu
+/// knows it (`shown`). The window shows the list's name for the figure's id
+/// and variant, else "Unknown (<id> <variant>)" (`FindSkylander`,
+/// `Skylander.cpp` lines 984 to 994; `UpdateSkylanderEdits`,
+/// `EmulatedUSBDeviceFrame.cpp` lines 439 to 456; v2.6), and the list is
+/// the one the figure maker offers (lines 340 to 346, `GetListSkylanders`).
+fn named(slots: &[Slot], names: &[Character]) -> Vec<String> {
+    slots.iter().map(|slot| slot.map_or_else(String::new, |(id, variant)| name_of(names, id, variant))).collect()
+}
+
+fn name_of(names: &[Character], id: u16, variant: u16) -> String {
+    let listed = names
+        .iter()
+        .find(|character| character.id == id && character.variant == variant)
+        .map_or_else(|| format!("Unknown ({id} {variant})"), |character| character.name.clone());
+    shown(&listed)
+}
+
+/// What the portal holds, as the server reports it.
+fn on_portal(server: &Server) -> Result<Vec<String>, String> {
+    let slots = server.status().map_err(|_| NOT_ANSWERING.to_string())?;
+    Ok(named(&slots, &NAMES.lock().unwrap_or_else(PoisonError::into_inner)))
+}
+
+/// Puts the figure in `file` on in `slot` through the server. The window's
+/// Load takes off what its row held first (`EmulatedUSBDeviceFrame.cpp`
+/// lines 283 to 300), and the server's `load` wants the slot empty, as
+/// RPCS3's does ("no free slot", the build's `SkylanderPortalIPC.cpp` lines
+/// 136 to 138), so a full slot is emptied and the figure tried again.
+fn load_through(server: &Server, slot: usize, file: &Path) -> Result<(), String> {
+    let path = file.to_str().ok_or(LOAD_FAILED)?;
+    let loaded = match server.load(slot, path) {
+        Err(Failed::Refused(why)) if why == "no free slot" => server.remove(slot).and_then(|()| server.load(slot, path)),
+        other => other,
+    };
+    match loaded {
+        Ok(_) => Ok(()),
+        Err(Failed::Refused(_)) => Err(LOAD_FAILED.to_string()),
+        Err(_) => Err(NOT_ANSWERING.to_string()),
+    }
+}
+
+/// Takes the figure in `slot` off through the server; a slot already empty
+/// is as good.
+fn clear_through(server: &Server, slot: usize) -> Result<(), String> {
+    match server.remove(slot) {
+        Ok(()) => Ok(()),
+        Err(Failed::Refused(why)) if why == "slot empty" => Ok(()),
+        Err(Failed::Refused(_)) => Err("Cemu couldn't take that figure off the portal.".to_string()),
+        Err(_) => Err(NOT_ANSWERING.to_string()),
+    }
+}
+
+/// Has the server make a figure of `character` into `file`, as the figure
+/// maker would (`CreateSkylander`, `Skylander.cpp` lines 857 to 898), and
+/// puts it on in `slot`, which the maker's window does itself once it has
+/// made one (`EmulatedUSBDeviceFrame.cpp` lines 311 to 319). The server
+/// won't make it over a file that is there (the build's
+/// `SkylanderPortalIPC.cpp` lines 166 to 170), and none is: the menu picks
+/// a name not taken (`portal_menu::new_figure`).
+fn create_through(server: &Server, slot: usize, character: &Character, file: &Path) -> Result<(), String> {
+    make_through(server, character, file)?;
+    load_through(server, slot, file)
+}
+
+fn make_through(server: &Server, character: &Character, file: &Path) -> Result<(), String> {
+    let path = file.to_str().ok_or(MAKE_FAILED)?;
+    match server.ask(&format!("create {} {} {path}", character.id, character.variant)) {
+        Ok(_) => Ok(()),
+        Err(Failed::Refused(_)) => Err(MAKE_FAILED.to_string()),
+        Err(_) => Err(NOT_ANSWERING.to_string()),
+    }
+}
+
+/// Whether the server fills the portal of `pid`, with no window.
+pub fn is_quiet(pid: u32) -> bool {
+    server(pid).is_some()
+}
+
+/// Makes a figure without putting it on, which only the server does.
+pub fn make(pid: u32, character: &Character, file: &Path) -> Result<bool, String> {
+    let _turn = turn();
+    server(pid).map_or(Ok(false), |server| make_through(&server, character, file).map(|()| true))
+}
+
+/// How a server was made to keep the game deaf.
+#[derive(Debug, PartialEq)]
+enum Deaf {
+    /// For `DEAF_FOR` seconds, so it has to be asked again before then.
+    ForAWhile,
+    /// Until it is told otherwise.
+    UntilTold,
+    NotAtAll,
+}
+
+/// How long the game is kept deaf by one asking, in seconds, and how often
+/// it is asked while a menu is open. Cemu then lets the game hear by itself
+/// soon after an Omoio that ended with a menu open, and one asking may go
+/// unanswered.
+const DEAF_FOR: u32 = 5;
+const DEAF_AGAIN: Duration = Duration::from_secs(2);
+
+/// Asks the server to keep the game deaf. The builds before v2.6-3 know only
+/// a plain `hush on` and answer the timed one "invalid argument"
+/// (`HandleHush`, the build's SkylanderPortalIPC.cpp, v2.6-2 and commit
+/// 5dde1dd, read 23 December 2026).
+fn deafen(server: &Server) -> Deaf {
+    match server.ask(&format!("hush on {DEAF_FOR}")) {
+        Ok(_) => Deaf::ForAWhile,
+        Err(Failed::Refused(why)) if why == "invalid argument" && server.ask("hush on").is_ok() => Deaf::UntilTold,
+        Err(_) => Deaf::NotAtAll,
+    }
+}
+
+/// Counts up each time the game is to be deaf or to hear, so what still asks
+/// for the time before stops. Held while the server is asked, so a last
+/// asking to be deaf never arrives after the one to hear.
+static HUSHES: Mutex<u64> = Mutex::new(0);
+
+/// Whether the server has the game deaf, or hearing again, as asked. Kept
+/// deaf it is asked again every `again`, until it is to hear or `gone` says
+/// so when the server doesn't answer.
+fn hush_through(server: Server, hushed: bool, again: Duration, gone: impl Fn() -> bool + Send + 'static) -> bool {
+    let mut hushes = HUSHES.lock().unwrap_or_else(PoisonError::into_inner);
+    *hushes += 1;
+    let this = *hushes;
+    if !hushed {
+        return server.ask("hush off").is_ok();
+    }
+    match deafen(&server) {
+        Deaf::NotAtAll => return false,
+        Deaf::UntilTold => return true,
+        Deaf::ForAWhile => {}
+    }
+    drop(hushes);
+    std::thread::spawn(move || loop {
+        std::thread::sleep(again);
+        let hushes = HUSHES.lock().unwrap_or_else(PoisonError::into_inner);
+        if *hushes != this || (deafen(&server) == Deaf::NotAtAll && gone()) {
+            return;
+        }
+    });
+    true
 }
 
 /// A command from Cemu's menu bar, waiting for the bar to be read if Cemu
@@ -409,11 +782,26 @@ pub fn tidy(pid: u32) {
 /// it runs and kept as the menus want them. `ProcessCommand` drops a command
 /// for a menu item that is turned off, so one that hasn't shown after
 /// `ASK_AGAIN` is taken as lost and sent again.
+///
+/// A portal server that answered keeps the game deaf itself, with no
+/// window: the build's `VPADRead` and `_KPADRead` skip every read while it
+/// is hushed, as while the window is open (vpad.cpp line 267, padscore.cpp
+/// line 474, commit 4607241), and from v2.6-3 so do `WPADRead` and the
+/// GamePad's microphone button (commit b373758). The window is used only if
+/// the server doesn't do as asked. The two are apart, and `hush off` doesn't
+/// let the game hear while the window is open, so letting it hear also closes
+/// any input settings window, which there is when the game was made deaf
+/// before the server answered.
 pub fn hush(pid: u32, hushed: bool) -> Result<(), String> {
+    let gone = move || main_window(pid).is_none();
+    let done = answered(pid).map(|server| hush_through(server, hushed, DEAF_AGAIN, gone));
     if !hushed {
         let mut quiet = quiet();
         quiet.deaf = false;
         close_shown(pid, &mut quiet);
+        return if done == Some(false) { Err(NOT_ANSWERING.to_string()) } else { Ok(()) };
+    }
+    if done == Some(true) {
         return Ok(());
     }
     quiet().deaf = true;
@@ -605,15 +993,18 @@ fn open(pid: u32) -> Result<HWND, String> {
     show_devices(pid, main, devices, START_WAIT).ok_or("Cemu's portal didn't open. Try again.".to_string())
 }
 
+/// Sends the command at least once, however little of `limit` is left.
 fn show_devices(pid: u32, main: HWND, devices: u32, limit: Duration) -> Option<HWND> {
     let until = Instant::now() + limit;
-    while Instant::now() < until {
+    loop {
         let _ = unsafe { PostMessageW(Some(main), WM_COMMAND, WPARAM(devices as usize), LPARAM(0)) };
         if let Some(window) = arrives(pid, WINDOW, RESEND) {
             return Some(window);
         }
+        if Instant::now() >= until {
+            return None;
+        }
     }
-    None
 }
 
 /// Opens the portal window as the portal menu opens, before Cemu's input
@@ -621,15 +1012,50 @@ fn show_devices(pid: u32, main: HWND, devices: u32, limit: Duration) -> Option<H
 /// no menu command at all, and the portal menu's first read waited twenty
 /// seconds and failed (6 October 2026). The menu covers the screen as it
 /// opens, and the window stays open after.
+///
+/// Cemu answers the commands it is sent in the order they came: they are
+/// all posted to its main window, and a thread's posted messages wait in one
+/// first-in, first-out queue (Microsoft's "About Messages and Message
+/// Queues"). So one sent here, even if it isn't answered within
+/// `READY_WAIT`, is answered before the input settings window that `hush`
+/// asks for next. It is sent whenever the portal window isn't showing,
+/// also while an input settings window still is, such as one Big Picture
+/// asked for that is closing, and the command is waited for when Omoio
+/// hasn't read it from the menu bar yet. Neither was so until now, and then
+/// the first read sent it only after the input settings window, the order
+/// that failed (reported on Discord, 11 October 2026: "Cemu's portal didn't
+/// open", the first time only). Nothing in Cemu 2.6 or wxWidgets 3.2.5 drops
+/// a menu command while that window is up: its modal loop hands on every
+/// message (`evtloop.cpp`, `wxGUIEventLoop::PreProcessMessage`, which only
+/// eats them around a `wxSafeYield`), and the frame drops one only for a
+/// menu item that is turned off (`framecmn.cpp`,
+/// `wxFrameBase::ProcessCommand`), which Emulated USB Devices never is
+/// (`MainWindow.cpp`, `RecreateMenu`, v2.6; all read 14 October 2026). So a
+/// command sent then waits rather than being lost, and what counts is that
+/// the portal window's is ahead of it.
+///
+/// With the portal server doing the errands, there is no window to open.
 pub fn ready(pid: u32) {
-    let _turn = turn();
-    let open_now = windows_of(pid).into_iter().map(title).collect::<Vec<_>>();
-    if open_now.iter().any(|title| title == WINDOW || title == INPUT_SETTINGS) {
+    if server(pid).is_some() {
         return;
     }
-    tidy(pid);
-    if let (Some(main), Some(devices)) = (main_window(pid), command(pid, WINDOW)) {
-        let _ = show_devices(pid, main, devices, READY_WAIT);
+    let _turn = turn();
+    if windows_of(pid).into_iter().any(|w| title(w) == WINDOW) {
+        return;
+    }
+    let until = Instant::now() + READY_WAIT;
+    let devices = loop {
+        tidy(pid);
+        if let Some(found) = command(pid, WINDOW) {
+            break Some(found);
+        }
+        if Instant::now() >= until {
+            break None;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    if let (Some(main), Some(devices)) = (main_window(pid), devices) {
+        let _ = show_devices(pid, main, devices, until.saturating_duration_since(Instant::now()));
     }
 }
 
@@ -718,6 +1144,9 @@ pub(super) fn dismiss_message(pid: u32, expected: &[&str]) -> Option<String> {
 /// The figures on the portal, by slot.
 pub fn figures(pid: u32) -> Result<Vec<String>, String> {
     let _turn = turn();
+    if let Some(server) = server(pid) {
+        return on_portal(&server);
+    }
     read(open(pid)?)
 }
 
@@ -726,6 +1155,10 @@ pub fn figures(pid: u32) -> Result<Vec<String>, String> {
 pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
     check(slot)?;
     let _turn = turn();
+    if let Some(server) = server(pid) {
+        load_through(&server, slot, file)?;
+        return on_portal(&server);
+    }
     let window = open(pid)?;
     let load = controls(window, "Button", Some("Load"))
         .into_iter()
@@ -741,7 +1174,7 @@ pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
     until(SETTLE, || !slot_now(window, slot).is_empty() || message_up(pid, &[OPEN_FIGURE]));
     if let Some(said) = dismiss_message(pid, &[OPEN_FIGURE]) {
         return Err(if said.is_empty() {
-            "Cemu couldn't put that figure on the portal.".to_string()
+            LOAD_FAILED.to_string()
         } else {
             format!("Cemu couldn't put that figure on the portal: {said}")
         });
@@ -753,6 +1186,10 @@ pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
 pub fn clear(pid: u32, slot: usize) -> Result<Vec<String>, String> {
     check(slot)?;
     let _turn = turn();
+    if let Some(server) = server(pid) {
+        clear_through(&server, slot)?;
+        return on_portal(&server);
+    }
     let window = open(pid)?;
     let button = controls(window, "Button", Some("Clear"))
         .into_iter()
@@ -816,17 +1253,27 @@ fn open_creator(pid: u32, window: HWND, slot: usize) -> Result<HWND, String> {
         out_of_sight(creator);
         return Ok(creator);
     }
+    // One pressed for before is still filling its list, and a second press
+    // would have Cemu make another after it.
+    if WAITING_LATE.load(Ordering::SeqCst) {
+        return Err(MAKER_SLOW.to_string());
+    }
     let create = controls(window, "Button", Some("Create"))
         .into_iter()
         .nth(slot)
         .ok_or(LOOKS_DIFFERENT)?;
+    input_settings_gone(pid);
     let _hurried = Hurried::new(window);
     press(create);
-    let creator =
-        wait_up_to(MAKER_WAIT, pid, |w| title(w) == CREATOR).ok_or("Cemu's figure maker didn't open. Try again.")?;
+    let Some(creator) = wait_up_to(MAKER_WAIT, pid, |w| title(w) == CREATOR) else {
+        read_when_shown(pid);
+        return Err(MAKER_SLOW.to_string());
+    };
     out_of_sight(creator);
     Ok(creator)
 }
+
+const MAKER_SLOW: &str = "Cemu's figure maker is still opening. Try again in a minute.";
 
 fn cancel_creator(creator: HWND) {
     if let Some(cancel) = controls(creator, "Button", Some("Cancel")).into_iter().next() {
@@ -836,12 +1283,84 @@ fn cancel_creator(creator: HWND) {
 
 /// Every character Cemu's figure maker offers, read from its list: the name
 /// each item shows and the id and variant it carries. The maker is closed
-/// again without making anything.
+/// again without making anything. The portal server has no list, so this
+/// is read from the window with or without it, and names the figures the
+/// server reports from then on. A maker that shows only after this stopped
+/// waiting for it is read then, for the next ask (`read_when_shown`).
 pub fn characters(pid: u32) -> Result<Vec<Character>, String> {
+    if let Some(found) = LATE.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        know_names(found.clone());
+        return Ok(found);
+    }
+    let _making = Making::new();
     let _turn = turn();
     let window = open(pid)?;
     let creator = open_creator(pid, window, 0)?;
-    let found: Vec<Character> = children(creator)
+    let found = read_list(creator);
+    cancel_creator(creator);
+    std::thread::sleep(Duration::from_millis(300));
+    if found.is_empty() {
+        Err("Couldn't read Cemu's list of characters.".to_string())
+    } else {
+        know_names(found.clone());
+        Ok(found)
+    }
+}
+
+/// A list read from a figure maker that showed after `characters` stopped
+/// waiting for it.
+static LATE: Mutex<Option<Vec<Character>>> = Mutex::new(None);
+
+/// Whether a figure maker that didn't show in time is being waited for.
+static WAITING_LATE: AtomicBool = AtomicBool::new(false);
+
+/// How long a figure maker that didn't show in time is waited for. With a
+/// game at 120 frames a second, Trap Team's, Cemu filled the maker's list
+/// for 63 seconds before it showed (28 October 2026).
+const LATE_WAIT: Duration = Duration::from_secs(180);
+
+/// Waits, on a thread of its own and holding up nothing, for a figure maker
+/// pressed for but not waited for long enough (`open_creator`), then reads
+/// its list for the next ask and closes it. Left alone it would stay open,
+/// modal, over Cemu's portal window, and come up over the game.
+fn read_when_shown(pid: u32) {
+    if WAITING_LATE.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let until = Instant::now() + LATE_WAIT;
+        let shown = loop {
+            let windows = windows_of(pid);
+            if let Some(&creator) = windows.iter().find(|&&w| title(w) == CREATOR) {
+                break Some(creator);
+            }
+            // Cemu has quit with its game.
+            if windows.is_empty() || Instant::now() >= until {
+                break None;
+            }
+            std::thread::sleep(Duration::from_millis(250));
+        };
+        if let Some(creator) = shown {
+            let _making = Making::new();
+            let _turn = turn();
+            // Another errand may have used the maker and closed it meanwhile.
+            if title(creator) == CREATOR {
+                out_of_sight(creator);
+                let found = read_list(creator);
+                cancel_creator(creator);
+                if !found.is_empty() {
+                    know_names(found.clone());
+                    *LATE.lock().unwrap_or_else(PoisonError::into_inner) = Some(found);
+                }
+            }
+        }
+        WAITING_LATE.store(false, Ordering::SeqCst);
+    });
+}
+
+/// The characters in an open figure maker's list.
+fn read_list(creator: HWND) -> Vec<Character> {
+    children(creator)
         .into_iter()
         .find(|&c| class(c) == "ComboBox")
         .map(|list| {
@@ -860,14 +1379,7 @@ pub fn characters(pid: u32) -> Result<Vec<Character>, String> {
                 })
                 .collect()
         })
-        .unwrap_or_default();
-    cancel_creator(creator);
-    std::thread::sleep(Duration::from_millis(300));
-    if found.is_empty() {
-        Err("Couldn't read Cemu's list of characters.".to_string())
-    } else {
-        Ok(found)
-    }
+        .unwrap_or_default()
 }
 
 /// Has Cemu's figure maker make a figure of `character` into `file`. Cemu
@@ -875,6 +1387,12 @@ pub fn characters(pid: u32) -> Result<Vec<Character>, String> {
 /// holds afterwards.
 pub fn create(pid: u32, slot: usize, character: &Character, file: &Path) -> Result<Vec<String>, String> {
     check(slot)?;
+    if let Some(server) = server(pid) {
+        let _turn = turn();
+        create_through(&server, slot, character, file)?;
+        return on_portal(&server);
+    }
+    let _making = Making::new();
     let _turn = turn();
     let window = open(pid)?;
     let creator = open_creator(pid, window, slot)?;
@@ -917,7 +1435,7 @@ pub fn create(pid: u32, slot: usize, character: &Character, file: &Path) -> Resu
     until(SETTLE, || !slot_now(window, slot).is_empty() || message_up(pid, &[OPEN_FIGURE, SAVE_FIGURE, CREATOR]));
     if let Some(said) = dismiss_message(pid, &[OPEN_FIGURE, SAVE_FIGURE, CREATOR]) {
         return Err(if said.is_empty() {
-            "Cemu couldn't make that figure.".to_string()
+            MAKE_FAILED.to_string()
         } else {
             format!("Cemu couldn't make that figure: {said}")
         });
@@ -928,6 +1446,257 @@ pub fn create(pid: u32, slot: usize, character: &Character, file: &Path) -> Resu
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
+    use std::sync::mpsc;
+
+    /// A few lines of Cemu's list (`Skylander.cpp` lines 64, 65, 180, 229,
+    /// 308 and 484, v2.6), as its figure maker shows them.
+    fn list() -> Vec<Character> {
+        [
+            ("Spyro", 16, 0x0000),
+            ("Series 2 Spyro", 16, 0x1801),
+            ("Tempest Timer", 212, 0x300D),
+            ("Dragonâ€™s Peak", 300, 0x0000),
+            ("King Pen", 601, 0x0000),
+            ("Hammer Slam Bowser (Nintendo Only)", 3424, 0x0000),
+        ]
+        .map(|(name, id, variant)| Character { name: name.to_string(), id, variant })
+        .to_vec()
+    }
+
+    #[test]
+    fn a_figure_the_server_reports_is_named_as_cemus_window_names_it() {
+        let list = list();
+        assert_eq!(name_of(&list, 16, 0), "Spyro");
+        assert_eq!(name_of(&list, 16, 0x1801), "Series 2 Spyro");
+        assert_eq!(name_of(&list, 300, 0), "Dragon’s Peak");
+        assert_eq!(name_of(&list, 3424, 0), "Hammer Slam Bowser");
+        // Made with the game's own variants, which the list doesn't have:
+        // the window says "Unknown (212 12302)" and the menu "Tempest Timer".
+        assert_eq!(name_of(&list, 212, 0x300E), "Tempest Timer");
+        assert_eq!(name_of(&list, 601, 0x5000), "King Pen");
+        assert_eq!(name_of(&list, 680, 21000), "Magic Lantern Crystal");
+        assert_eq!(name_of(&list, 999, 0), "Unknown (999 0)");
+        assert_eq!(named(&[None, Some((16, 0x1801))], &list), ["", "Series 2 Spyro"]);
+    }
+
+    #[test]
+    fn the_names_come_from_the_list_the_menu_kept() {
+        let file = std::env::temp_dir().join(format!("omoio-characters-wiiu-{}.json", std::process::id()));
+        let kept = r#"{"version":"2.6","characters":[{"name":"Spyro","id":16,"variant":0}]}"#;
+        std::fs::write(&file, kept).unwrap();
+        know_kept_names(&file);
+        let _ = std::fs::remove_file(&file);
+        let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(named(&[Some((16, 0)), None], &names), ["Spyro", ""]);
+    }
+
+    /// A server that reads one line, gives `answer` and closes.
+    fn answering(answer: &'static str) -> Server {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            BufReader::new(&stream).read_line(&mut String::new()).unwrap();
+            (&stream).write_all(answer.as_bytes()).unwrap();
+        });
+        Server::new(port, SLOTS)
+    }
+
+    fn nobody() -> Server {
+        Server::new(TcpListener::bind(("127.0.0.1", 0)).unwrap().local_addr().unwrap().port(), SLOTS)
+    }
+
+    #[test]
+    fn only_the_server_of_omoios_build_answers_hello() {
+        assert!(says_hello(&answering("ok cemu-portal 1\n")));
+        assert!(!says_hello(&answering("ok cemu-portal 2\n")));
+        assert!(!says_hello(&answering("ok\n")));
+        // RPCS3's server, which has no `hello` (`SkylanderPortalIPC.cpp` line 182).
+        assert!(!says_hello(&answering("error unknown command\n")));
+        // Cemu 2.6, which has no server at all.
+        assert!(!says_hello(&nobody()));
+    }
+
+    /// A server that answers as the one in the build of Cemu made for Omoio
+    /// does (`ProcessCommand`, its `SkylanderPortalIPC.cpp` lines 189 to
+    /// 252, commit 4607241), on a portal of sixteen slots, with figures made
+    /// and read where Cemu makes and reads a figure's id and variant
+    /// (`CreateSkylander`, `Skylander.cpp` lines 857 to 898;
+    /// `LoadSkylanderPath`, `EmulatedUSBDeviceFrame.cpp` lines 302 and 303).
+    /// It takes `connections` commands, one to a connection, and each line it
+    /// read comes back through `heard`.
+    fn fork_like(connections: usize) -> (Server, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tell, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            let mut portal: [Slot; SLOTS] = [None; SLOTS];
+            for _ in 0..connections {
+                let (stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                let answer = fork_answer(&mut portal, &line);
+                let _ = tell.send(line);
+                (&stream).write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        (Server::new(port, SLOTS), heard)
+    }
+
+    fn fork_answer(portal: &mut [Slot; SLOTS], line: &str) -> String {
+        let (command, rest) = line.split_once(' ').unwrap_or((line, ""));
+        match command {
+            "hello" => "ok cemu-portal 1\n".to_string(),
+            "status" => {
+                let mut text: String = portal
+                    .iter()
+                    .enumerate()
+                    .map(|(number, slot)| match slot {
+                        Some((id, variant)) => format!("slot{number} loaded {id} {variant}\n"),
+                        None => format!("slot{number} empty\n"),
+                    })
+                    .collect();
+                text.push_str("ok\n");
+                text
+            }
+            "load" => {
+                let (slot, path) = rest.split_once(' ').unwrap();
+                let Ok(data) = std::fs::read(path) else {
+                    return "error cannot open file\n".to_string();
+                };
+                if data.len() != 0x400 {
+                    return "error not a skylander file\n".to_string();
+                }
+                let id = u16::from_le_bytes([data[0x10], data[0x11]]);
+                let variant = u16::from_le_bytes([data[0x1C], data[0x1D]]);
+                let free = match slot {
+                    "-1" => portal.iter().position(Option::is_none),
+                    slot => Some(slot.parse::<usize>().unwrap()).filter(|&slot| portal[slot].is_none()),
+                };
+                let Some(slot) = free else {
+                    return "error no free slot\n".to_string();
+                };
+                portal[slot] = Some((id, variant));
+                format!("ok {slot}\n")
+            }
+            "remove" => match portal.get_mut(rest.parse::<usize>().unwrap()).map(Option::take) {
+                Some(Some(_)) => "ok\n".to_string(),
+                Some(None) => "error slot empty\n".to_string(),
+                None => "error invalid slot\n".to_string(),
+            },
+            "create" => {
+                let words: Vec<&str> = rest.splitn(3, ' ').collect();
+                let mut data = vec![0u8; 0x400];
+                data[0x10..0x12].copy_from_slice(&words[0].parse::<u16>().unwrap().to_le_bytes());
+                data[0x1C..0x1E].copy_from_slice(&words[1].parse::<u16>().unwrap().to_le_bytes());
+                std::fs::write(words[2], data).unwrap();
+                "ok\n".to_string()
+            }
+            _ => "error unknown command\n".to_string(),
+        }
+    }
+
+    #[test]
+    fn figures_go_on_and_off_through_a_server_like_the_forks() {
+        let dir = std::env::temp_dir().join(format!("omoio-cemu-portal-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let (spyro, king_pen) = (dir.join("Spyro.sky"), dir.join("King Pen.sky"));
+        let (server, heard) = fork_like(10);
+        assert!(says_hello(&server));
+        create_through(&server, 3, &Character { name: "Spyro".into(), id: 16, variant: 0 }, &spyro).unwrap();
+        // Made where Spyro is, who comes off first, as the window's Load
+        // takes off what its row held.
+        let king = Character { name: "King Pen".into(), id: 601, variant: 0x5000 };
+        create_through(&server, 3, &king, &king_pen).unwrap();
+        let slots = server.status().unwrap();
+        assert_eq!(slots.len(), 16);
+        assert_eq!(slots[3], Some((601, 0x5000)));
+        assert_eq!(slots.iter().filter(|slot| slot.is_some()).count(), 1);
+        assert_eq!(named(&slots, &list())[3], "King Pen");
+        clear_through(&server, 3).unwrap();
+        clear_through(&server, 3).unwrap();
+
+        let heard: Vec<String> = heard.iter().take(10).collect();
+        let (spyro, king_pen) = (spyro.to_str().unwrap(), king_pen.to_str().unwrap());
+        let said = [
+            "hello".to_string(),
+            format!("create 16 0 {spyro}"),
+            format!("load 3 {spyro}"),
+            format!("create 601 20480 {king_pen}"),
+            format!("load 3 {king_pen}"),
+            "remove 3".to_string(),
+            format!("load 3 {king_pen}"),
+            "status".to_string(),
+            "remove 3".to_string(),
+            "remove 3".to_string(),
+        ];
+        assert_eq!(heard, said);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn what_the_server_turns_down_or_doesnt_answer_is_said_plainly() {
+        let dir = std::env::temp_dir().join(format!("omoio-cemu-refused-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let notes = dir.join("notes.txt");
+        std::fs::write(&notes, "not a figure").unwrap();
+        let (server, _) = fork_like(2);
+        assert_eq!(load_through(&server, 0, &notes), Err(LOAD_FAILED.to_string()));
+        assert_eq!(clear_through(&server, 16), Err("Cemu couldn't take that figure off the portal.".to_string()));
+        let gone = nobody();
+        assert_eq!(load_through(&gone, 0, &notes), Err(NOT_ANSWERING.to_string()));
+        assert_eq!(clear_through(&gone, 0), Err(NOT_ANSWERING.to_string()));
+        assert_eq!(deafen(&gone), Deaf::NotAtAll);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A build that has a portal server and answers `hush` alone, `timed` when
+    /// it takes a time as v2.6-3 does.
+    fn hushing(timed: bool) -> (Server, mpsc::Receiver<String>) {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (tell, heard) = mpsc::channel();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let line = line.trim_end().to_string();
+                let known = ["hush on", "hush off"].contains(&line.as_str()) || (timed && line == "hush on 5");
+                let _ = (&stream).write_all(if known { b"ok\n" } else { b"error invalid argument\n" });
+                if tell.send(line).is_err() {
+                    return;
+                }
+            }
+        });
+        (Server::new(port, SLOTS), heard)
+    }
+
+    // One test, since what is asked for is counted for the whole program.
+    #[test]
+    fn the_game_is_kept_deaf_for_as_long_as_a_menu_is_open() {
+        let again = Duration::from_millis(20);
+        let soon = Duration::from_secs(5);
+        let (server, heard) = hushing(true);
+        let port = server.port();
+        assert!(hush_through(server, true, again, || false));
+        for _ in 0..4 {
+            assert_eq!(heard.recv_timeout(soon).unwrap(), "hush on 5");
+        }
+        assert!(hush_through(Server::new(port, SLOTS), false, again, || false));
+        let rest: Vec<String> = std::iter::from_fn(|| heard.recv_timeout(again * 10).ok()).collect();
+        assert_eq!(rest.last().map(String::as_str), Some("hush off"), "nothing asked after it: {rest:?}");
+        assert_eq!(rest.iter().filter(|line| *line == "hush off").count(), 1);
+
+        // One before it is told once, in the words it knows.
+        let (server, heard) = hushing(false);
+        assert!(hush_through(server, true, again, || false));
+        let said: Vec<String> = std::iter::from_fn(|| heard.recv_timeout(again * 10).ok()).collect();
+        assert_eq!(said, ["hush on 5", "hush on"]);
+    }
 
     #[test]
     fn a_slot_reads_as_the_menu_names_it() {
@@ -945,6 +1714,17 @@ mod tests {
         // A figure Cemu doesn't know stays as Cemu put it.
         assert_eq!(shown("Unknown (999 0)"), "Unknown (999 0)");
         assert_eq!(unknown("Unknown Spyro"), None);
+    }
+
+    #[test]
+    fn the_figure_maker_counts_as_at_work_until_its_errand_ends() {
+        let before = making();
+        {
+            let _one = Making::new();
+            let _two = Making::new();
+            assert!(making());
+        }
+        assert_eq!(making(), before);
     }
 
     fn quiet_with(closing: Vec<(isize, Instant)>) -> Quiet {
@@ -988,6 +1768,19 @@ mod tests {
         // Gone, and forgotten.
         assert!(quiet.settled(told, |_| false));
         assert!(!quiet.told_to_close(1));
+    }
+
+    #[test]
+    fn a_cemu_is_given_the_whole_wait_to_answer_before_it_is_taken_for_one_without_a_server() {
+        let asked = Instant::now();
+        let waiting = (Some((7, false)), Some((7, asked)));
+        assert!(!gave_up(waiting.0, waiting.1, 7, asked + SERVER_WAIT / 2));
+        assert!(gave_up(waiting.0, waiting.1, 7, asked + SERVER_WAIT));
+        // One that answered, or another Cemu, isn't.
+        assert!(!gave_up(Some((7, true)), waiting.1, 7, asked + SERVER_WAIT));
+        assert!(!gave_up(waiting.0, waiting.1, 8, asked + SERVER_WAIT));
+        assert!(!gave_up(Some((8, false)), Some((8, asked)), 7, asked + SERVER_WAIT));
+        assert!(!gave_up(None, None, 7, asked + SERVER_WAIT));
     }
 
     /// Needs a Cemu running and a figure file, so it runs only by hand:

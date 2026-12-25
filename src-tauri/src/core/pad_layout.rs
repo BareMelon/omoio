@@ -7,6 +7,8 @@
 //! emulator turns the places into its own console's buttons. A pad set up
 //! once then feels the same in every game.
 
+use crate::core::coop::turns::Way;
+use crate::core::keys;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::Path;
@@ -39,13 +41,105 @@ pub struct Pad {
     pub family: String,
 }
 
+/// The handler of the pad a player has when someone chose no controller for
+/// them.
+pub const NO_PAD: &str = "None";
+
+/// The handler of the keyboard and mouse, when someone chose them for a
+/// player.
+pub const KEYBOARD: &str = "Keyboard";
+
+/// The handler of the pad Omoio plays into a game itself (`Pad::omoio`).
+pub const OMOIO: &str = "Omoio";
+
+impl Pad {
+    /// No controller at all, chosen for a player so no pad is ever given to
+    /// them by itself (`fill`, `seat`, `give_lone_pad`). It is kept in the
+    /// layout like a pad. Its device is empty, which no pad plugged in has
+    /// (pads.rs names each by its name and a number), so it is never taken
+    /// for one: RPCS3's side writes such a player with RPCS3's own handler for
+    /// no pad, and Cemu's and Dolphin's leave the player's file without a
+    /// device.
+    pub fn none() -> Self {
+        Pad {
+            device: String::new(),
+            name: "No controller".to_string(),
+            handler: NO_PAD.to_string(),
+            family: generic(),
+        }
+    }
+
+    /// Whether this is `Pad::none`, no controller.
+    pub fn is_none(&self) -> bool {
+        self.handler == NO_PAD
+    }
+
+    /// The keyboard and mouse, chosen for a player the way no controller is,
+    /// and never given to anyone by itself. Its device is a name with no
+    /// number on the end, which no pad plugged in has (pads.rs names each by
+    /// its name and a number), so it is never taken for one, and being one
+    /// device, it goes to one player at a time (`give`).
+    pub fn keyboard() -> Self {
+        Pad {
+            device: "Keyboard and mouse".to_string(),
+            name: "Keyboard and mouse".to_string(),
+            handler: KEYBOARD.to_string(),
+            family: "keyboard".to_string(),
+        }
+    }
+
+    /// Whether this is `Pad::keyboard`.
+    pub fn is_keyboard(&self) -> bool {
+        self.handler == KEYBOARD
+    }
+
+    /// The pad Omoio plays into a game from `slot` of its pad server
+    /// (dsu.rs), for a friend or for two who take turns. Only ever in the
+    /// players one start is given (`with_friend`): it is never listed among
+    /// the pads plugged in, never given to a player by itself and never kept.
+    pub fn omoio(slot: u8) -> Self {
+        Pad {
+            device: format!("Omoio {slot}"),
+            name: "Omoio".to_string(),
+            handler: OMOIO.to_string(),
+            family: generic(),
+        }
+    }
+
+    /// The slot this pad is in when it is `Pad::omoio`.
+    pub fn omoio_slot(&self) -> Option<u8> {
+        self.device.strip_prefix("Omoio ").filter(|_| self.handler == OMOIO)?.parse().ok()
+    }
+
+    /// Whether a player on this is waiting for a pad to be plugged in. No
+    /// controller and the keyboard were chosen, and are there already.
+    fn waits_to_be_plugged_in(&self) -> bool {
+        !self.is_none() && !self.is_keyboard() && self.handler != OMOIO
+    }
+}
+
+fn default_mouse() -> u32 {
+    keys::DEFAULT_MOUSE
+}
+
+fn is_default_mouse(mouse: &u32) -> bool {
+    *mouse == keys::DEFAULT_MOUSE
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Player {
     pub pad: Pad,
-    /// The places whose input is not the place itself. Nothing else is kept,
-    /// so a layout nobody changed is empty.
+    /// The places whose input is not the one they start with: the place
+    /// itself on a pad, and on the keyboard the keys in `keys::default_input`.
+    /// Nothing else is kept, so a layout nobody changed is empty.
     #[serde(default)]
     pub buttons: BTreeMap<String, String>,
+    /// How fast the mouse turns a stick, in percent of each emulator's own
+    /// speed. Only the keyboard and mouse use it. It is left out of the file
+    /// while it is the default, so a layout kept before there was one reads
+    /// the same.
+    #[serde(default = "default_mouse", skip_serializing_if = "is_default_mouse")]
+    pub mouse: u32,
 }
 
 impl Player {
@@ -53,23 +147,57 @@ impl Player {
         Self {
             pad,
             buttons: BTreeMap::new(),
+            mouse: keys::DEFAULT_MOUSE,
         }
     }
 
     /// Keeps only places and inputs a layout knows, and only where they
-    /// differ.
+    /// differ from what the place starts with. On the keyboard an input is
+    /// one key or mouse input or more, separated by spaces (`keys`).
     pub fn with_buttons(pad: Pad, buttons: BTreeMap<String, String>) -> Self {
+        let keyboard = pad.is_keyboard();
         let known = |name: &str| INPUTS.contains(&name);
         let buttons = buttons
             .into_iter()
-            .filter(|(place, input)| known(place) && known(input) && place != input)
+            .filter(|(place, _)| known(place))
+            .filter_map(|(place, input)| {
+                if keyboard {
+                    let input = keys::normalise(&input)?;
+                    (input != keys::default_input(&place)).then_some((place, input))
+                } else {
+                    (known(&input) && place != input).then_some((place, input))
+                }
+            })
             .collect();
-        Self { pad, buttons }
+        Self {
+            pad,
+            buttons,
+            mouse: keys::DEFAULT_MOUSE,
+        }
     }
 
-    /// The input on this player's pad that stands for `place`.
+    /// `self` with the mouse at `percent`, kept within `keys::MOUSE_RANGE`.
+    pub fn with_mouse(mut self, percent: u32) -> Self {
+        let (slowest, fastest) = keys::MOUSE_RANGE;
+        self.mouse = percent.clamp(slowest, fastest);
+        self
+    }
+
+    /// The input on this player's pad that stands for `place`. On the
+    /// keyboard, its keys and mouse inputs separated by spaces, which `keys`
+    /// gives one by one.
     pub fn input<'a>(&'a self, place: &'a str) -> &'a str {
-        self.buttons.get(place).map_or(place, String::as_str)
+        match self.buttons.get(place) {
+            Some(input) => input,
+            None if self.pad.is_keyboard() => keys::default_input(place),
+            None => place,
+        }
+    }
+
+    /// The keys and mouse inputs a keyboard player presses for `place`, none
+    /// for a place with nothing on it.
+    pub fn keys<'a>(&'a self, place: &'a str) -> impl Iterator<Item = &'a str> {
+        self.input(place).split_whitespace()
     }
 
     /// Every place with its input, for the Controller screen.
@@ -91,20 +219,16 @@ pub struct Layouts {
 }
 
 impl Layouts {
-    /// `None` when nothing has been kept yet, or the file cannot be read.
-    pub fn load(path: &Path) -> Option<Self> {
-        let text = std::fs::read_to_string(path).ok()?;
-        serde_json::from_str(&text).ok()
+    /// `None` when nothing has been kept yet, or what was is damaged and has
+    /// been set aside. An error when the file can't be opened now.
+    pub fn load(path: &Path) -> std::io::Result<Option<Self>> {
+        let kept = super::files::read_list(path)?;
+        Ok(path.exists().then_some(kept))
     }
 
     pub fn save(&self, path: &Path) -> Result<(), String> {
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
         let text = serde_json::to_string_pretty(self).map_err(|e| e.to_string())?;
-        let temp = path.with_extension("json.writing");
-        std::fs::write(&temp, text).map_err(|e| e.to_string())?;
-        std::fs::rename(&temp, path).map_err(|e| e.to_string())
+        super::files::replace(path, text).map_err(|e| e.to_string())
     }
 
     /// A game's own players, or with an empty title id the ones for every
@@ -141,7 +265,8 @@ pub fn default_players(connected: &[Pad], spare: &[Pad]) -> Vec<Player> {
 }
 
 /// Four players from however many were found, each in their place. A player
-/// missing gets a `spare` pad no other player has.
+/// missing gets a `spare` pad no other player has. A player found with no
+/// controller (`Pad::none`) keeps none.
 pub fn fill(found: Vec<Option<Player>>, spare: &[Pad]) -> Vec<Player> {
     let taken: Vec<String> = found.iter().flatten().map(|p| p.pad.device.clone()).collect();
     let mut free = spare.iter().filter(|pad| !taken.contains(&pad.device));
@@ -161,14 +286,22 @@ pub fn fill(found: Vec<Option<Player>>, spare: &[Pad]) -> Vec<Player> {
 /// player whose own pad is not plugged in. Their buttons stay as they were.
 /// Returns whether anyone moved.
 pub fn seat(players: &mut [Player], connected: &[Pad]) -> bool {
+    seat_from(players, connected, connected)
+}
+
+/// `seat`, handing out only the pads in `seatable`, those among the pads
+/// `connected` that a player may be given without anyone choosing them
+/// (pads.rs, `seatable`). A player on any pad plugged in keeps it, and a
+/// player someone gave no controller (`Pad::none`) is not waiting for one.
+pub fn seat_from(players: &mut [Player], connected: &[Pad], seatable: &[Pad]) -> bool {
     let mut moved = false;
-    for pad in connected {
+    for pad in seatable {
         if players.iter().any(|p| p.pad.device == pad.device) {
             continue;
         }
         let waiting = players
             .iter()
-            .position(|p| !connected.iter().any(|c| c.device == p.pad.device));
+            .position(|p| p.pad.waits_to_be_plugged_in() && !connected.iter().any(|c| c.device == p.pad.device));
         if let Some(at) = waiting {
             players[at].pad = pad.clone();
             moved = true;
@@ -184,8 +317,9 @@ pub fn seat(players: &mut [Player], connected: &[Pad]) -> bool {
 /// alone even when it shows up without its XInput slot, as one does for a
 /// moment while it is switched on or off. A pad a player already has is
 /// never moved, and player 1's own pad cannot be plugged in, since this one
-/// is the only one. Their buttons stay as they were. Returns whether player 1
-/// changed.
+/// is the only one. Their buttons stay as they were. Player 1 with no
+/// controller chosen (`Pad::none`) keeps none, and player 1 on the keyboard
+/// keeps it. Returns whether player 1 changed.
 pub fn give_lone_pad(players: &mut [Player], connected: &[Pad]) -> bool {
     let [pad] = connected else {
         return false;
@@ -194,7 +328,7 @@ pub fn give_lone_pad(players: &mut [Player], connected: &[Pad]) -> bool {
     if xbox || players.iter().any(|p| p.pad.device == pad.device) {
         return false;
     }
-    let Some(first) = players.first_mut() else {
+    let Some(first) = players.first_mut().filter(|first| first.pad.waits_to_be_plugged_in()) else {
         return false;
     };
     first.pad = pad.clone();
@@ -202,14 +336,54 @@ pub fn give_lone_pad(players: &mut [Player], connected: &[Pad]) -> bool {
 }
 
 /// Gives player `at` this pad and layout. A pad another player had is swapped
-/// over, so no pad ever drives two players.
+/// over, so no pad ever drives two players, and the keyboard counts as one
+/// pad. Any number of players can have no controller (`Pad::none`), so that
+/// is never swapped.
+///
+/// Between two pads each player keeps their own buttons, as a place on one
+/// pad is the same place on any. A key means nothing on a pad and a pad's
+/// button nothing on the keyboard, so when the keyboard and a pad change
+/// hands, each player's buttons and mouse speed go with the device.
 pub fn give(players: &mut [Player], at: usize, player: Player) {
-    if let Some(other) = players.iter().position(|p| p.pad.device == player.pad.device) {
-        if other != at {
+    let mut player = player;
+    let swapped = (!player.pad.is_none())
+        .then(|| players.iter().position(|p| p.pad.device == player.pad.device))
+        .flatten()
+        .filter(|&other| other != at);
+    if let Some(other) = swapped {
+        if players[other].pad.is_keyboard() == players[at].pad.is_keyboard() {
             players[other].pad = players[at].pad.clone();
+        } else {
+            let ours = players[at].clone();
+            let theirs = std::mem::replace(&mut players[other], ours);
+            player.buttons = theirs.buttons;
+            player.mouse = theirs.mouse;
         }
     }
     players[at] = player;
+}
+
+/// The place the friend has, counted from 0: player 2 for two players, and
+/// player 1, passed between the two, for taking turns.
+pub fn friends_place(way: Way) -> usize {
+    match way {
+        Way::Two => 1,
+        Way::Turns => 0,
+    }
+}
+
+/// The players for one game with a friend in it, on `pad`: player 2's place
+/// for two players, player 1's for taking turns. Whoever had the place sits
+/// out, and the rest stay where they are. `players` is the layout as it is
+/// kept, which this leaves alone.
+pub fn with_friend(players: &[Player], way: Way, pad: Pad) -> Vec<Player> {
+    let mut players = players.to_vec();
+    let at = friends_place(way);
+    while players.len() <= at {
+        players.push(Player::on(Pad::none()));
+    }
+    players[at] = Player::on(pad);
+    players
 }
 
 /// A pad plugged in tells us more than a file does: its name as it reports
@@ -241,6 +415,27 @@ mod tests {
 
     fn devices(players: &[Player]) -> Vec<&str> {
         players.iter().map(|p| p.pad.device.as_str()).collect()
+    }
+
+    #[test]
+    fn a_friend_takes_one_place_and_the_kept_layout_stays() {
+        let kept = default_players(&[], &slots());
+        let two = with_friend(&kept, Way::Two, Pad::omoio(1));
+        assert_eq!(devices(&two), ["XInput Pad #1", "Omoio 1", "XInput Pad #3", "XInput Pad #4"]);
+        assert_eq!(two[1].pad.omoio_slot(), Some(1));
+        let turns = with_friend(&kept, Way::Turns, Pad::omoio(0));
+        assert_eq!(devices(&turns), ["Omoio 0", "XInput Pad #2", "XInput Pad #3", "XInput Pad #4"]);
+        assert_eq!(kept, default_players(&[], &slots()));
+        assert!(with_friend(&[], Way::Two, Pad::omoio(1))[0].pad.is_none());
+        assert_eq!(slots()[0].omoio_slot(), None);
+    }
+
+    #[test]
+    fn omoios_own_pad_never_makes_way_for_one_plugged_in() {
+        let mut players = with_friend(&default_players(&[], &slots()), Way::Turns, Pad::omoio(0));
+        assert!(!give_lone_pad(&mut players, &[pad("DualSense Wireless Controller 0")]));
+        seat(&mut players, &[pad("DualSense Wireless Controller 0")]);
+        assert_eq!(devices(&players)[..2], ["Omoio 0", "DualSense Wireless Controller 0"]);
     }
 
     #[test]
@@ -345,6 +540,179 @@ mod tests {
             devices(&players),
             ["XInput Pad #3", "XInput Pad #2", "XInput Pad #1", "XInput Pad #4"]
         );
+    }
+
+    #[test]
+    fn no_controller_stays_chosen_when_players_are_filled_in() {
+        let players = fill(vec![Some(Player::on(pad("XInput Pad #1"))), Some(Player::on(Pad::none())), None], &slots());
+        assert_eq!(devices(&players), ["XInput Pad #1", "", "XInput Pad #2", "XInput Pad #3"]);
+        assert!(players[1].pad.is_none());
+    }
+
+    #[test]
+    fn a_player_with_no_controller_is_not_waiting_for_one() {
+        let mut players = default_players(&[], &slots());
+        players[0] = Player::on(Pad::none());
+        let connected = [pad("vJoy Device 0"), pad("DualSense Wireless Controller 0")];
+        assert!(seat(&mut players, &connected));
+        assert_eq!(
+            devices(&players),
+            ["", "vJoy Device 0", "DualSense Wireless Controller 0", "XInput Pad #4"]
+        );
+    }
+
+    #[test]
+    fn only_seatable_pads_are_handed_out() {
+        let mut players = default_players(&[], &slots());
+        let connected = [pad("vJoy Device 0"), pad("PS4 Controller 0")];
+        assert!(seat_from(&mut players, &connected, &connected[1..]));
+        assert_eq!(
+            devices(&players),
+            ["PS4 Controller 0", "XInput Pad #2", "XInput Pad #3", "XInput Pad #4"]
+        );
+    }
+
+    #[test]
+    fn a_pad_picked_by_hand_is_kept_though_it_would_not_be_handed_out() {
+        let mut players = default_players(&[], &slots());
+        give(&mut players, 2, Player::on(pad("vJoy Device 0")));
+        let connected = [pad("vJoy Device 0"), pad("PS4 Controller 0")];
+        assert!(seat_from(&mut players, &connected, &connected[1..]));
+        assert_eq!(
+            devices(&players),
+            ["PS4 Controller 0", "XInput Pad #2", "vJoy Device 0", "XInput Pad #4"]
+        );
+    }
+
+    #[test]
+    fn a_lone_pad_leaves_player_one_with_no_controller_alone() {
+        let mut players = default_players(&[], &slots());
+        players[0] = Player::on(Pad::none());
+        assert!(!give_lone_pad(&mut players, &[pad("PS5 Controller 0")]));
+        assert!(players[0].pad.is_none());
+    }
+
+    #[test]
+    fn no_controller_is_never_swapped() {
+        let mut players = default_players(&[], &slots());
+        give(&mut players, 1, Player::on(Pad::none()));
+        give(&mut players, 3, Player::on(Pad::none()));
+        assert_eq!(devices(&players), ["XInput Pad #1", "", "XInput Pad #3", ""]);
+        // A pad another player has still swaps, and that player takes no
+        // controller in return.
+        give(&mut players, 1, Player::on(pad("XInput Pad #1")));
+        assert_eq!(devices(&players), ["", "XInput Pad #1", "XInput Pad #3", ""]);
+    }
+
+    #[test]
+    fn no_controller_is_kept_with_the_layout() {
+        let layouts = Layouts {
+            every_game: vec![Player::on(Pad::none())],
+            games: BTreeMap::new(),
+        };
+        let text = serde_json::to_string(&layouts).unwrap();
+        let back: Layouts = serde_json::from_str(&text).unwrap();
+        assert!(back.every_game[0].pad.is_none());
+        assert_eq!(back.every_game[0].pad, Pad::none());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn kept_layouts_that_cant_be_read_are_never_saved_over() {
+        let dir = std::env::temp_dir().join(format!("omoio-layouts-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let path = dir.join("controllers.json");
+        assert_eq!(Layouts::load(&path).unwrap(), None);
+        let kept = Layouts { every_game: vec![Player::on(Pad::keyboard())], games: BTreeMap::new() };
+        kept.save(&path).unwrap();
+        assert_eq!(Layouts::load(&path).unwrap().as_ref(), Some(&kept));
+
+        // Locked, it is an error rather than nothing kept.
+        let locked = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0)
+            .open(&path)
+            .unwrap();
+        assert!(Layouts::load(&path).is_err());
+        drop(locked);
+
+        // Damaged, it is out of the way of the next save.
+        std::fs::write(&path, r#"{"every_game":["#).unwrap();
+        assert_eq!(Layouts::load(&path).unwrap(), None);
+        assert!(!path.exists());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn a_keyboard_player_is_not_waiting_for_a_pad() {
+        let mut players = default_players(&[], &slots());
+        players[0] = Player::on(Pad::keyboard());
+        let connected = [pad("XInput Pad #1"), pad("PS5 Controller 0")];
+        assert!(seat(&mut players, &connected));
+        assert_eq!(
+            devices(&players),
+            ["Keyboard and mouse", "XInput Pad #1", "PS5 Controller 0", "XInput Pad #4"],
+            "pads go to the next players whose pad is missing"
+        );
+        assert!(!give_lone_pad(&mut players, &[pad("PS5 Controller 0")]));
+        let mut alone = vec![Player::on(Pad::keyboard())];
+        assert!(!give_lone_pad(&mut alone, &[pad("PS5 Controller 1")]));
+        assert!(alone[0].pad.is_keyboard());
+    }
+
+    #[test]
+    fn the_keyboard_goes_to_one_player_at_a_time() {
+        let mut players = default_players(&[], &slots());
+        give(&mut players, 0, Player::on(Pad::keyboard()));
+        give(&mut players, 2, Player::on(Pad::keyboard()));
+        assert_eq!(
+            devices(&players),
+            ["XInput Pad #3", "XInput Pad #2", "Keyboard and mouse", "XInput Pad #4"]
+        );
+    }
+
+    #[test]
+    fn buttons_go_with_the_device_between_the_keyboard_and_a_pad() {
+        let keys = BTreeMap::from([("South".to_string(), "KeyG".to_string())]);
+        let pad_buttons = BTreeMap::from([("South".to_string(), "East".to_string())]);
+        let mut players = default_players(&[], &slots());
+        players[0] = Player::with_buttons(Pad::keyboard(), keys).with_mouse(150);
+        players[1] = Player::with_buttons(pad("XInput Pad #2"), pad_buttons);
+        // Player 2 picks the keyboard, sending the buttons they had.
+        let sent = players[1].buttons.clone();
+        give(&mut players, 1, Player::with_buttons(Pad::keyboard(), sent));
+        assert!(players[1].pad.is_keyboard());
+        assert_eq!(players[1].input("South"), "KeyG", "the keys came with the keyboard");
+        assert_eq!(players[1].mouse, 150);
+        assert_eq!(players[0].pad.device, "XInput Pad #2");
+        assert_eq!(players[0].input("South"), "East", "the pad's buttons came with the pad");
+        assert_eq!(players[0].mouse, keys::DEFAULT_MOUSE);
+    }
+
+    #[test]
+    fn a_keyboard_player_keeps_only_the_keys_changed() {
+        let buttons = BTreeMap::from([
+            ("South".to_string(), "Space".to_string()),
+            ("East".to_string(), "KeyX".to_string()),
+            ("West".to_string(), "Insert".to_string()),
+            ("North".to_string(), "North".to_string()),
+        ]);
+        let player = Player::with_buttons(Pad::keyboard(), buttons);
+        assert_eq!(player.buttons.len(), 1, "{:?}", player.buttons);
+        assert_eq!(player.input("East"), "KeyX");
+        assert_eq!(player.input("South"), "Space");
+        assert_eq!(player.keys("West").collect::<Vec<_>>(), ["MouseLeft", "KeyJ"], "a refused key leaves the place as it was");
+        assert_eq!(player.keys("Guide").count(), 0);
+        assert_eq!(player.all_buttons()["LS Y+"], "KeyW");
+    }
+
+    #[test]
+    fn the_mouse_speed_is_kept_only_when_changed() {
+        let player = Player::on(Pad::keyboard()).with_mouse(1000);
+        assert_eq!(player.mouse, keys::MOUSE_RANGE.1);
+        let text = serde_json::to_string(&Player::on(Pad::keyboard())).unwrap();
+        assert!(!text.contains("\"mouse\""), "{text}");
+        let back: Player = serde_json::from_str(&serde_json::to_string(&player).unwrap()).unwrap();
+        assert_eq!(back, player);
     }
 
     #[test]

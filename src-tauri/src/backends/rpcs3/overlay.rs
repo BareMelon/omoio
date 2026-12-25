@@ -10,13 +10,19 @@
 //! their z-order, so the game ran but stayed invisible. Owning the window
 //! instead keeps it above the webview and out of the taskbar.
 
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
 use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_LMENU,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsWindow,
-    IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, GWLP_HWNDPARENT, GWL_STYLE,
-    GW_OWNER, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA,
-    WS_CAPTION, WS_POPUP, WS_SYSMENU, WS_THICKFRAME, WS_VISIBLE,
+    EnumWindows, GetForegroundWindow, GetWindow, GetWindowLongPtrW, GetWindowThreadProcessId, IsHungAppWindow,
+    IsWindow, IsWindowVisible, SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow, ShowWindowAsync,
+    GWLP_HWNDPARENT, GWL_STYLE, GW_OWNER, SHOW_WINDOW_CMD, SWP_ASYNCWINDOWPOS, SWP_FRAMECHANGED, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOW, SW_SHOWNA, WS_CAPTION, WS_POPUP, WS_SYSMENU,
+    WS_THICKFRAME, WS_VISIBLE,
 };
 
 struct Search<'a> {
@@ -140,10 +146,22 @@ pub fn ours_has_focus(game: isize, host: isize) -> bool {
 }
 
 /// Takes the game picture off the screen without touching the game. Hiding
-/// the window in front hands the keyboard to its owner, which is Omoio.
+/// the window in front hands the keyboard on to another window, which
+/// Windows picks ("ShowWindow function", SW_HIDE: "Hides the window and
+/// activates another window"). Big Picture gives its own window the front
+/// straight after.
 pub fn hide(game: isize) {
+    set_shown(HWND(game as *mut _), SW_HIDE);
+}
+
+/// ShowWindow waits for the thread the window belongs to, for ever when that
+/// has hung, and would take Omoio down with the emulator. One Windows calls
+/// hung is asked without waiting ("ShowWindowAsync function", Remarks,
+/// Microsoft Learn). Only then, since callers count on the change being made
+/// by the time they go on.
+fn set_shown(game: HWND, how: SHOW_WINDOW_CMD) {
     unsafe {
-        let _ = ShowWindow(HWND(game as *mut _), SW_HIDE);
+        let _ = if IsHungAppWindow(game).as_bool() { ShowWindowAsync(game, how) } else { ShowWindow(game, how) };
     }
 }
 
@@ -151,9 +169,7 @@ pub fn hide(game: isize) {
 /// well, which Omoio may hand over because its own window is the one in
 /// front at that moment.
 pub fn show(game: isize, activate: bool) {
-    unsafe {
-        let _ = ShowWindow(HWND(game as *mut _), if activate { SW_SHOW } else { SW_SHOWNA });
-    }
+    set_shown(HWND(game as *mut _), if activate { SW_SHOW } else { SW_SHOWNA });
     if activate {
         focus(game);
     }
@@ -163,9 +179,109 @@ pub fn show(game: isize, activate: bool) {
 /// only while its window is the one in front. Windows allows this only from
 /// the program in front, so it is asked for only when that is Omoio.
 pub fn focus(game: isize) {
-    unsafe {
-        let _ = SetForegroundWindow(HWND(game as *mut _));
+    bring_to_front(game);
+}
+
+/// Puts `window` in front, and says whether it is in front afterwards.
+///
+/// SetForegroundWindow works only for the program in front, or one that
+/// had the last keyboard or mouse input, among a few others, and says so
+/// when it is refused ("SetForegroundWindow function", Remarks, Microsoft
+/// Learn, read 14 October 2026). A game played with a pad alone, as in Big
+/// Picture, gives Omoio no such input: Omoio reads the pad itself, and a
+/// pad's state is asked for (XInputGetState), not sent to any window. So
+/// once something else is in front, a plain call fails, and before
+/// 14 October 2026 that went unnoticed. "The system automatically enables
+/// calls to SetForegroundWindow if the user presses the ALT key"
+/// ("LockSetForegroundWindow function", Remarks), so a press of Alt goes
+/// first when the plain call is refused. It goes to the window in front at
+/// that moment, which callers allow to be only Omoio's, the emulator's own
+/// main window or none; one with a menu bar may mark its menu for that
+/// moment (on the test list of 14 October 2026). Tao
+/// does the same to bring Tauri's windows forward (`force_window_active`,
+/// platform_impl/windows/window.rs, tao 0.35.3), and so do the emulators'
+/// own hand-backs. Callers decide first whether the front may be taken at
+/// all: never from another program.
+pub fn bring_to_front(window: isize) -> bool {
+    let hwnd = HWND(window as *mut _);
+    if unsafe { SetForegroundWindow(hwnd) }.as_bool() && front() == window {
+        return true;
     }
+    if !may_press_alt(&mut PRESSED.lock().unwrap_or_else(std::sync::PoisonError::into_inner), Instant::now()) {
+        return false;
+    }
+    let alt = |flags| INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 { ki: KEYBDINPUT { wVk: VK_LMENU, dwFlags: flags, ..Default::default() } },
+    };
+    let presses = [alt(KEYBD_EVENT_FLAGS(0)), alt(KEYEVENTF_KEYUP)];
+    unsafe {
+        SendInput(&presses, std::mem::size_of::<INPUT>() as i32);
+        let _ = SetForegroundWindow(hwnd);
+    }
+    front() == window
+}
+
+/// At most this many presses of Alt in `PRESS_SPELL`, whoever asks. Each
+/// hand-over watches only briefly, but Omoio's window coming to the front
+/// starts one too, so something that kept taking the front from the game
+/// would otherwise be answered with Alt after Alt for as long as it went on.
+const PRESSES: usize = 6;
+const PRESS_SPELL: Duration = Duration::from_secs(10);
+
+static PRESSED: Mutex<Vec<Instant>> = Mutex::new(Vec::new());
+
+/// Whether another press of Alt fits in the spell, and if so counts it.
+fn may_press_alt(pressed: &mut Vec<Instant>, now: Instant) -> bool {
+    pressed.retain(|&at| now.duration_since(at) < PRESS_SPELL);
+    if pressed.len() >= PRESSES {
+        return false;
+    }
+    pressed.push(now);
+    true
+}
+
+/// Whether a button of the mouse is down now, whichever hand it is set for.
+pub fn mouse_down() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_LBUTTON, VK_RBUTTON};
+    [VK_LBUTTON, VK_RBUTTON].iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16 & 0x8000 != 0)
+}
+
+/// The window in front, or 0 for none. Windows has none for a moment while
+/// one window loses the front to another ("GetForegroundWindow function",
+/// Return value, Microsoft Learn).
+pub fn front() -> isize {
+    unsafe { GetForegroundWindow() }.0 as isize
+}
+
+/// The process a window belongs to, 0 for none.
+pub fn process_of(window: isize) -> u32 {
+    let mut pid = 0u32;
+    unsafe { GetWindowThreadProcessId(HWND(window as *mut _), Some(&mut pid)) };
+    pid
+}
+
+/// Whether another window owns this one, as a program owns its dialogs and
+/// messages.
+pub fn has_owner(window: isize) -> bool {
+    unsafe { GetWindow(HWND(window as *mut _), GW_OWNER) }.is_ok()
+}
+
+/// Whether the window can be used, which it can't while a message has to be
+/// answered first.
+pub fn enabled(window: isize) -> bool {
+    unsafe { windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled(HWND(window as *mut _)) }.as_bool()
+}
+
+/// Whether the window sits where Omoio puts an emulator's windows it works
+/// in out of sight, at -32000 (backends/qt.rs, `out_of_sight`), or past it,
+/// as Cemu's starts (backends/cemu/mod.rs). Nothing there is for the player
+/// to read.
+pub fn off_screen(window: isize) -> bool {
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(window as *mut _), &mut rect) }.is_ok()
+        && rect.left <= -30000
+        && rect.top <= -30000
 }
 
 /// Whether the window in front belongs to one of these processes. Asked by
@@ -185,17 +301,42 @@ pub fn place(game: isize, x: i32, y: i32, width: i32, height: i32) {
     if width <= 0 || height <= 0 {
         return;
     }
-    unsafe {
-        // Not activated and not reordered: moving the picture should never
-        // steal focus from whatever the user is doing.
-        let _ = SetWindowPos(
-            HWND(game as *mut _),
-            None,
-            x,
-            y,
-            width,
-            height,
-            SWP_NOACTIVATE | SWP_NOZORDER,
-        );
+    // Asked every 400 ms while a game runs (session.rs, `watch`). A window
+    // already where it belongs isn't sent the move again: each one is a
+    // message the emulator's window thread has to answer, which Dolphin's
+    // also runs its interface on, and players reported "constant periodical
+    // lags" on the Wii (Discord, ShadowMasterHDX, December 2026). That these
+    // moves caused it is not shown.
+    let mut rect = windows::Win32::Foundation::RECT::default();
+    let read = unsafe { windows::Win32::UI::WindowsAndMessaging::GetWindowRect(HWND(game as *mut _), &mut rect) }.is_ok();
+    if read && (rect.left, rect.top, rect.right - rect.left, rect.bottom - rect.top) == (x, y, width, height) {
+        return;
+    }
+    let window = HWND(game as *mut _);
+    // Not activated and not reordered: moving the picture should never
+    // steal focus from whatever the user is doing.
+    let mut how = SWP_NOACTIVATE | SWP_NOZORDER;
+    // As in `set_shown`: a hung window is never waited for.
+    if unsafe { IsHungAppWindow(window) }.as_bool() {
+        how |= SWP_ASYNCWINDOWPOS;
+    }
+    let _ = unsafe { SetWindowPos(window, None, x, y, width, height, how) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn alt_is_pressed_at_most_six_times_in_ten_seconds() {
+        let start = Instant::now();
+        let mut pressed = Vec::new();
+        for _ in 0..PRESSES {
+            assert!(may_press_alt(&mut pressed, start));
+        }
+        assert!(!may_press_alt(&mut pressed, start + Duration::from_secs(9)));
+        // Once the first ones are ten seconds old there is room again.
+        assert!(may_press_alt(&mut pressed, start + PRESS_SPELL));
+        assert_eq!(pressed.len(), 1);
     }
 }

@@ -16,24 +16,33 @@
 //! than Windows' (`dialogs=none`), which open faster and answer UI Automation
 //! like the rest. Nothing moves the mouse. How this was proven is in
 //! docs/what-we-verified.md, "Skylanders".
+//!
+//! An RPCS3 from 10 October 2026 on also has a portal server, which puts
+//! figures on and takes them off at once, with no window (portal_ipc.rs).
+//! When it answers as the game starts, the figures go through it, and the
+//! manager opens only to make a figure or list the characters, which the
+//! server can't. Anything the server turns down or doesn't answer goes
+//! through the manager as before.
 
+use super::portal_ipc::{self, Failed, Server, Slot};
 use crate::backends::qt::{
     self, all_windows, arrives, class, gone, hide, key, name, open_menus, out_of_sight, process_of, showing, soon,
     title, value, visible, Automation as Qt, WAIT,
 };
+use crate::backends::Listed;
 use crate::core::figures::{self, Character};
 use std::path::Path;
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Mutex, MutexGuard, PoisonError, TryLockError};
 use std::time::Duration;
 #[cfg(test)]
 use std::time::Instant;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::IUIAutomationElement;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_DOWN, VK_ESCAPE,
-    VK_LMENU, VK_RETURN, VK_UP,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_ESCAPE,
+    VK_LMENU, VK_RETURN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, PostMessageW, SetForegroundWindow, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_CLOSE};
 
 /// How many figures RPCS3's portal window holds (`UI_SKY_NUM`).
 pub const SLOTS: usize = 8;
@@ -66,8 +75,9 @@ const MAKER_BOX: &str = "gui_application.skylanders_creator.QLineEdit";
 const MAKER_BUTTON: &str = "gui_application.skylanders_creator.QPushButton";
 const MAKER_LIST: &str = "gui_application.skylanders_creator.QComboBox";
 const MAKER_TYPING: &str = "gui_application.skylanders_creator.QComboBox.QLineEdit";
-const FILE_NAME: &str = "gui_application.QFileDialog.fileNameEdit";
-const FILE_BUTTON: &str = "gui_application.QFileDialog.buttonBox.QPushButton";
+/// Qt's own file windows, the same for every one of RPCS3's managers.
+pub(super) const FILE_NAME: &str = "gui_application.QFileDialog.fileNameEdit";
+pub(super) const FILE_BUTTON: &str = "gui_application.QFileDialog.buttonBox.QPushButton";
 
 const LOOKS_DIFFERENT: &str = "RPCS3's portal looks different from what Omoio knows.";
 const NOT_READY: &str = "RPCS3's portal isn't ready yet. Try again in a moment.";
@@ -75,22 +85,124 @@ const LOAD_FAILED: &str = "RPCS3 couldn't put that figure on the portal. It may 
 const MAKE_FAILED: &str = "RPCS3 couldn't make that figure. Try again.";
 
 /// How long RPCS3 may take to show its main window after it starts.
-const START_WAIT: Duration = Duration::from_secs(30);
-/// How long one step through the figure maker's list may take to show. The
-/// list stops moving at either end, which is how its ends are found, so a
-/// step that hasn't shown by then gets `END_WAIT` more before it counts as
-/// the end: a game starting can keep RPCS3 too busy to answer at once, and
-/// a list cut short would be kept until RPCS3 updates.
-const STEP_WAIT: Duration = Duration::from_millis(300);
-const END_WAIT: Duration = Duration::from_secs(1);
+pub(super) const START_WAIT: Duration = Duration::from_secs(30);
 
-/// One errand in RPCS3's windows at a time: the manager opening while a game
+/// How long the portal server may take to answer once RPCS3's main window
+/// shows. RPCS3 starts it before that window and again as the game boots
+/// (portal_ipc.rs), so this covers only the moment between the two.
+const SERVER_WAIT: Duration = Duration::from_secs(5);
+/// Between tries at the server while the game starts.
+const SERVER_RETRY: Duration = Duration::from_millis(100);
+
+/// One errand on the portal at a time: the manager opening while a game
 /// starts and a figure the user picked meanwhile would each open windows the
 /// other is waiting for, and one clears away the windows another left open.
+/// The server's errands take their turn too, so a figure picked as the game
+/// starts waits until it is known which way it goes. The Infinity Base's
+/// errands (infinity.rs) take the same turn, as they work the same windows.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn turn() -> MutexGuard<'static, ()> {
+pub(super) fn turn() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// The turn when no errand has it, for something that only gets a manager
+/// ready and so never waits behind an errand already at work on it.
+pub(super) fn free_turn() -> Option<MutexGuard<'static, ()>> {
+    match ONE_AT_A_TIME.try_lock() {
+        Ok(turn) => Some(turn),
+        Err(TryLockError::Poisoned(poisoned)) => Some(poisoned.into_inner()),
+        Err(TryLockError::WouldBlock) => None,
+    }
+}
+
+/// The RPCS3 whose start `prepare` saw, and whether its portal server
+/// answered then.
+static ANSWERED: Mutex<Option<(u32, bool)>> = Mutex::new(None);
+
+/// RPCS3's characters with each figure's id and variant, as its figure maker
+/// lists them. The server gives only the numbers, and the menu knows a
+/// figure by the name RPCS3's manager would show for it.
+static NAMES: Mutex<Vec<Character>> = Mutex::new(Vec::new());
+
+/// The portal server of `pid`, when it answered as the game started and the
+/// figures it reports can be named. Otherwise the manager does the errand.
+///
+/// A game booted again inside the same RPCS3, from its own menu, keeps the
+/// pid while RPCS3 stops its server and starts it again (portal_ipc.rs), so
+/// a server that didn't answer as the game first started is asked again
+/// each time rather than left to the manager for the rest of the RPCS3's
+/// life (GitHub #38: after a restart the game saw no figure change until
+/// Omoio was started again).
+fn server(pid: u32) -> Option<Server> {
+    if NAMES.lock().unwrap_or_else(PoisonError::into_inner).is_empty() {
+        return None;
+    }
+    let mut answered = ANSWERED.lock().unwrap_or_else(PoisonError::into_inner);
+    match *answered {
+        Some((seen, true)) if seen == pid => Some(portal_ipc::ours()),
+        Some((seen, false)) if seen == pid => {
+            let server = portal_ipc::ours();
+            server.status().is_ok().then(|| {
+                *answered = Some((pid, true));
+                server
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Whether the server fills the portal of `pid`, with no window.
+pub fn is_quiet(pid: u32) -> bool {
+    server(pid).is_some()
+}
+
+/// Which way the portal of `pid` was filled, for the log kept of the game,
+/// or `None` when `prepare` never saw it start, as for a game with no
+/// portal.
+pub fn way_used(pid: u32) -> Option<&'static str> {
+    match *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) {
+        Some((seen, true)) if seen == pid => Some("Omoio: the portal menu used RPCS3's portal server."),
+        Some((seen, false)) if seen == pid => Some("Omoio: the portal menu used RPCS3's Skylanders Manager."),
+        _ => None,
+    }
+}
+
+fn know_names(characters: Vec<Character>) {
+    if !characters.is_empty() {
+        *NAMES.lock().unwrap_or_else(PoisonError::into_inner) = characters;
+    }
+}
+
+/// Takes RPCS3's characters from the list the portal menu keeps of them
+/// (`portal_menu::characters`, `{ "version", "characters" }`). A list kept
+/// from an older RPCS3 names the figures all the same, and the menu reads
+/// the list again from a newer one the first time it opens.
+pub fn know_kept_names(file: &Path) {
+    #[derive(serde::Deserialize)]
+    struct Kept {
+        characters: Vec<Character>,
+    }
+    if let Some(kept) = std::fs::read_to_string(file).ok().and_then(|text| serde_json::from_str::<Kept>(&text).ok()) {
+        know_names(kept.characters);
+    }
+}
+
+/// Each slot's name as the manager would show it: its list's name for the
+/// id and variant (`rpcs3qt/skylander_dialog.cpp` lines 779 to 806; the
+/// same list the figure maker offers, lines 511 to 523), else its "Unknown"
+/// line, which `shown` names where Omoio can.
+fn named(slots: &[Slot]) -> Vec<String> {
+    let names = NAMES.lock().unwrap_or_else(PoisonError::into_inner);
+    slots.iter().map(|slot| slot.map_or_else(String::new, |(id, variant)| name_of(&names, id, variant))).collect()
+}
+
+fn name_of(names: &[Character], id: u16, variant: u16) -> String {
+    names
+        .iter()
+        .find(|character| character.id == id && character.variant == variant)
+        .map(|character| character.name.clone())
+        .unwrap_or_else(|| shown(&format!("Unknown (Id:{id} Var:{variant})")))
 }
 
 /// UI Automation, with RPCS3's words for what goes wrong in its windows.
@@ -130,7 +242,7 @@ fn press(button: &IUIAutomationElement, window: HWND) -> Result<(), String> {
     qt::press(button, window).ok_or_else(|| LOOKS_DIFFERENT.to_string())
 }
 
-fn main_window(pid: u32) -> Option<HWND> {
+pub(super) fn main_window(pid: u32) -> Option<HWND> {
     all_windows(pid).into_iter().find(|&window| title(window).starts_with(MAIN_TITLE))
 }
 
@@ -143,12 +255,29 @@ fn owned_by_rpcs3(pid: u32, window: HWND) -> bool {
 /// A window RPCS3 put up by itself, such as an error: one of its dialogs
 /// other than those Omoio opens. Qt's menus, titled "RPCS3" like the
 /// program, are windows of their own kind.
-fn is_message(pid: u32, window: HWND) -> bool {
+pub(super) fn is_message(pid: u32, window: HWND) -> bool {
     let title = title(window);
     owned_by_rpcs3(pid, window)
         && !title.is_empty()
         && !class(window).contains("Popup")
-        && ![MANAGER, CREATOR, OPEN_FIGURE, SAVE_FIGURE].contains(&title.as_str())
+        && !opened_by_omoio(&title)
+}
+
+/// Whether one of RPCS3's windows is one Omoio opens, by its title: the
+/// Skylanders Manager's here, the Infinity Manager's (infinity.rs) and the
+/// Dimensions Manager's (dimensions.rs). The Infinity Manager is owned by
+/// RPCS3's main window and titled like any of its messages
+/// (`infinity_dialog::get_dlg`, rpcs3qt/main_window.cpp lines 3211 to 3215,
+/// and infinity_dialog.cpp line 718, RPCS3/rpcs3 b2e52d6, read 4 November
+/// 2026), so without its titles here the game would be left deaf after the
+/// base menu, with the keyboard on the manager, and Return would be pressed
+/// on its figure maker. The Dimensions Manager is made the same way
+/// (main_window.cpp lines 3217 to 3221, dimensions_dialog.cpp line 573),
+/// and its Figure Mover would be pressed away with Return the same.
+fn opened_by_omoio(title: &str) -> bool {
+    [MANAGER, CREATOR, OPEN_FIGURE, SAVE_FIGURE].contains(&title)
+        || super::infinity::WINDOWS.contains(&title)
+        || super::dimensions::WINDOWS.contains(&title)
 }
 
 /// Hands the keyboard back to the game's window when one of RPCS3's own
@@ -185,7 +314,7 @@ pub fn give_back_to_game(pid: u32) {
 
 /// Closes a message RPCS3 put up, so it doesn't sit over the game, and says
 /// whether there was one.
-fn dismiss_message(pid: u32) -> bool {
+pub(super) fn dismiss_message(pid: u32) -> bool {
     let Some(message) = showing(pid).into_iter().find(|&w| is_message(pid, w)) else {
         return false;
     };
@@ -199,12 +328,18 @@ fn dismiss_message(pid: u32) -> bool {
 /// figure maker. Each is modal, and the manager's buttons would open another
 /// over it. A message that won't close is left after a few tries.
 fn put_away_leftovers(pid: u32) {
+    put_away(pid, &[OPEN_FIGURE, SAVE_FIGURE, CREATOR]);
+}
+
+/// Closes RPCS3's messages, then the windows titled as in `leftovers`, in
+/// that order: a file window before the figure maker it opened over.
+pub(super) fn put_away(pid: u32, leftovers: &[&str]) {
     for _ in 0..3 {
         if !dismiss_message(pid) {
             break;
         }
     }
-    for leftover in [OPEN_FIGURE, SAVE_FIGURE, CREATOR] {
+    for &leftover in leftovers {
         for window in showing(pid).into_iter().filter(|&w| title(w) == leftover) {
             key(window, VK_ESCAPE);
             gone(window);
@@ -257,8 +392,9 @@ fn find_menu_item(automation: &Automation, pid: u32, menus: &IUIAutomationElemen
 }
 
 /// Gets the portal ready while a Skylanders game starts: RPCS3's main window
-/// is hidden the moment it shows, and the manager opened behind it, so the
-/// first figure goes on as quickly as any other.
+/// is hidden the moment it shows. When the portal server answers, that is
+/// all. When it doesn't, the manager is opened behind the main window, so
+/// the first figure goes on as quickly as any other.
 pub fn prepare(pid: u32) {
     std::thread::spawn(move || {
         let Some(main) = soon(START_WAIT, || main_window(pid).filter(|&window| visible(window))) else {
@@ -266,12 +402,30 @@ pub fn prepare(pid: u32) {
         };
         hide(main);
         let _turn = turn();
+        let answers = answers_soon();
+        *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, answers));
+        if server(pid).is_some() {
+            return;
+        }
         if let Ok(automation) = Automation::new() {
             if let Ok(window) = manager(&automation, pid) {
                 warm_up(&automation, pid, window);
             }
         }
     });
+}
+
+fn answers_soon() -> bool {
+    let until = std::time::Instant::now() + SERVER_WAIT;
+    loop {
+        if portal_ipc::ours().status().is_ok() {
+            return true;
+        }
+        if std::time::Instant::now() >= until {
+            return false;
+        }
+        std::thread::sleep(SERVER_RETRY);
+    }
 }
 
 /// Opens one of Qt's file windows and closes it again, unseen, while the game
@@ -298,18 +452,19 @@ fn warm_up(automation: &Automation, pid: u32, window: HWND) {
     give_back_to_game(pid);
 }
 
-/// Keeps RPCS3's main window hidden while the game runs, and closes RPCS3
-/// once the game's window `game` has gone: with its main window there, RPCS3
-/// would otherwise carry on, out of sight, after the game.
-pub fn tidy(pid: u32, game: isize) {
-    let Some(main) = main_window(pid) else {
-        return;
-    };
-    if !unsafe { IsWindow(Some(HWND(game as *mut _))) }.as_bool() {
-        let _ = unsafe { PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    } else if visible(main) {
+/// Keeps RPCS3's main window hidden while the game runs.
+pub fn tidy(pid: u32) {
+    if let Some(main) = main_window(pid).filter(|&main| visible(main)) {
         hide(main);
     }
+}
+
+/// Closes RPCS3 once its game is over: with its main window there, RPCS3
+/// would otherwise carry on, out of sight, after the game. Asked once, by the
+/// session, only when no game window has been there for a while, so a game
+/// window RPCS3 only made again never ends the game.
+pub fn close_after_game(pid: u32) -> bool {
+    main_window(pid).is_some_and(|main| unsafe { PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok())
 }
 
 fn check(slot: usize) -> Result<(), String> {
@@ -388,6 +543,17 @@ fn choose_file(automation: &Automation, picker: HWND, file: &Path) -> Result<(),
 /// The figures on the portal, by slot.
 pub fn figures(pid: u32) -> Result<Vec<String>, String> {
     let _turn = turn();
+    on_portal(pid)
+}
+
+/// What the portal holds, from the server when it answers, else from the
+/// manager. Both count the slots alike: the manager's row `i` shows the
+/// portal's slot `i` (`skylander_dialog.cpp` lines 779 to 806), and its
+/// buttons in row `i` load and clear that slot (lines 725 to 777).
+fn on_portal(pid: u32) -> Result<Vec<String>, String> {
+    if let Some(slots) = server(pid).and_then(|server| server.status().ok()) {
+        return Ok(named(&slots));
+    }
     let automation = Automation::new()?;
     let window = manager(&automation, pid)?;
     read(&automation, window)
@@ -398,6 +564,9 @@ pub fn figures(pid: u32) -> Result<Vec<String>, String> {
 pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
     check(slot)?;
     let _turn = turn();
+    if server(pid).is_some_and(|server| load_through(&server, slot, file)) {
+        return on_portal(pid);
+    }
     let automation = Automation::new()?;
     let window = manager(&automation, pid)?;
     put_away_leftovers(pid);
@@ -408,10 +577,38 @@ pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
     settled(&automation, pid, window, LOAD_FAILED)
 }
 
+/// Whether the server put the figure on. The manager's Load takes off what
+/// the slot held first (`skylander_dialog.cpp` lines 753 to 777), and the
+/// server's `load` wants the slot empty, so a full slot is emptied and the
+/// figure tried again. A figure turned down for any other reason goes
+/// through the manager, which takes some files the server doesn't, such as
+/// one longer than a figure (`SkylanderPortalIPC.cpp` lines 74 to 86), and
+/// says what went wrong in RPCS3's own message.
+fn load_through(server: &Server, slot: usize, file: &Path) -> bool {
+    let Some(path) = file.to_str() else {
+        return false;
+    };
+    match server.load(slot, path) {
+        Ok(_) => true,
+        Err(Failed::Refused(why)) if why == "no free slot" => server.remove(slot).is_ok() && server.load(slot, path).is_ok(),
+        Err(_) => false,
+    }
+}
+
 /// Takes the figure in `slot` off the portal, and returns what is left.
 pub fn clear(pid: u32, slot: usize) -> Result<Vec<String>, String> {
     check(slot)?;
     let _turn = turn();
+    if let Some(server) = server(pid) {
+        let off = match server.remove(slot) {
+            Ok(()) => true,
+            Err(Failed::Refused(why)) => why == "slot empty",
+            Err(_) => false,
+        };
+        if off {
+            return on_portal(pid);
+        }
+    }
     let automation = Automation::new()?;
     let window = manager(&automation, pid)?;
     let manager = automation.window(window)?;
@@ -439,6 +636,15 @@ pub fn create(pid: u32, slot: usize, character: &Character, file: &Path) -> Resu
     if let Err(problem) = make(&automation, pid, maker, character, file) {
         put_away_leftovers(pid);
         return Err(problem);
+    }
+    // The manager shows the new figure only at its next look at the portal,
+    // up to half a second later (`skylander_dialog.cpp` lines 706 to 709),
+    // where the server sees it at once.
+    if server(pid).is_some() {
+        if dismiss_message(pid) {
+            return Err(MAKE_FAILED.to_string());
+        }
+        return on_portal(pid);
     }
     settled(&automation, pid, window, MAKE_FAILED)
 }
@@ -477,7 +683,7 @@ fn make(automation: &Automation, pid: u32, maker: HWND, character: &Character, f
 
 /// Every character RPCS3's figure maker offers. The maker is closed again
 /// without making anything.
-pub fn characters(pid: u32) -> Result<Vec<Character>, String> {
+pub fn characters(pid: u32) -> Result<Listed<Character>, String> {
     let _turn = turn();
     let automation = Automation::new()?;
     let window = manager(&automation, pid)?;
@@ -490,17 +696,19 @@ pub fn characters(pid: u32) -> Result<Vec<Character>, String> {
     key(maker, VK_ESCAPE);
     gone(maker);
     match found {
-        Ok(found) if !found.is_empty() => Ok(found),
+        Ok(found) if !found.items.is_empty() => {
+            know_names(found.items.clone());
+            Ok(found)
+        }
         _ => Err("Couldn't read RPCS3's list of characters.".to_string()),
     }
 }
 
-/// The figure maker's list, read one step at a time. Each step fills the ID
-/// and Variant boxes for the character it lands on, and the arrow keys take
-/// the steps. The list is sorted by name and opens on Whirlwind, so it is
-/// read down to the end, then up to the top; an end is where a step changes
-/// nothing.
-fn list(automation: &Automation, maker: HWND) -> Result<Vec<Character>, String> {
+/// The figure maker's list, read one step at a time (qt.rs, `step_through`).
+/// Each step fills the ID and Variant boxes for the character it lands on.
+/// The list is sorted by name and opens on Whirlwind (skylander_dialog.cpp
+/// lines 520 to 523, RPCS3 master eee3f0f, read 6 November 2026).
+fn list(automation: &Automation, maker: HWND) -> Result<Listed<Character>, String> {
     let window = automation.window(maker)?;
     let shown = automation.first(&window, MAKER_LIST)?;
     let boxes = automation.all(&window, MAKER_BOX);
@@ -510,28 +718,13 @@ fn list(automation: &Automation, maker: HWND) -> Result<Vec<Character>, String> 
     // The arrows go to the widget with the keyboard, which has to be the
     // list's own typing box rather than one of the others.
     let typing = automation.first(&window, MAKER_TYPING)?;
-    unsafe { typing.SetFocus() }.map_err(|_| LOOKS_DIFFERENT.to_string())?;
     let read = || (value(&shown), value(id_box), value(variant_box));
+    let steps = qt::step_through(maker, &typing, read).ok_or(LOOKS_DIFFERENT)?;
     let mut found: Vec<Character> = Vec::new();
-    let mut now = read();
-    keep(&mut found, &now);
-    for arrow in [VK_DOWN, VK_UP] {
-        loop {
-            key(maker, arrow);
-            // A read can land half way through a step, between the list and
-            // the boxes, so a change counts once two reads agree on it.
-            let moved = || {
-                let first = read();
-                (first != now && read() == first).then_some(first)
-            };
-            let Some(next) = soon(STEP_WAIT, moved).or_else(|| soon(END_WAIT, moved)) else {
-                break;
-            };
-            keep(&mut found, &next);
-            now = next;
-        }
+    for step in &steps.seen {
+        keep(&mut found, step);
     }
-    Ok(found)
+    Ok(Listed { items: found, whole: steps.whole })
 }
 
 /// Adds what one step showed, once. "--Unknown--" leaves the boxes as the
@@ -561,6 +754,56 @@ mod tests {
         assert_eq!(shown("Unknown (Id:999 Var:0)"), "Unknown (Id:999 Var:0)");
         assert_eq!(unknown("Unknown (Id:16 Var:6145)"), Some((16, 0x1801)));
         assert_eq!(unknown("Unknown Spyro"), None);
+    }
+
+    #[test]
+    fn a_figure_the_server_reports_is_named_as_the_manager_names_it() {
+        // A few lines of RPCS3's list (`skylander_dialog.cpp` lines 68 and 184).
+        let list = [("Spyro", 16, 0x0000), ("Series 2 Spyro", 16, 0x1801), ("Tempest Timer", 212, 0x300D)]
+            .map(|(name, id, variant)| Character { name: name.to_string(), id, variant });
+        assert_eq!(name_of(&list, 16, 0), "Spyro");
+        assert_eq!(name_of(&list, 16, 0x1801), "Series 2 Spyro");
+        assert_eq!(name_of(&list, 212, 0x300D), "Tempest Timer");
+        // The trap as Trap Team makes it, which the manager calls "Unknown
+        // (Id:212 Var:12302)" and the menu "Tempest Timer".
+        assert_eq!(name_of(&list, 212, 0x300E), "Tempest Timer");
+        // A Creation Crystal, which no list has.
+        assert_eq!(name_of(&list, 680, 0x5208), "Magic Lantern Crystal");
+        assert_eq!(name_of(&list, 999, 0), "Unknown (Id:999 Var:0)");
+    }
+
+    #[test]
+    fn the_names_come_from_the_list_the_menu_kept() {
+        let file = std::env::temp_dir().join(format!("omoio-characters-ps3-{}.json", std::process::id()));
+        let kept = r#"{"version":"0.0.43-20275-68e0d602","characters":[{"name":"Spyro","id":16,"variant":0}]}"#;
+        std::fs::write(&file, kept).unwrap();
+        know_kept_names(&file);
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(named(&[Some((16, 0)), None, Some((999, 0))]), ["Spyro", "", "Unknown (Id:999 Var:0)"]);
+    }
+
+    #[test]
+    fn the_managers_windows_are_omoios_and_rpcs3s_messages_are_not() {
+        for title in ["Skylanders Manager", "Skylander Creator", "Select Skylander File", "Create Skylander File"] {
+            assert!(opened_by_omoio(title), "{title}");
+        }
+        for title in ["Infinity Manager", "Figure Creator", "Select Infinity File", "Create Figure File"] {
+            assert!(opened_by_omoio(title), "{title}");
+        }
+        // RPCS3's own messages over the Infinity Manager and its figure
+        // maker (infinity_dialog.cpp lines 866, 873 and 589).
+        for title in ["Failed to open the figure file!", "Failed to read the figure file!", "Failed to create figure file!"] {
+            assert!(!opened_by_omoio(title), "{title}");
+        }
+        for title in ["Dimensions Manager", "Figure Creator", "Figure Mover", "Select Dimensions File", "Create Figure File"] {
+            assert!(opened_by_omoio(title), "{title}");
+        }
+        // RPCS3's own messages over the Dimensions Manager's figure maker
+        // (dimensions_dialog.cpp lines 473 and 451). The manager's own two
+        // are titled as the Infinity Manager's above (lines 746 and 753).
+        for title in ["Failed to create minifig file!", "Error converting value"] {
+            assert!(!opened_by_omoio(title), "{title}");
+        }
     }
 
     #[test]
@@ -597,6 +840,8 @@ mod tests {
         assert!(cleared[0].is_empty(), "slot 1 is empty again: {cleared:?}");
         let started = Instant::now();
         let list = characters(pid).unwrap();
+        assert!(list.whole, "the read reached both ends of the list");
+        let list = list.items;
         println!("{} characters in {:?}", list.len(), started.elapsed());
         assert!(list.iter().any(|c| c.name == "Spyro" && c.id == 16 && c.variant == 0));
         // Beside the figure, in a small folder like Omoio's own: Qt's save

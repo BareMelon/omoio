@@ -22,19 +22,21 @@ use crate::backends::qt::{
     self, all_windows, arrives, class, gone, hide, key, name, open_menus, out_of_sight, owned_by, process_of,
     showing, soon, title, value, visible, Automation as Qt, WAIT,
 };
+use crate::backends::Listed;
 use crate::core::figures::{self, Character};
 use std::path::Path;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::UI::Accessibility::{
-    IUIAutomationElement, UIA_ButtonControlTypeId, UIA_EditControlTypeId, UIA_RadioButtonControlTypeId,
+    IUIAutomationElement, UIA_ButtonControlTypeId, UIA_CustomControlTypeId, UIA_EditControlTypeId,
+    UIA_GroupControlTypeId, UIA_RadioButtonControlTypeId,
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYBD_EVENT_FLAGS, KEYEVENTF_KEYUP, VK_ESCAPE, VK_LMENU,
     VK_RETURN,
 };
-use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, IsWindow, PostMessageW, SetForegroundWindow, WM_CLOSE};
+use windows::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, PostMessageW, SetForegroundWindow, WM_CLOSE};
 
 /// How many figures Dolphin's portal holds (`MAX_SKYLANDERS` in
 /// Core/IOS/USB/Emulated/Skylanders/Skylander.h).
@@ -73,14 +75,15 @@ const LOAD_FAILED: &str = "Dolphin couldn't put that figure on the portal. It ma
 const MAKE_FAILED: &str = "Dolphin couldn't make that figure. Try again.";
 
 /// How long Dolphin may take to show its main window after it starts.
-const START_WAIT: Duration = Duration::from_secs(30);
+pub(super) const START_WAIT: Duration = Duration::from_secs(30);
 
 /// One errand in Dolphin's windows at a time: the manager opening while a
 /// game starts and a figure the user picked meanwhile would each open
-/// windows the other is waiting for.
+/// windows the other is waiting for. The Infinity Base's errands
+/// (infinity.rs) take the same turn, as they work the same main window.
 static ONE_AT_A_TIME: Mutex<()> = Mutex::new(());
 
-fn turn() -> MutexGuard<'static, ()> {
+pub(super) fn turn() -> MutexGuard<'static, ()> {
     ONE_AT_A_TIME.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
@@ -96,17 +99,32 @@ impl Automation {
         self.0.window(window).ok_or_else(|| LOOKS_DIFFERENT.to_string())
     }
 
-    /// A button by its words, waited for.
+    /// A button by its words, waited for. The manager's own buttons sit in
+    /// its row of commands, a plain QFrame and the window's only child that
+    /// UI Automation shows as Custom (`SkylanderPortalWindow::CreateMainWindow`,
+    /// lines 107 to 128 of SkylanderPortalWindow.cpp, Dolphin 2609a; Qt gives
+    /// a plain QFrame the Border role, qaccessiblewidgetfactory.cpp lines 149
+    /// to 150, and shows that role as Custom, qwindowsuiautils.cpp line 107,
+    /// Qt 6.8.3; read 27 October 2026), so they are looked for there first,
+    /// which keeps the walk out of the figure list (`slots`). Then the whole
+    /// window, as a dialog has no such row.
     fn button(&self, within: &IUIAutomationElement, words: &str) -> Result<IUIAutomationElement, String> {
+        let named = |found: Vec<IUIAutomationElement>| found.into_iter().find(|button| name(button) == words);
         soon(WAIT, || {
             self.0
-                .of_kind(within, UIA_ButtonControlTypeId)
-                .into_iter()
-                .find(|button| name(button) == words)
+                .child(within, UIA_CustomControlTypeId, None)
+                .and_then(|row| named(self.0.of_kind(&row, UIA_ButtonControlTypeId)))
+                .or_else(|| named(self.0.of_kind(within, UIA_ButtonControlTypeId)))
         })
         .ok_or_else(|| LOOKS_DIFFERENT.to_string())
     }
 }
+
+/// The manager's group of portal slots, by its title (`CreateSlotLayout`,
+/// SkylanderPortalWindow.cpp lines 137 to 200, Dolphin 2609a), which Qt gives
+/// as its name (simplewidgets.cpp lines 563 to 571, Qt 6.8.3). Dolphin
+/// speaks English in Omoio (settings.rs).
+const PORTAL_SLOTS: &str = "Portal Slots";
 
 /// The main window's title is Dolphin's name and version, "Dolphin 2609a"
 /// (`GetScmRevStr`, Common/Version.cpp). The game's window starts as
@@ -121,7 +139,7 @@ fn is_main_title(title: &str) -> bool {
     title.starts_with("Dolphin ") && !title.contains(" | ")
 }
 
-fn main_window(pid: u32) -> Option<HWND> {
+pub(super) fn main_window(pid: u32) -> Option<HWND> {
     all_windows(pid)
         .into_iter()
         .find(|&window| !owned_by(pid, window) && is_main_title(&title(window)))
@@ -130,12 +148,25 @@ fn main_window(pid: u32) -> Option<HWND> {
 /// A window Dolphin put up by itself, such as an error about a figure's
 /// file: one of its dialogs other than those Omoio opens. Qt's menus are
 /// windows of their own kind.
-fn is_message(pid: u32, window: HWND) -> bool {
+pub(super) fn is_message(pid: u32, window: HWND) -> bool {
     let title = title(window);
     owned_by(pid, window)
         && !title.is_empty()
         && !class(window).contains("Popup")
-        && ![MANAGER, OPEN_FIGURE, SAVE_FIGURE].contains(&title.as_str())
+        && !opened_by_omoio(&title)
+}
+
+/// Whether one of Dolphin's windows is one Omoio opens, by its title: the
+/// Skylanders Manager's here, and the Infinity Manager's (infinity.rs). The
+/// Infinity Manager's figure maker and file windows are titled like any of
+/// Dolphin's messages and owned like them: the maker and the window that
+/// opens a figure by the manager, the window that saves a new one by the
+/// maker (InfinityBaseWindow.cpp lines 147, 161 and 295, Dolphin 2609a, read
+/// 4 November 2026). Without their titles here the game would be left deaf
+/// after the base menu, with the keyboard on one of them, and Return would
+/// be pressed on the figure maker, which makes a figure.
+fn opened_by_omoio(title: &str) -> bool {
+    [MANAGER, OPEN_FIGURE, SAVE_FIGURE].contains(&title) || super::infinity::WINDOWS.contains(&title)
 }
 
 /// Hands the keyboard back to the game's window when one of Dolphin's own
@@ -173,7 +204,7 @@ pub fn give_back_to_game(pid: u32) {
 /// Closes a message Dolphin put up, so it doesn't sit over the game, and
 /// says whether there was one. Dolphin's own words name the file's whole
 /// path, so Omoio says what happened in its own.
-fn dismiss_message(pid: u32) -> bool {
+pub(super) fn dismiss_message(pid: u32) -> bool {
     let Some(message) = showing(pid).into_iter().find(|&w| is_message(pid, w)) else {
         return false;
     };
@@ -200,20 +231,27 @@ fn maker_window(automation: &Automation, pid: u32) -> Option<HWND> {
 /// Closes what a try that gave up left open: a message, a file window, the
 /// Customize window. Each would stand in the way of the next errand.
 fn put_away_leftovers(automation: &Automation, pid: u32) {
+    put_away(pid, &[OPEN_FIGURE, SAVE_FIGURE]);
+    if let Some(maker) = maker_window(automation, pid) {
+        key(maker, VK_ESCAPE);
+        gone(maker);
+    }
+}
+
+/// Closes Dolphin's messages, then the windows titled as in `leftovers`, in
+/// that order: a file window before the figure maker it opened over. A
+/// message that won't close is left after a few tries.
+pub(super) fn put_away(pid: u32, leftovers: &[&str]) {
     for _ in 0..3 {
         if !dismiss_message(pid) {
             break;
         }
     }
-    for leftover in [OPEN_FIGURE, SAVE_FIGURE] {
+    for &leftover in leftovers {
         for window in showing(pid).into_iter().filter(|&w| title(w) == leftover) {
             key(window, VK_ESCAPE);
             gone(window);
         }
-    }
-    if let Some(maker) = maker_window(automation, pid) {
-        key(maker, VK_ESCAPE);
-        gone(maker);
     }
 }
 
@@ -279,18 +317,22 @@ pub fn prepare(pid: u32) {
     });
 }
 
-/// Keeps Dolphin's main window hidden while the game runs, and closes
-/// Dolphin once the game's window `game` has gone: with its main window
-/// there, Dolphin would otherwise carry on, out of sight, after the game.
-pub fn tidy(pid: u32, game: isize) {
-    let Some(main) = main_window(pid) else {
-        return;
-    };
-    if !unsafe { IsWindow(Some(HWND(game as *mut _))) }.as_bool() {
-        let _ = unsafe { PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)) };
-    } else if visible(main) {
+/// Keeps Dolphin's main window hidden while the game runs.
+pub fn tidy(pid: u32) {
+    if let Some(main) = main_window(pid).filter(|&main| visible(main)) {
         hide(main);
     }
+}
+
+/// Closes Dolphin once its game is over: with its main window there, Dolphin
+/// would otherwise carry on, out of sight, after the game. Asked once, by the
+/// session, only when no game window has been there for a while. Asked while
+/// a Wii game runs, Dolphin takes a close as a press of the console's power
+/// button, and a second as a stop (`MainWindow::RequestStop`, see `ASK_AGAIN`
+/// in backends/mod.rs), so a close sent when the game's window was only made
+/// again would end the game.
+pub fn close_after_game(pid: u32) -> bool {
+    main_window(pid).is_some_and(|main| unsafe { PostMessageW(Some(main), WM_CLOSE, WPARAM(0), LPARAM(0)) }.is_ok())
 }
 
 /// Asks Dolphin to stop the game and quit, as closing one of its windows
@@ -301,8 +343,8 @@ pub fn tidy(pid: u32, game: isize) {
 /// has stopped, and in batch mode it quits after the game whichever window
 /// was closed (`MainWindow::OnStopComplete`; DolphinQt/MainWindow.cpp,
 /// Dolphin 2609a). So the main window is asked when there is one, hidden or
-/// not, and the game's otherwise; never the Skylanders Manager, which would
-/// only close itself.
+/// not, and the game's otherwise; never the Skylanders Manager or the
+/// Infinity Manager, which would only close themselves.
 pub fn ask_to_close(pid: u32) -> bool {
     let window = main_window(pid).or_else(|| {
         all_windows(pid)
@@ -343,15 +385,29 @@ fn unknown(name: &str) -> Option<(u16, u16)> {
 /// boxes do. The slots' radio buttons are its only ones without words: those
 /// that sort its list by element and kind have theirs.
 fn slots(automation: &Automation, manager: &IUIAutomationElement) -> Result<(Vec<IUIAutomationElement>, Vec<IUIAutomationElement>), String> {
+    // Looked for inside the group of slots, one of the window's own
+    // children, so the walk never goes through the figure list beside it.
+    // That list has a row for each of the 517 figures Dolphin knows
+    // (`list_skylanders`, Core/IOS/USB/Emulated/Skylanders/Skylander.cpp
+    // lines 18 to 609, Dolphin 2609a). A walk that passes the list tests
+    // every row, on Dolphin's own window thread, and Qt makes each row's
+    // element the first time it is asked for, and again after every load
+    // refills the list (`QAccessibleList::child`, itemviews.cpp lines 1006
+    // to 1040; `modelChange`, lines 683 to 694; `Navigate`,
+    // qwindowsuiamainprovider.cpp lines 676 to 685, Qt 6.8.3;
+    // `RefreshList`, SkylanderPortalWindow.cpp line 704). The whole window
+    // only if the group isn't there.
+    let group = automation.0.child(manager, UIA_GroupControlTypeId, Some(PORTAL_SLOTS));
+    let within = group.as_ref().unwrap_or(manager);
     let names: Vec<IUIAutomationElement> = automation
         .0
-        .of_kind(manager, UIA_EditControlTypeId)
+        .of_kind(within, UIA_EditControlTypeId)
         .into_iter()
         .filter(|edit| !qt::enabled(edit))
         .collect();
     let radios: Vec<IUIAutomationElement> = automation
         .0
-        .of_kind(manager, UIA_RadioButtonControlTypeId)
+        .of_kind(within, UIA_RadioButtonControlTypeId)
         .into_iter()
         .filter(|radio| name(radio).is_empty())
         .collect();
@@ -393,17 +449,17 @@ fn pick_slot(automation: &Automation, window: HWND, slot: usize) -> Result<IUIAu
 
 /// Puts a figure's file in one of Qt's file windows and presses Enter, which
 /// presses its Open or Save button, then waits for it to close.
-fn choose_file(automation: &Automation, picker: HWND, file: &Path) -> Result<(), String> {
-    let window = automation.window(picker)?;
+/// `looks_different` is what to say when the window isn't as Omoio knows it.
+pub(super) fn choose_file(automation: &Qt, picker: HWND, file: &Path, looks_different: &str) -> Result<(), String> {
+    let window = automation.window(picker).ok_or(looks_different)?;
     let name_box = soon(WAIT, || {
         automation
-            .0
             .of_kind(&window, UIA_EditControlTypeId)
             .into_iter()
             .find(|edit| automation_id(edit).ends_with(FILE_NAME))
     })
-    .ok_or(LOOKS_DIFFERENT)?;
-    qt::set_value(&name_box, &file.to_string_lossy()).ok_or(LOOKS_DIFFERENT)?;
+    .ok_or(looks_different)?;
+    qt::set_value(&name_box, &file.to_string_lossy()).ok_or(looks_different)?;
     key(picker, VK_RETURN);
     if gone(picker) {
         Ok(())
@@ -446,7 +502,7 @@ pub fn load(pid: u32, slot: usize, file: &Path) -> Result<Vec<String>, String> {
     let buttons = automation.window(window)?;
     qt::press(&automation.button(&buttons, LOAD)?, window).ok_or(LOOKS_DIFFERENT)?;
     let picker = arrives(pid, OPEN_FIGURE).ok_or("Dolphin didn't ask for the figure. Try again.")?;
-    choose_file(&automation, picker, file)?;
+    choose_file(&automation.0, picker, file, LOOKS_DIFFERENT)?;
     settled(&automation, pid, window, LOAD_FAILED)
 }
 
@@ -501,7 +557,7 @@ fn make(automation: &Automation, pid: u32, maker: HWND, character: &Character, f
     qt::set_value(variant_box, &character.variant.to_string()).ok_or(LOOKS_DIFFERENT)?;
     qt::press(&automation.button(&window, CREATE)?, maker).ok_or(LOOKS_DIFFERENT)?;
     let saver = arrives(pid, SAVE_FIGURE).ok_or("Dolphin didn't ask where to keep the figure. Try again.")?;
-    choose_file(automation, saver, file)?;
+    choose_file(&automation.0, saver, file, LOOKS_DIFFERENT)?;
     // Dolphin writes the figure, puts it on the portal and closes the
     // Customize window, or says why it couldn't.
     let done = soon(WAIT, || {
@@ -518,9 +574,262 @@ fn make(automation: &Automation, pid: u32, maker: HWND, character: &Character, f
     }
 }
 
+/// The first game's figures that Dolphin's list has, each under the name
+/// the list gives it, read without making any.
+///
+/// Dolphin's list of characters shows names alone: each entry keeps its ID
+/// and Variant as item data that only Dolphin reads (`RefreshList`,
+/// SkylanderPortalWindow.cpp lines 745 to 765, Dolphin 2609a, read 14
+/// October 2026), and UI Automation gives a list entry its text and no
+/// more. The Customize window says the rest. Given an ID and a Variant, its
+/// Create looks them up in that list and offers to save the figure under
+/// the entry's name, or under "Unknown(...)" for numbers the list doesn't
+/// have, before anything is made; when that file window is closed without a
+/// file, nothing is made, nothing goes on the portal, and the Customize
+/// window stays open for the next (`CreateSkylanderAdvanced`, lines 594 to
+/// 633). So Omoio asks it about each of the first game's figures and keeps
+/// the names it gives. Which numbers to ask about is Omoio's own knowledge:
+/// a figure of the first game, Spyro's Adventure, carries variant 0x0000
+/// (core/figures.rs, `variant_game`), and its ids are those Omoio knows
+/// the element or the kind of (`first_game_figures`). Later games' figures
+/// carry a variant for each release, which nothing in Dolphin's windows
+/// shows without making the figure, so for Giants Omoio asks about the
+/// numbers in Dolphin's own list (`GIANTS_FIGURES`), and the rest come from
+/// the other emulators' makers (portal_menu.rs, `characters`).
+///
+/// The menu waits for this while it says it is getting the characters, so
+/// it is done once for each Dolphin version (portal_menu.rs keeps the list).
+/// A question that goes wrong is asked again, a few times with a wait
+/// between, as a file window that comes late or a name box read too early
+/// answers the next time. One that still goes wrong costs that figure, and
+/// the read then isn't whole, so the next opening of the menu reads again:
+/// up to 0.3.6 a figure lost once stayed lost, as the read was always kept
+/// as whole (Discord, Deadly_Pheonix, 9 December 2026: Drill Sergeant
+/// missing from Spyro's Adventure on the Wii, "a common complaint"). A few
+/// figures going wrong in a row means Dolphin's windows aren't as expected,
+/// and asking on would only add waits.
+pub fn characters(pid: u32, game: Option<figures::Game>) -> Result<Listed<Character>, String> {
+    let mut asked = first_game_figures();
+    if game == Some(figures::Game::Giants) {
+        asked.extend_from_slice(&GIANTS_FIGURES);
+    }
+    let read = read_all(asked, |id, variant| name_for(pid, id, variant), || {
+        std::thread::sleep(ASK_AGAIN_AFTER)
+    });
+    {
+        let _turn = turn();
+        let automation = Automation::new()?;
+        if let Some(maker) = maker_window(&automation, pid) {
+            key(maker, VK_ESCAPE);
+            gone(maker);
+        }
+    }
+    if !read.missed.is_empty() || read.stopped {
+        let missed: Vec<String> = read.missed.iter().map(|(id, variant)| format!("{id} {variant:#06x}")).collect();
+        crate::omoio_log::line(&format!(
+            "Dolphin's figure list: no answer for [{}]{}",
+            missed.join(", "),
+            if read.stopped { ", and stopped asking after that" } else { "" }
+        ));
+    }
+    if read.found.is_empty() {
+        Err("Couldn't read Dolphin's list of characters.".to_string())
+    } else {
+        Ok(Listed { whole: read.missed.is_empty() && !read.stopped, items: read.found })
+    }
+}
+
+/// How many times a figure is asked about before it counts as missed, and
+/// the wait between: Omoio's own choice, long enough for a file window
+/// that came late, not measured on a player's PC.
+const TRIES: usize = 3;
+const ASK_AGAIN_AFTER: Duration = Duration::from_millis(400);
+/// Figures missed one after another before the rest aren't asked about.
+const GIVE_UP_AFTER: usize = 3;
+
+/// What asking about each figure got: the names given, the figures that got
+/// no answer, and whether asking stopped before the end.
+#[derive(Debug, PartialEq)]
+struct Read {
+    found: Vec<Character>,
+    missed: Vec<(u16, u16)>,
+    stopped: bool,
+}
+
+/// Asks `name_for` about each of `figures`, each up to `TRIES` times with
+/// `wait` between, and stops after `GIVE_UP_AFTER` figures in a row got no
+/// answer. At most `TRIES` questions a figure, so it always ends.
+fn read_all(
+    figures: Vec<(u16, u16)>,
+    mut name_for: impl FnMut(u16, u16) -> Result<String, String>,
+    wait: impl Fn(),
+) -> Read {
+    let mut read = Read { found: Vec::new(), missed: Vec::new(), stopped: false };
+    let mut missed_in_a_row = 0;
+    for (id, variant) in figures {
+        let mut answer = name_for(id, variant);
+        for _ in 1..TRIES {
+            if answer.is_ok() {
+                break;
+            }
+            wait();
+            answer = name_for(id, variant);
+        }
+        match answer {
+            Ok(answer) => {
+                missed_in_a_row = 0;
+                if let Some(name) = listed_name(&answer) {
+                    read.found.push(Character { name, id, variant });
+                }
+            }
+            Err(_) => {
+                read.missed.push((id, variant));
+                missed_in_a_row += 1;
+                if missed_in_a_row == GIVE_UP_AFTER {
+                    read.stopped = true;
+                    break;
+                }
+            }
+        }
+    }
+    read
+}
+
+/// The ids and variant Omoio asks Dolphin about: every id of the first game
+/// that Omoio knows the element of, or that is an item or an adventure
+/// rather than a character (core/figures.rs, `reads`, `element`, `kind`),
+/// with the first game's variant.
+fn first_game_figures() -> Vec<(u16, u16)> {
+    (0..1000u16)
+        .filter(|&id| figures::reads(figures::Game::Spyro, id, 0))
+        .filter(|&id| figures::element(id).is_some() || figures::kind(id) != figures::Kind::Character)
+        .map(|id| (id, 0))
+        .collect()
+}
+
+/// Every figure that came out with Giants, by id and variant, as Dolphin's
+/// own list has them (`list_skylanders`, Source/Core/Core/IOS/USB/Emulated/
+/// Skylanders/Skylander.cpp, Dolphin 2609a, read 9 December 2026): the
+/// variants of the Giants year (top four bits 1, core/figures.rs,
+/// `variant_game`) and the four sidekicks Giants gave out with variant 0.
+/// Only the numbers: the names are Dolphin's answers. Asked about while
+/// Giants runs, after the first game's (`characters`).
+const GIANTS_FIGURES: [(u16, u16); 94] = [
+    (0, 0x1801), (0, 0x1812), (0, 0x1C02), (1, 0x1801), (1, 0x1811), (1, 0x1813), (3, 0x1801),
+    (3, 0x1814), (4, 0x1801), (5, 0x1801), (7, 0x1206), (7, 0x1214), (7, 0x1801), (9, 0x1206), (9, 0x1801),
+    (9, 0x1814), (10, 0x1801), (10, 0x1C03), (11, 0x1801), (11, 0x1802), (12, 0x1801), (14, 0x1801),
+    (14, 0x1817), (15, 0x1801), (15, 0x1C03), (16, 0x1801), (18, 0x1801), (18, 0x1C02),
+    (19, 0x1801), (20, 0x1206), (20, 0x1801), (21, 0x1801), (23, 0x1801), (23, 0x1814), (25, 0x1801),
+    (25, 0x1812), (26, 0x1801), (26, 0x1C03), (27, 0x1801), (27, 0x1814), (29, 0x1206),
+    (29, 0x1801), (30, 0x1801), (30, 0x1804), (32, 0x1801), (32, 0x1811), (100, 0x1000),
+    (100, 0x1206), (100, 0x1403), (101, 0x1206), (102, 0x1206), (102, 0x1602), (103, 0x1000),
+    (103, 0x1402), (104, 0x1206), (104, 0x1213), (105, 0x1000), (105, 0x1015), (105, 0x1402),
+    (106, 0x1000), (106, 0x1206), (106, 0x1603), (107, 0x1206), (108, 0x1000), (108, 0x1206),
+    (108, 0x1402), (109, 0x1206), (109, 0x1602), (110, 0x1206), (110, 0x1603), (111, 0x1000),
+    (111, 0x1013), (112, 0x1206), (112, 0x1602), (113, 0x1000), (113, 0x1017), (113, 0x1206),
+    (114, 0x1206), (114, 0x1214), (114, 0x1215), (115, 0x1000), (115, 0x1011), (115, 0x1015), (208, 0x1206),
+    (208, 0x1602), (209, 0x1206), (505, 0x0000), (514, 0x0000), (519, 0x0000), (526, 0x0000),
+    (540, 0x1000), (541, 0x1000), (542, 0x1000), (543, 0x1000),
+];
+
+/// The name a file window offered for a figure, as its name box holds it:
+/// the list's name, or `None` for numbers the list doesn't have. Dolphin
+/// offers the entry's name with ".sky" after it, and for numbers not in its
+/// list a name beginning "Unknown(" (`CreateSkylanderAdvanced`). The box may
+/// hold the whole path.
+fn listed_name(offered: &str) -> Option<String> {
+    let file = offered.rsplit(['/', '\\']).next().unwrap_or(offered).trim();
+    let name = file.strip_suffix(".sky").unwrap_or(file).trim();
+    (!name.is_empty() && !name.starts_with("Unknown(")).then(|| name.to_string())
+}
+
+/// What the Customize window offers to save a figure of `id` and `variant`
+/// as, the file window closed again without saving. The Customize window is
+/// opened if it isn't, and left open for the next question.
+fn name_for(pid: u32, id: u16, variant: u16) -> Result<String, String> {
+    let _turn = turn();
+    let automation = Automation::new()?;
+    let window = manager(&automation, pid)?;
+    let maker = match maker_window(&automation, pid) {
+        Some(maker) => maker,
+        None => {
+            put_away_leftovers(&automation, pid);
+            let buttons = automation.window(window)?;
+            qt::press(&automation.button(&buttons, CUSTOMIZE)?, window).ok_or(LOOKS_DIFFERENT)?;
+            soon(WAIT, || maker_window(&automation, pid)).ok_or("Dolphin's figure maker didn't open. Try again.")?
+        }
+    };
+    out_of_sight(maker);
+    let asked = ask(&automation, pid, maker, id, variant);
+    if asked.is_err() {
+        put_away_leftovers(&automation, pid);
+    }
+    asked
+}
+
+fn ask(automation: &Automation, pid: u32, maker: HWND, id: u16, variant: u16) -> Result<String, String> {
+    let window = automation.window(maker)?;
+    let boxes = automation.0.of_kind(&window, UIA_EditControlTypeId);
+    let [id_box, variant_box] = boxes.as_slice() else {
+        return Err(LOOKS_DIFFERENT.to_string());
+    };
+    qt::set_value(id_box, &id.to_string()).ok_or(LOOKS_DIFFERENT)?;
+    qt::set_value(variant_box, &variant.to_string()).ok_or(LOOKS_DIFFERENT)?;
+    qt::press(&automation.button(&window, CREATE)?, maker).ok_or(LOOKS_DIFFERENT)?;
+    let saver = arrives(pid, SAVE_FIGURE).ok_or("Dolphin's figure maker didn't answer. Try again.")?;
+    let saver_window = automation.window(saver)?;
+    let offered = soon(WAIT, || {
+        automation
+            .0
+            .of_kind(&saver_window, UIA_EditControlTypeId)
+            .into_iter()
+            .find(|edit| automation_id(edit).ends_with(FILE_NAME))
+            .map(|edit| value(&edit))
+            .filter(|offered| !offered.is_empty())
+    })
+    .ok_or(LOOKS_DIFFERENT);
+    // Closed without a file, Dolphin makes nothing.
+    key(saver, VK_ESCAPE);
+    if !gone(saver) {
+        return Err(LOOKS_DIFFERENT.to_string());
+    }
+    Ok(offered?)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn giants_figures_are_giants_own_and_asked_about_once() {
+        let mut seen = std::collections::HashSet::new();
+        for (id, variant) in GIANTS_FIGURES {
+            assert!(seen.insert((id, variant)), "{id} {variant:#06x} twice");
+            assert!(figures::reads(figures::Game::Giants, id, variant), "{id} {variant:#06x}");
+            assert!(!figures::reads(figures::Game::Spyro, id, variant), "{id} {variant:#06x} is the first game's");
+        }
+        assert!(GIANTS_FIGURES.contains(&(112, 0x1206)), "Tree Rex");
+        assert!(!first_game_figures().iter().any(|figure| GIANTS_FIGURES.contains(figure)));
+    }
+
+    #[test]
+    fn a_name_is_taken_from_what_dolphin_offers_to_save() {
+        assert_eq!(listed_name("Whirlwind.sky").as_deref(), Some("Whirlwind"));
+        assert_eq!(listed_name("C:\\Users\\me\\Omoio\\Figures\\Stealth Elf.sky").as_deref(), Some("Stealth Elf"));
+        assert_eq!(listed_name("Unknown(9 %2).sky"), None, "numbers the list doesn't have");
+        assert_eq!(listed_name("Unknown(9 0).sky"), None);
+        assert_eq!(listed_name(".sky"), None);
+        assert_eq!(listed_name(""), None);
+    }
+
+    #[test]
+    fn only_the_first_games_figures_are_asked_about() {
+        let asked = first_game_figures();
+        assert!(asked.iter().all(|&(id, variant)| variant == 0 && figures::reads(figures::Game::Spyro, id, 0)));
+        assert!(asked.contains(&(0, 0)), "the first game's first character");
+        assert!(!asked.iter().any(|&(id, _)| id == 100), "a figure of Giants");
+        assert!(asked.len() < 100, "a question each, so few: {}", asked.len());
+    }
 
     #[test]
     fn the_game_window_is_told_from_the_main_window_by_its_title() {
@@ -530,6 +839,82 @@ mod tests {
         assert!(!is_game_title("Skylanders Manager"));
         assert!(is_main_title("Dolphin 2609a"));
         assert!(!is_main_title("Dolphin 2609a | JIT64 DC | Direct3D 11 | HLE"));
+    }
+
+    #[test]
+    fn the_managers_windows_are_omoios_and_dolphins_messages_are_not() {
+        for title in ["Skylanders Manager", "Select Skylander File", "Create Skylander File"] {
+            assert!(opened_by_omoio(title), "{title}");
+        }
+        for title in ["Infinity Manager", "Infinity Figure Creator", "Select Figure File", "Create Infinity File"] {
+            assert!(opened_by_omoio(title), "{title}");
+        }
+        // Dolphin's own messages over the Infinity Manager and its figure
+        // maker (InfinityBaseWindow.cpp lines 174, 184, 275 and 305).
+        for title in [
+            "Failed to open the Infinity file!",
+            "Failed to read the Infinity file!",
+            "Error converting value",
+            "Failed to create Infinity file",
+        ] {
+            assert!(!opened_by_omoio(title), "{title}");
+        }
+    }
+
+    /// Asks as `read_all` does, with Dolphin's answers by id: `fails` times
+    /// wrong before the right one, `None` for an id never answered.
+    fn read_with(answers: &[(u16, Option<usize>)]) -> (Read, usize) {
+        let figures = answers.iter().map(|&(id, _)| (id, 0)).collect();
+        let mut asked: std::collections::HashMap<u16, usize> = std::collections::HashMap::new();
+        let mut questions = 0;
+        let read = read_all(
+            figures,
+            |id, _| {
+                questions += 1;
+                let times = asked.entry(id).or_insert(0);
+                *times += 1;
+                match answers.iter().find(|(own, _)| *own == id).and_then(|(_, fails)| *fails) {
+                    Some(fails) if *times > fails => Ok(format!("Figure {id}.sky")),
+                    _ => Err("no answer".to_string()),
+                }
+            },
+            || {},
+        );
+        (read, questions)
+    }
+
+    #[test]
+    fn a_read_with_every_answer_is_whole() {
+        let (read, questions) = read_with(&[(16, Some(0)), (21, Some(0)), (404, Some(0))]);
+        assert_eq!(read.found.len(), 3);
+        assert!(read.missed.is_empty() && !read.stopped);
+        assert_eq!(questions, 3);
+    }
+
+    #[test]
+    fn a_question_that_goes_wrong_is_asked_again() {
+        let (read, questions) = read_with(&[(16, Some(0)), (21, Some(2)), (404, Some(0))]);
+        assert_eq!(read.found.iter().map(|c| c.id).collect::<Vec<_>>(), [16, 21, 404], "Drill Sergeant on the third try");
+        assert!(read.missed.is_empty());
+        assert_eq!(questions, 5);
+    }
+
+    #[test]
+    fn a_figure_never_answered_is_missed_and_the_rest_are_still_asked() {
+        let (read, questions) = read_with(&[(16, Some(0)), (21, None), (404, Some(0))]);
+        assert_eq!(read.missed, [(21, 0)]);
+        assert!(!read.stopped);
+        assert_eq!(read.found.len(), 2);
+        assert_eq!(questions, 1 + TRIES + 1, "each figure is asked at most TRIES times");
+    }
+
+    #[test]
+    fn three_missed_in_a_row_stop_the_read() {
+        let (read, questions) = read_with(&[(0, None), (1, None), (2, None), (3, Some(0))]);
+        assert!(read.stopped);
+        assert_eq!(read.missed.len(), GIVE_UP_AFTER);
+        assert!(read.found.is_empty());
+        assert_eq!(questions, GIVE_UP_AFTER * TRIES);
     }
 
     #[test]

@@ -6,6 +6,8 @@
 
 use crate::core::console::{Console, Features};
 use crate::core::figures::{has_portal_menu, is_skylanders, portal_menu_note};
+use crate::core::tested::{played, Played};
+use crate::core::toys::{self, Toy};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -76,6 +78,22 @@ pub struct Listing {
     /// For a Skylanders game the menu doesn't work in, the line saying where
     /// it does, as a game's page says it.
     pub portal_note: Option<String>,
+    /// For Imaginators, what works of the figures an emulator makes
+    /// (`figures::made_figures_note`).
+    pub figures_note: Option<&'static str>,
+    /// The toy the game is played with. `None` for a game with no toy.
+    pub toy: Option<Toy>,
+    /// For a game played with a toy, whether its menu works in it, the
+    /// portal menu among them, which its tile says. `None` for any other
+    /// game. The same as `portal_menu` for a Skylanders game.
+    pub toy_menu: Option<bool>,
+    /// For a Disney Infinity or LEGO Dimensions game the menu doesn't work
+    /// in, the line saying where it does, as a game's page says it
+    /// (`toys::page_note`). A Skylanders game's is `portal_note`.
+    pub toy_note: Option<String>,
+    /// For a game played in Omoio, what its card and page say beside
+    /// `status`, which stays the list's own (`tested::played`).
+    pub tested: Option<Played>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -304,6 +322,14 @@ fn listing_of(mut entries: Vec<Entry>) -> Listing {
         .min_by_key(|status| tone_rank(status.tone))
         .unwrap_or_default();
 
+    // By any release's id, since a list may have none for some, then by the
+    // name they share.
+    let toy = entries
+        .iter()
+        .find_map(|entry| Some((toys::toy_of(entry.console, &entry.title_id, &entry.name)?, entry)));
+    let toy_menu = toy.map(|(toy, entry)| toys::has_menu(toy, entry.console, &entry.title_id, &entry.name));
+    let toy_note = toy.and_then(|(_, entry)| toys::page_note(entry.console, &entry.title_id, &entry.name));
+
     let first = &entries[0];
     Listing {
         console: first.console,
@@ -320,6 +346,11 @@ fn listing_of(mut entries: Vec<Entry>) -> Listing {
         features: Features::default(),
         portal_menu: is_skylanders(&first.name).then(|| has_portal_menu(first.console, &first.name)),
         portal_note: portal_menu_note(first.console, &first.name),
+        figures_note: crate::core::figures::made_figures_note(first.console, &first.name),
+        toy: toy.map(|(toy, _)| toy),
+        toy_menu,
+        toy_note,
+        tested: played(first.console, &first.name),
     }
 }
 
@@ -358,7 +389,10 @@ pub fn pick(listings: Vec<Listing>, filter: &Filter) -> (usize, Vec<Listing>) {
             2
         };
         let runs = if best_first { tone_rank(l.status.tone) } else { 0 };
-        (rank, runs, name)
+        // Quotes, dots and hashes sort before every letter, and would fill the
+        // first screen with names nobody looks for.
+        let sign = !name.starts_with(char::is_alphanumeric);
+        (rank, runs, sign, name)
     });
 
     let total = found.len();
@@ -411,6 +445,7 @@ mod tests {
             ps3("BLES02055", "Skylanders Trap Team", "EU", "warn"),
             ps3("BLES01784", "Batman: Arkham Origins", "EU", "go"),
             titled(Console::WiiU, "superchargers", "Skylanders: SuperChargers", vec!["US", "EU"], "go"),
+            titled(Console::WiiU, "giants", "Skylanders: Giants", vec!["US", "EU"], "go"),
         ]);
         let find = |console: Console, name: &str| {
             listings.iter().find(|l| l.console == console && l.name == name).unwrap()
@@ -425,8 +460,78 @@ mod tests {
         assert_eq!((trap_team.portal_menu, trap_team.portal_note.as_deref()), (Some(true), None));
         let on_wii_u = find(Console::WiiU, "Skylanders: SuperChargers");
         assert_eq!((on_wii_u.portal_menu, on_wii_u.portal_note.as_deref()), (Some(true), None));
+        // Offered with a note is how the tile knows to say it is untested.
+        let giants = find(Console::WiiU, "Skylanders: Giants");
+        assert!(giants.portal_menu == Some(true) && giants.portal_note.is_some());
         let batman = find(Console::Ps3, "Batman: Arkham Origins");
         assert_eq!((batman.portal_menu, batman.portal_note.as_deref()), (None, None));
+    }
+
+    #[test]
+    fn a_toy_listing_says_its_toy_and_whether_its_menu_works() {
+        let listings = group(vec![
+            ps3("BLUS31545", "Skylanders SuperChargers", "US", "warn"),
+            ps3("BLES02055", "Skylanders Trap Team", "EU", "warn"),
+            ps3("BLUS31522", "Disney Infinity 3.0", "US", "warn"),
+            titled(Console::WiiU, "infinity3", "Disney Infinity 3.0 Edition", vec!["US"], "warn"),
+            ps3("BLES01784", "Batman: Arkham Origins", "EU", "go"),
+        ]);
+        let find = |console: Console, name: &str| {
+            listings.iter().find(|l| l.console == console && l.name == name).unwrap()
+        };
+        for skylanders in [find(Console::Ps3, "Skylanders SuperChargers"), find(Console::Ps3, "Skylanders Trap Team")] {
+            assert_eq!(skylanders.toy, Some(Toy::Skylanders));
+            assert_eq!(skylanders.toy_menu, skylanders.portal_menu, "the portal menu's own answer");
+        }
+        let ps3 = find(Console::Ps3, "Disney Infinity 3.0");
+        assert_eq!((ps3.toy, ps3.toy_menu, ps3.toy_note.as_deref()), (Some(Toy::Infinity), Some(true), None));
+        // This release offers the base menu on the PS3 only (Bertram, 4
+        // November 2026), which the Wii U version's tile and page say.
+        let wii_u = find(Console::WiiU, "Disney Infinity 3.0 Edition");
+        assert_eq!((wii_u.toy, wii_u.toy_menu), (Some(Toy::Infinity), Some(false)));
+        assert_eq!(
+            wii_u.toy_note.as_deref(),
+            Some("The base menu doesn't work in this version yet. It works in the PS3 version.")
+        );
+        for infinity in [ps3, wii_u] {
+            assert_eq!((infinity.portal_menu, infinity.portal_note.as_deref()), (None, None), "no Skylanders words");
+        }
+        let superchargers = find(Console::Ps3, "Skylanders SuperChargers");
+        assert!(superchargers.portal_note.is_some(), "Skylanders keeps its own line");
+        assert_eq!(superchargers.toy_note, None);
+        let batman = find(Console::Ps3, "Batman: Arkham Origins");
+        assert_eq!((batman.toy, batman.toy_menu, batman.toy_note.as_deref()), (None, None, None));
+    }
+
+    #[test]
+    fn a_game_played_in_omoio_says_so_beside_the_lists_rating() {
+        let listings = group(vec![
+            titled(Console::WiiU, "swapforce", "Skylanders: Swap Force", vec!["EU", "US"], "warn"),
+            ps3("BLES01860", "Skylanders SWAP Force™", "EU", "warn"),
+            ps3("BLES02055", "Skylanders Trap Team", "EU", "warn"),
+            ps3("BLES01784", "Batman: Arkham Origins", "EU", "go"),
+        ]);
+        let find = |console: Console, name: &str| {
+            listings.iter().find(|l| l.console == console && l.name == name).unwrap()
+        };
+
+        for swap_force in [find(Console::WiiU, "Skylanders: Swap Force"), find(Console::Ps3, "Skylanders SWAP Force™")] {
+            assert_eq!(swap_force.status.tone, "warn", "the list's rating stays");
+            let line = swap_force.tested.expect("SWAP Force has been played in Omoio");
+            assert_eq!(line.label, "Played in Omoio");
+            assert!(line.reason.ends_with('.'), "{}", line.reason);
+        }
+        assert!(find(Console::Ps3, "Skylanders SWAP Force™").tested.unwrap().reason.contains("7 October 2026"));
+        assert_eq!(find(Console::Ps3, "Skylanders Trap Team").tested, None);
+        assert_eq!(find(Console::Ps3, "Batman: Arkham Origins").tested, None);
+
+        // What the interface reads: the line, or null where there is none.
+        let json = serde_json::to_value(&listings).unwrap();
+        let tested_of = |name: &str| {
+            json.as_array().unwrap().iter().find(|l| l["name"] == name).unwrap()["tested"].clone()
+        };
+        assert_eq!(tested_of("Skylanders: Swap Force")["label"], "Played in Omoio");
+        assert!(tested_of("Batman: Arkham Origins").is_null());
     }
 
     #[test]
@@ -492,6 +597,14 @@ mod tests {
     fn a_name_starting_with_the_search_comes_first() {
         let (_, found) = pick(shelf(), &Filter { query: "rain".into(), ..Default::default() });
         assert_eq!(names(&found), ["Rain", "Heavy Rain"]);
+    }
+
+    #[test]
+    fn a_name_starting_with_a_sign_comes_after_the_rest() {
+        let mut all = shelf();
+        all[0].name = "\"Angry\" Birds".into();
+        let (_, found) = pick(all, &Filter::default());
+        assert_eq!(names(&found).last().unwrap(), &"\"Angry\" Birds");
     }
 
     #[test]

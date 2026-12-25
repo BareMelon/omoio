@@ -5,7 +5,9 @@
 //! which has them for every figure; the table here is Omoio's own.
 
 use crate::core::console::{Console, Features};
+use crate::core::editions::{self, Edition};
 use crate::core::imaginators::{self, BattleClass, Casing, Crystal};
+use crate::core::loan;
 use crate::core::vehicles::{self, Terrain};
 use serde::{Deserialize, Serialize};
 
@@ -43,7 +45,7 @@ pub enum Kind {
 
 /// The games in the order they came out. A game reads the figures of its own
 /// year and of every earlier one, never those of a later one.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Game {
     Spyro,
@@ -73,6 +75,92 @@ pub fn is_skylanders(title: &str) -> bool {
     title.to_lowercase().contains("skylanders")
 }
 
+/// The file in Omoio's data folder that keeps the characters a console's
+/// emulator can make figures of (portal_menu.rs, `characters`).
+pub fn characters_file(console: Console) -> String {
+    let key = serde_json::to_string(&console).unwrap_or_default().replace('"', "");
+    format!("characters-{key}.json")
+}
+
+/// The same for the game being played. Dolphin is asked about each figure
+/// (backends/dolphin/portal.rs, `characters`), and Giants' figures only
+/// while Giants runs, so the Wii keeps Giants' list beside the first
+/// game's, and each menu takes the other's too (portal_menu.rs,
+/// `from_the_others`).
+pub fn characters_file_for(console: Console, game: Option<Game>) -> String {
+    match (console, game) {
+        (Console::Wii, Some(Game::Giants)) => "characters-wii-giants.json".to_string(),
+        _ => characters_file(console),
+    }
+}
+
+/// Every Wii U Skylanders release by its title id, from WiiUBrew's title
+/// database (revision 4868, 24 October 2026) and GameTDB's, which agree,
+/// as do the ids in Cemu's community packs for these games. The last is
+/// named only in Imaginators' Signature Patch, which calls it a demo.
+const WII_U: [(&str, Game); 12] = [
+    ("0005000010142D00", Game::Spyro),
+    ("000500001010D700", Game::Giants),
+    ("0005000010116000", Game::Giants),
+    ("0005000010139200", Game::SwapForce),
+    ("0005000010140400", Game::SwapForce),
+    ("000500001017C600", Game::TrapTeam),
+    ("0005000010181F00", Game::TrapTeam),
+    ("00050000101B8500", Game::SuperChargers),
+    ("00050000101BFC00", Game::SuperChargers),
+    ("00050000101F4D00", Game::Imaginators),
+    ("00050000101FB100", Game::Imaginators),
+    ("0005000010205E00", Game::Imaginators),
+];
+
+/// Every Wii U Skylanders disc by its product code, the four letters after
+/// "WUP-P-" at the start of its image, from GameTDB's wiiutdb.xml (27
+/// October 2026) and WiiUBrew's title database (revision 4868), which agree.
+/// ASFP, BK7P, BS5P and BL6P were also read off Bertram's own images on 28
+/// October 2026, Imaginators' BL6P as the retail game, though GameTDB calls
+/// it a demo.
+const WII_U_DISCS: [(&str, Game); 11] = [
+    ("AS7J", Game::Spyro),
+    ("ASLE", Game::Giants),
+    ("ASLP", Game::Giants),
+    ("ASFE", Game::SwapForce),
+    ("ASFP", Game::SwapForce),
+    ("BK7E", Game::TrapTeam),
+    ("BK7P", Game::TrapTeam),
+    ("BS5E", Game::SuperChargers),
+    ("BS5P", Game::SuperChargers),
+    ("BL6E", Game::Imaginators),
+    ("BL6P", Game::Imaginators),
+];
+
+/// The name a Wii U Skylanders game goes by in Omoio when the name its
+/// meta.xml gives doesn't say which game it is: the game's English name,
+/// known by its title id. Spyro's Adventure came out on the Wii U in Japan
+/// only, and Omoio knows a Skylanders game by its English name everywhere
+/// (GitHub issue 27, October 2026: it stalled at its autosave notice in
+/// Omoio, most likely for want of its portal). A translation that renames it
+/// most likely keeps its title id. `None` for any other game, and for one
+/// whose name already says it.
+pub fn english_name(console: Console, title_id: &str, title: &str) -> Option<&'static str> {
+    if console != Console::WiiU {
+        return None;
+    }
+    let (_, game) = WII_U.iter().find(|(id, _)| id.eq_ignore_ascii_case(title_id))?;
+    named_unless_said(*game, title)
+}
+
+/// The same for a Wii U disc image, known by its product code, as its title
+/// id can't be read without decrypting it. Its name comes from its file's,
+/// which may say nothing of the game.
+pub fn disc_english_name(product_code: &str, title: &str) -> Option<&'static str> {
+    let (_, game) = WII_U_DISCS.iter().find(|(code, _)| code.eq_ignore_ascii_case(product_code))?;
+    named_unless_said(*game, title)
+}
+
+fn named_unless_said(game: Game, title: &str) -> Option<&'static str> {
+    (!is_skylanders(title) || game_from_title(title) != Some(game)).then(|| game.name())
+}
+
 /// Which game a title is, from its name. `None` for one Omoio can't tell,
 /// which then shows every figure.
 pub fn game_from_title(title: &str) -> Option<Game> {
@@ -99,16 +187,43 @@ pub fn game_from_title(title: &str) -> Option<Game> {
 /// PS3 has it too, though in one test on 7 October 2026 a figure made new
 /// there, Voodood, left the game on the portal screen. That was never
 /// settled, and the menu is offered so players can say how it goes. On the
-/// Wii, Spyro's Adventure comes first, through Dolphin; the Wii's other
-/// Skylanders games follow once each has been played there.
+/// Wii, Spyro's Adventure came first, through Dolphin, and Giants follows
+/// (December 2026), offered so players can say how it goes: nobody has
+/// played it with the menu yet. The Wii's other Skylanders games follow
+/// once each has been played there. Spyro's
+/// Adventure on the Wii U, sold in Japan only, has it untested: nobody has
+/// played it with the menu yet, and it is offered so players can say how it
+/// goes (GitHub issue 27, October 2026). Giants came out on the Wii U too, in
+/// America and Europe (`WII_U`; Cemu's list rates it Playable), and is
+/// offered untested the same way (December 2026). The page of each of the
+/// three nobody has played says so (`menu_untried`).
 pub fn has_portal_menu(console: Console, title: &str) -> bool {
     is_skylanders(title)
         && matches!(
             (console, game_from_title(title)),
             (Console::Ps3, Some(Game::Spyro | Game::Giants | Game::SwapForce | Game::TrapTeam))
-                | (Console::WiiU, Some(Game::SwapForce | Game::TrapTeam | Game::SuperChargers | Game::Imaginators))
-                | (Console::Wii, Some(Game::Spyro))
+                | (
+                    Console::WiiU,
+                    Some(
+                        Game::Spyro
+                            | Game::Giants
+                            | Game::SwapForce
+                            | Game::TrapTeam
+                            | Game::SuperChargers
+                            | Game::Imaginators
+                    )
+                )
+                | (Console::Wii, Some(Game::Spyro | Game::Giants))
         )
+}
+
+/// Whether the menu is offered in a version nobody has played with it yet,
+/// as `has_portal_menu` says of each.
+fn menu_untried(console: Console, title: &str) -> bool {
+    matches!(
+        (console, game_from_title(title)),
+        (Console::WiiU, Some(Game::Spyro | Game::Giants)) | (Console::Wii, Some(Game::Giants))
+    )
 }
 
 /// Whether a game in the library shows the portal menu: its emulator fills
@@ -142,14 +257,59 @@ pub fn versions(consoles: &[Console]) -> String {
 
 /// The line a Skylanders game's page shows when the portal menu doesn't
 /// work in it: "The portal menu doesn't work in this version yet. It works
-/// in the Wii U version." `None` when the menu works, or there is no portal.
+/// in the Wii U version." `None` when the menu works, or there is no portal,
+/// but for a version nobody has tried it in, whose page says so.
 pub fn portal_menu_note(console: Console, title: &str) -> Option<String> {
+    if is_skylanders(title) && menu_untried(console, title) {
+        return Some("Nobody has tested the portal menu in this version yet. Tell us how it goes.".to_string());
+    }
     let elsewhere = portal_menu_elsewhere(console, title)?;
     Some(if elsewhere.is_empty() {
         "The portal menu doesn't work in this game yet.".to_string()
     } else {
         format!("The portal menu doesn't work in this version yet. It works in {}.", versions(&elsewhere))
     })
+}
+
+/// What the portal menu's key or button shows over a Skylanders game the
+/// menu isn't offered in, instead of the menu: the game page's own line. A
+/// player in Giants on the Wii opened the menu with Insert and found only
+/// Spyro's Adventure's figures in it (reported on Discord, October 2026),
+/// since the keys and the pad button opened it in any Skylanders game.
+/// `None` where the menu is offered, for a game that isn't Skylanders,
+/// where the key does nothing, and for a Skylanders game whose name doesn't
+/// say which it is, such as a disc image named only Skylanders whose product
+/// code Omoio doesn't know, where the menu opens with every figure as it
+/// always has.
+pub fn menu_note(features: Features, console: Console, title: &str) -> Option<String> {
+    if !is_skylanders(title) || game_from_title(title).is_none() || offers_portal_menu(features, console, title) {
+        return None;
+    }
+    Some(portal_menu_note(console, title).unwrap_or_else(|| "The portal menu doesn't work in this game yet.".to_string()))
+}
+
+/// What Imaginators' page and its import warning say about Senseis and
+/// Creation Crystals an emulator made. The game checks a factory signature on
+/// them that no emulator's figure maker writes (Cemu's
+/// `SkylanderUSB::CreateSkylander`, Skylander.cpp lines 857 to 898, v2.6;
+/// RPCS3's rpcs3qt/skylander_dialog.cpp lines 608 to 627) and calls one
+/// without it broken (Cemu issue 1964, RPCS3 issue 10713). On the Wii U,
+/// Cemu's Signature Patch turns the check off and Omoio switches it on; on
+/// the PS3 nothing does. Said before anyone imports the game (Bertram, 22
+/// October 2026, after players found their Senseis "corrupted").
+pub fn made_figures_note(console: Console, title: &str) -> Option<&'static str> {
+    if game_from_title(title) != Some(Game::Imaginators) {
+        return None;
+    }
+    match console {
+        Console::Ps3 => Some(
+            "Senseis and Creation Crystals made in an emulator don't work in the PS3 version. The game checks for a factory signature only real figures have.",
+        ),
+        Console::WiiU => Some(
+            "Senseis and Creation Crystals made in an emulator work only while the Signature Patch is on. Omoio switches it on, and you'll find it under Community packs.",
+        ),
+        Console::Wii | Console::GameCube | Console::N3ds => None,
+    }
 }
 
 /// The game a figure id came out with. All eight sidekicks came out with
@@ -196,6 +356,27 @@ pub fn reads(game: Game, id: u16, variant: u16) -> bool {
 /// for a new pose.
 pub fn series(variant: u16) -> Option<u8> {
     (variant_game(variant) == Game::SwapForce && variant & 0x0800 != 0).then_some(3)
+}
+
+/// The year of a character's new pose, which its Wow Pow is for: 2012 for
+/// one from Giants, 2013 for SWAP Force and 2014 for Trap Team. Checked
+/// against every variant in RPCS3's figure list: each new pose of those years
+/// has a Wow Pow of its year in Trap Team's own data, but for Eon's Elites,
+/// which have the bit too (22 December 2026). Of those eight only Gill
+/// Grunt's character has one of 2014, and that is Tidal Wave Gill Grunt's.
+pub fn new_pose_year(variant: u16) -> Option<u16> {
+    // The variant's low byte is the figure's look.
+    const ELITE: u16 = 0x10;
+    if variant & 0xff == ELITE {
+        return None;
+    }
+    let year = match variant_game(variant) {
+        Game::Giants => 2012,
+        Game::SwapForce => 2013,
+        Game::TrapTeam => 2014,
+        _ => return None,
+    };
+    (variant & 0x0800 != 0).then_some(year)
 }
 
 pub fn kind(id: u16) -> Kind {
@@ -323,9 +504,10 @@ pub fn repaired(name: &str) -> String {
 /// The name the menu and the portal show for a name in an emulator's list:
 /// `repaired`, and without the " (Nintendo Only)" Cemu puts after Nintendo's
 /// SuperChargers figures. Which figures those are is kept by id in
-/// `vehicles::NINTENDO_ONLY`, not read from the name.
+/// `vehicles::NINTENDO_ONLY`, not read from the name. Cemu's list (v2.6-2,
+/// Skylander.cpp lines 83 and 84) spells Drill Sergeant "Drill Seargeant".
 pub fn named(name: &str) -> String {
-    let name = repaired(name);
+    let name = repaired(name).replace("Drill Seargeant", "Drill Sergeant");
     name.strip_suffix(" (Nintendo Only)").unwrap_or(&name).to_string()
 }
 
@@ -465,20 +647,115 @@ const WRONG_VARIANTS: [(&str, u16, u16, u16); 10] = [
     ("Hog Wild Fryno", 3004, 0x3805, 0x3801),
 ];
 
+/// Items, adventure and location pieces and trophies whose real figures
+/// carry their game's own variant, where Cemu's list has 0x0000 for every
+/// one and RPCS3's for some: name, id, the game's variant. Made with
+/// 0x0000, SWAP Force unlocks none of its location pieces and lists none of
+/// its items in Other Toys (GitHub issue #40, 7 December 2026); made with
+/// these, from Dolphin's maker, they unlock. Texthead1's Skylander-IDs list,
+/// made from real figures, and Dolphin's list (2609a) agree on every one;
+/// RPCS3's (10714e5) has 208, 209, 3200 to 3203 and 3300 to 3303 the same.
+/// Read 9 December 2026. Midnight Museum also came out as 0x3000 without
+/// the light; the LightCore one is the one Dolphin makes.
+const ITEM_VARIANTS: [(&str, u16, u16); 23] = [
+    ("Dragonfire Cannon", 208, 0x1206),
+    ("Scorpion Striker", 209, 0x1206),
+    ("Hand of Fate", 230, 0x3000),
+    ("Piggy Bank", 231, 0x3000),
+    ("Rocket Ram", 232, 0x3000),
+    ("Tiki Speaky", 233, 0x3000),
+    ("Mirror of Mystery", 305, 0x3000),
+    ("Nightmare Express", 306, 0x3000),
+    ("Sunscraper Spire", 307, 0x3206),
+    ("Midnight Museum", 308, 0x3206),
+    ("Battle Hammer", 3200, 0x2000),
+    ("Sky Diamond", 3201, 0x2000),
+    ("Platinum Sheep", 3202, 0x2000),
+    ("Groove Machine", 3203, 0x2000),
+    ("UFO Hat", 3204, 0x2000),
+    ("Sheep Wreck Island", 3300, 0x2000),
+    ("Tower of Time", 3301, 0x2000),
+    ("Fiery Forge", 3302, 0x2206),
+    ("Arkeyan Crossbow", 3303, 0x2206),
+    ("Sky Trophy", 3500, 0x4000),
+    ("Land Trophy", 3501, 0x4000),
+    ("Sea Trophy", 3502, 0x4000),
+    ("Kaos Trophy", 3503, 0x4000),
+];
+
+/// The game's own variant for an item, adventure or location piece or
+/// trophy an emulator lists with 0x0000. Only those kinds: a character made
+/// with 0x0000 plays and keeps its progress, and nothing shows a game
+/// treating it differently.
+pub fn item_variant(id: u16, variant: u16) -> Option<u16> {
+    if variant != 0x0000 || !matches!(kind(id), Kind::Item | Kind::Adventure | Kind::Trophy) {
+        return None;
+    }
+    ITEM_VARIANTS.iter().find(|&&(_, figure, _)| figure == id).map(|&(.., right)| right)
+}
+
 /// The variant the game itself gives a figure. Only the figures above
-/// change, and only while Cemu still lists them wrongly; and a Sensei, which
-/// the emulators list with 0x0000 where a real one carries
+/// change, and only while an emulator still lists them wrongly; and a
+/// Sensei, which the emulators list with 0x0000 where a real one carries
 /// `imaginators::SENSEI_VARIANT`. Changed here, beside the wrong variants,
-/// rather than in the offers, so a Sensei is made the same way whichever
+/// rather than in the offers, so a figure is made the same way whichever
 /// game asks for it.
 pub fn game_variant(name: &str, id: u16, variant: u16) -> u16 {
     if variant == 0x0000 && imaginators::sensei(id).is_some() {
         return imaginators::SENSEI_VARIANT;
     }
+    if let Some(right) = item_variant(id, variant) {
+        return right;
+    }
     WRONG_VARIANTS
         .iter()
         .find(|&&(figure, figure_id, listed, _)| figure == name && figure_id == id && listed == variant)
         .map_or(variant, |&(.., right)| right)
+}
+
+/// The variant the toy of a character, a swapper's half or a vehicle carries
+/// when it is the plain one. Cemu's and RPCS3's lists give most of them
+/// 0x0000 instead, where Dolphin's has the toy's own (`list_skylanders`,
+/// Skylander.cpp, 2609a, read 22 December 2026, checked against every
+/// 0x0000 in the other two). `None` for a piece, whose variant is put right
+/// (`item_variant`), and for Imaginators' figures, which Omoio makes with
+/// their own (`game_variant`).
+fn plain_variant(id: u16) -> Option<u16> {
+    match (kind(id), id_game(id)) {
+        (Kind::Vehicle, _) => Some(0x4000),
+        (Kind::Character, Game::Spyro) => Some(0x0000),
+        // Four of the sidekicks were given out with 0x0000.
+        (Kind::Character, Game::Giants) if matches!(id, 505 | 514 | 519 | 526) => Some(0x0000),
+        (Kind::Character, Game::Giants) if class(id) == Some(Class::Giant) => Some(0x1206),
+        (Kind::Character, Game::Giants) => Some(0x1000),
+        (Kind::Character, Game::SwapForce) => Some(0x2000),
+        (Kind::Character, Game::TrapTeam) => Some(0x3000),
+        (Kind::Character, Game::SuperChargers) => Some(0x4100),
+        _ => None,
+    }
+}
+
+/// Whether a figure is its character's plain one, whichever of the two
+/// numbers it carries, so a figure made in one emulator is known as the
+/// same character in another. The eight sidekicks came back as Trap Team's
+/// Minis under the same ids with 0x3000.
+pub fn is_plain(id: u16, variant: u16) -> bool {
+    plain_variant(id).is_some_and(|plain| {
+        variant == 0x0000 || variant == plain || (variant == 0x3000 && id_game(id) == Game::Giants && class(id) == Some(Class::Mini))
+    })
+}
+
+/// The game's own variant for a figure kept with an emulator's wrong one:
+/// an item (`item_variant`), or one of `WRONG_VARIANTS`, made by a version
+/// before 0.3.0 or whose name isn't at hand. No other figure has any of
+/// those ids with the listed variant.
+pub fn right_variant(id: u16, variant: u16) -> Option<u16> {
+    item_variant(id, variant).or_else(|| {
+        WRONG_VARIANTS
+            .iter()
+            .find(|&&(_, figure, listed, _)| figure == id && listed == variant)
+            .map(|&(.., right)| right)
+    })
 }
 
 /// Which of those figures a figure is, from its id and the game's own
@@ -490,6 +767,12 @@ pub fn fixed_name(id: u16, variant: u16) -> Option<&'static str> {
         .find(|&&(_, figure_id, _, right)| figure_id == id && right == variant)
         .map(|&(name, ..)| name)
         .or_else(|| {
+            ITEM_VARIANTS
+                .iter()
+                .find(|&&(_, figure, right)| figure == id && right == variant)
+                .map(|&(name, ..)| name)
+        })
+        .or_else(|| {
             imaginators::sensei(id)
                 .filter(|_| variant == imaginators::SENSEI_VARIANT)
                 .map(|sensei| sensei.name)
@@ -497,11 +780,15 @@ pub fn fixed_name(id: u16, variant: u16) -> Option<&'static str> {
 }
 
 /// The name of a figure Omoio had made that the emulator's list can't name:
-/// one of those above, or a Creation Crystal, which no list has.
+/// one of those above, a special edition, a Sensei in another form, a
+/// Creation Crystal, which no list has, or one lent for a duel.
 pub fn unlisted_name(id: u16, variant: u16) -> Option<String> {
     fixed_name(id, variant)
+        .or_else(|| editions::name(id, variant))
+        .or_else(|| imaginators::sensei_variant(id, variant))
         .map(str::to_string)
         .or_else(|| imaginators::crystal(id, variant).map(Crystal::name))
+        .or_else(|| loan::plain_toy(id, variant))
 }
 
 /// A character as the menu lists it, with where it belongs.
@@ -509,6 +796,9 @@ pub fn unlisted_name(id: u16, variant: u16) -> Option<String> {
 pub struct Offer {
     #[serde(flatten)]
     pub character: Character,
+    /// The character's plain figure (`is_plain`), which a saved one with the
+    /// other number is too.
+    pub plain: bool,
     pub element: Option<Element>,
     pub kind: Kind,
     pub half: Option<Half>,
@@ -523,6 +813,9 @@ pub struct Offer {
     pub battle_class: Option<BattleClass>,
     /// A Creation Crystal's casing.
     pub casing: Option<Casing>,
+    pub edition: Option<Edition>,
+    /// A special edition that looks like the ordinary figure in the game.
+    pub same_look: bool,
     /// What a SuperChargers trophy unlocks, left out for every other figure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlocks: Option<&'static vehicles::Trophy>,
@@ -531,6 +824,7 @@ pub struct Offer {
 fn offer(character: Character) -> Offer {
     let (id, variant) = (character.id, character.variant);
     Offer {
+        plain: is_plain(id, variant),
         element: element(id),
         kind: kind(id),
         half: half(id),
@@ -541,6 +835,8 @@ fn offer(character: Character) -> Offer {
         partner: vehicles::partner(id),
         battle_class: imaginators::battle_class(id),
         casing: imaginators::crystal(id, variant).map(|crystal| crystal.casing),
+        edition: editions::edition(id, variant),
+        same_look: editions::same_look(id, variant),
         unlocks: vehicles::trophy(id),
         character,
     }
@@ -554,6 +850,11 @@ fn offer(character: Character) -> Offer {
 /// Imaginators also gets every Creation Crystal, which no emulator's list
 /// has (Cemu 2.6). One a later list has is offered once, under the list's
 /// name, which is the one its slot will show.
+///
+/// A character is offered once. Dolphin's own list has Tree Rex as 0x1206
+/// where the lists beside it have 0x0000, and an item's variant put right
+/// can be one another list has already, so Giants on the Wii showed them
+/// twice (reported December 2026).
 pub fn offers(characters: Vec<Character>, game: Option<Game>, console: Console) -> Vec<Offer> {
     let mut offered: Vec<Offer> = characters
         .into_iter()
@@ -565,6 +866,12 @@ pub fn offers(characters: Vec<Character>, game: Option<Game>, console: Console) 
             offer(Character { name, id: character.id, variant })
         })
         .collect();
+    let mut listed = std::collections::HashSet::new();
+    offered.retain(|o| listed.insert((o.character.id, o.character.variant)));
+    offered.retain(|o| {
+        let id = o.character.id;
+        o.character.variant != 0x0000 || !plain_variant(id).is_some_and(|plain| plain != 0x0000 && listed.contains(&(id, plain)))
+    });
     if game == Some(Game::Imaginators) {
         let crystals: Vec<Offer> = imaginators::CRYSTALS
             .iter()
@@ -574,6 +881,12 @@ pub fn offers(characters: Vec<Character>, game: Option<Game>, console: Console) 
             .map(|crystal| offer(Character { name: crystal.name(), id: crystal.id, variant: crystal.variant }))
             .collect();
         offered.extend(crystals);
+        let forms: Vec<Offer> = imaginators::SENSEI_VARIANTS
+            .iter()
+            .filter(|&&(_, id, variant)| !offered.iter().any(|o| (o.character.id, o.character.variant) == (id, variant)))
+            .map(|&(name, id, variant)| offer(Character { name: name.to_string(), id, variant }))
+            .collect();
+        offered.extend(forms);
     }
     offered
 }
@@ -582,11 +895,7 @@ pub fn offers(characters: Vec<Character>, game: Option<Game>, console: Console) 
 /// name, then " 2", " 3" and so on. Characters Windows does not allow in a
 /// file name are left out.
 pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
-    let clean: String = name
-        .chars()
-        .filter(|c| !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
-        .collect();
-    let clean = clean.trim().trim_end_matches('.').to_string();
+    let clean = file_safe(name);
     let base = if clean.is_empty() { "Figure".to_string() } else { clean };
     let first = format!("{base}.sky");
     if !taken(&first) {
@@ -596,6 +905,31 @@ pub fn free_name(name: &str, taken: impl Fn(&str) -> bool) -> String {
         .map(|n| format!("{base} {n}.sky"))
         .find(|file| !taken(file))
         .unwrap_or(first)
+}
+
+/// A name as a file may carry it: without the characters Windows does not
+/// allow in a file name, without spaces around it or dots at its end, and
+/// with a line in front of a name Windows keeps for a device, such as NUL,
+/// with or without an extension (Naming Files, Paths, and Namespaces,
+/// Microsoft Learn). Empty when nothing is left.
+pub fn file_safe(name: &str) -> String {
+    let clean: String = name
+        .chars()
+        .filter(|c| !c.is_control() && !matches!(c, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*'))
+        .collect();
+    let clean = clean.trim_start().trim_end_matches(|c: char| c == '.' || c.is_whitespace());
+    if is_device(clean) {
+        format!("_{clean}")
+    } else {
+        clean.to_string()
+    }
+}
+
+fn is_device(name: &str) -> bool {
+    let stem = name.split('.').next().unwrap_or_default().trim_end().to_ascii_uppercase();
+    let numbered = |rest: &str| matches!(rest, "\u{b9}" | "\u{b2}" | "\u{b3}") || (rest.len() == 1 && rest.as_bytes()[0].is_ascii_digit());
+    matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || stem.strip_prefix("COM").or_else(|| stem.strip_prefix("LPT")).is_some_and(numbered)
 }
 
 #[cfg(test)]
@@ -621,6 +955,19 @@ mod tests {
     }
 
     #[test]
+    fn a_name_windows_would_change_or_keep_for_itself_is_put_right() {
+        assert_eq!(file_safe(" a . . "), "a");
+        assert_eq!(file_safe("... "), "");
+        assert_eq!(file_safe("nul"), "_nul");
+        assert_eq!(file_safe("COM1"), "_COM1");
+        assert_eq!(file_safe("Lpt9.old"), "_Lpt9.old");
+        assert_eq!(file_safe("com\u{b2}"), "_com\u{b2}");
+        for fine in ["Conquertron", "COM", "COM12", "Console", "Mr. Incredible", "Æble"] {
+            assert_eq!(file_safe(fine), fine);
+        }
+    }
+
+    #[test]
     fn figures_are_sorted_by_their_element_and_kind() {
         assert_eq!(element(0), Some(Element::Air)); // Whirlwind
         assert_eq!(element(23), Some(Element::Magic)); // Wrecking Ball
@@ -642,6 +989,45 @@ mod tests {
         assert_eq!(kind(3220), Kind::Vehicle); // Jet Stream
         assert_eq!(kind(3500), Kind::Trophy); // Sky Trophy
         assert_eq!(kind(16), Kind::Character); // Spyro
+    }
+
+    #[test]
+    fn a_character_two_lists_number_differently_is_offered_once() {
+        let named = |name: &str, id, variant| Character { name: name.into(), id, variant };
+        // Dolphin's own first, then Cemu's and RPCS3's, as Giants on the Wii
+        // gets them.
+        let lists = vec![
+            named("Tree Rex", 112, 0x1206),
+            named("Tree Rex (Gnarly)", 112, 0x1602),
+            named("Jet-Vac", 100, 0x1000),
+            named("Dragonfire Cannon", 208, 0x1206),
+            named("Terrabite (Sidekick)", 505, 0x0000),
+            named("Tree Rex", 112, 0x0000),
+            named("Jet Vac", 100, 0x0000),
+            named("Hot Dog", 105, 0x0000),
+            named("Dragonfire Cannon", 208, 0x0000),
+            named("Whirlwind", 0, 0x0000),
+        ];
+        let offered: Vec<(u16, u16)> = offers(lists, Some(Game::Giants), Console::Wii)
+            .iter()
+            .map(|o| (o.character.id, o.character.variant))
+            .collect();
+        // Hot Dog, which Dolphin gave no answer for, is still there.
+        assert_eq!(
+            offered,
+            [(112, 0x1206), (112, 0x1602), (100, 0x1000), (208, 0x1206), (505, 0), (105, 0), (0, 0)]
+        );
+    }
+
+    #[test]
+    fn a_figure_is_plain_under_either_number() {
+        for (id, variant) in [(112, 0x1206), (100, 0x1000), (16, 0), (2004, 0x2000), (450, 0x3000), (3220, 0x4000), (3400, 0x4100), (540, 0x3000)] {
+            assert!(is_plain(id, variant) && is_plain(id, 0), "{id}");
+        }
+        assert!(!is_plain(112, 0x1602), "Gnarly Tree Rex");
+        assert!(!is_plain(100, 0x1206), "LightCore Jet-Vac");
+        assert!(!is_plain(208, 0), "an item made with 0x0000 stays locked, so it isn't the right one");
+        assert!(!is_plain(601, 0), "a Sensei");
     }
 
     #[test]
@@ -801,6 +1187,39 @@ mod tests {
     }
 
     #[test]
+    fn items_pieces_and_trophies_listed_with_0x0000_are_made_with_the_games() {
+        assert_eq!(named("Series 2 Drill Seargeant"), "Series 2 Drill Sergeant");
+        assert_eq!(game_variant("Sheep Wreck Island", 3300, 0x0000), 0x2000);
+        assert_eq!(game_variant("Fiery Forge", 3302, 0x0000), 0x2206);
+        assert_eq!(game_variant("Battle Hammer", 3200, 0x0000), 0x2000);
+        assert_eq!(game_variant("UFO Hat", 3204, 0x0000), 0x2000);
+        assert_eq!(game_variant("Dragonfire Cannon", 208, 0x0000), 0x1206);
+        assert_eq!(game_variant("Hand of Fate", 230, 0x0000), 0x3000);
+        assert_eq!(game_variant("Midnight Museum", 308, 0x0000), 0x3206);
+        assert_eq!(game_variant("Kaos Trophy", 3503, 0x0000), 0x4000);
+        // What the lists already have right stays as it is.
+        assert_eq!(game_variant("Fiery Forge", 3302, 0x2206), 0x2206);
+        assert_eq!(game_variant("Golden Dragonfire Cannon", 208, 0x1602), 0x1602);
+        assert_eq!(game_variant("Legendary Hand of Fate", 230, 0x3403), 0x3403);
+        assert_eq!(game_variant("Anvil Rain", 200, 0x0000), 0x0000);
+        assert_eq!(game_variant("Dragon's Peak", 300, 0x0000), 0x0000);
+        // Characters are left as listed.
+        assert_eq!(game_variant("Whirlwind", 0, 0x0000), 0x0000);
+        assert_eq!(game_variant("Gusto", 450, 0x0000), 0x0000);
+        // Named right in every menu, where Cemu says "Unknown (3302 8710)".
+        assert_eq!(unlisted_name(3302, 0x2206).as_deref(), Some("Fiery Forge"));
+        assert_eq!(unlisted_name(3500, 0x4000).as_deref(), Some("Sky Trophy"));
+        assert_eq!(unlisted_name(3302, 0x0000), None);
+        let made = offers(
+            vec![Character { name: "Tower of Time".into(), id: 3301, variant: 0x0000 }],
+            Some(Game::SwapForce),
+            Console::WiiU,
+        );
+        assert_eq!((made[0].character.id, made[0].character.variant), (3301, 0x2000));
+        assert!(ITEM_VARIANTS.iter().all(|&(_, id, _)| matches!(kind(id), Kind::Item | Kind::Adventure | Kind::Trophy)));
+    }
+
+    #[test]
     fn three_trap_team_variants_cemu_lists_as_3805_are_made_with_the_games() {
         assert_eq!(game_variant("Tidal Wave Gill Grunt", 14, 0x3805), 0x3809);
         assert_eq!(game_variant("Sure Shot Shroomboom", 113, 0x3805), 0x3801);
@@ -811,6 +1230,12 @@ mod tests {
         assert_eq!(fixed_name(14, 0x3809), Some("Tidal Wave Gill Grunt"));
         assert_eq!(fixed_name(3004, 0x3801), Some("Hog Wild Fryno"));
         assert_eq!(fixed_name(14, 0x3805), None);
+        // A figure kept from before, and one that was right all along.
+        assert_eq!(right_variant(14, 0x3805), Some(0x3809));
+        assert_eq!(right_variant(216, 0x3013), Some(0x3012));
+        assert_eq!(right_variant(3302, 0x0000), Some(0x2206));
+        assert_eq!(right_variant(14, 0x3809), None);
+        assert_eq!(right_variant(212, 0x3003), None);
     }
 
     #[test]
@@ -843,19 +1268,19 @@ mod tests {
         assert!(has_portal_menu(Console::WiiU, "Skylanders Imaginators"));
         assert!(has_portal_menu(Console::WiiU, "Skylanders: Imaginators"));
         assert!(has_portal_menu(Console::Wii, "Skylanders Spyro's Adventure"));
+        assert!(has_portal_menu(Console::WiiU, "Skylanders Spyro's Adventure"), "untested, sold in Japan only");
 
-        assert!(!has_portal_menu(Console::WiiU, "Skylanders: Giants"));
+        assert!(has_portal_menu(Console::WiiU, "Skylanders: Giants"), "untested");
         assert!(!has_portal_menu(Console::GameCube, "Skylanders Spyro's Adventure"), "no such release");
         assert!(!has_portal_menu(Console::Ps3, "Giants: Citizen Kabuto"), "not a Skylanders game");
     }
 
     #[test]
     fn the_other_skylanders_games_have_no_portal_menu_yet() {
-        // Spyro's Adventure's Wii U release was sold in Japan only.
         // SuperChargers and Imaginators have it on the Wii U only so far, and
-        // the Wii's later games wait for a play there.
-        assert!(!has_portal_menu(Console::WiiU, "Skylanders Spyro's Adventure"));
-        assert!(!has_portal_menu(Console::Wii, "Skylanders Giants"));
+        // the Wii's games after Giants wait for a play there.
+        assert!(has_portal_menu(Console::Wii, "Skylanders Giants"));
+        assert!(!has_portal_menu(Console::Wii, "Skylanders SWAP Force"));
         assert!(!has_portal_menu(Console::Ps3, "Skylanders SuperChargers"));
         assert!(!has_portal_menu(Console::Ps3, "Skylanders: SuperChargers"));
         assert!(!has_portal_menu(Console::Ps3, "Skylanders Imaginators"));
@@ -887,8 +1312,8 @@ mod tests {
         let elsewhere = |console, title| portal_menu_elsewhere(console, title);
         assert_eq!(elsewhere(Ps3, "Skylanders SuperChargers™"), Some(vec![WiiU]));
         assert_eq!(elsewhere(Ps3, "Skylanders Imaginators"), Some(vec![WiiU]));
-        assert_eq!(elsewhere(WiiU, "Skylanders: Spyro's Adventure"), Some(vec![Ps3, Wii]));
-        assert_eq!(elsewhere(Wii, "Skylanders Giants"), Some(vec![Ps3]));
+        assert_eq!(elsewhere(Wii, "Skylanders Giants"), None);
+        assert_eq!(elsewhere(WiiU, "Skylanders Giants"), None);
         assert_eq!(elsewhere(Wii, "Skylanders SWAP Force"), Some(vec![Ps3, WiiU]));
         assert_eq!(elsewhere(Wii, "Skylanders Trap Team"), Some(vec![Ps3, WiiU]));
         assert_eq!(elsewhere(Wii, "Skylanders SuperChargers Racing"), Some(vec![WiiU]));
@@ -899,7 +1324,50 @@ mod tests {
         assert_eq!(elsewhere(Ps3, "Skylanders Spyro's Adventure"), None);
         assert_eq!(elsewhere(WiiU, "Skylanders Imaginators"), None);
         assert_eq!(elsewhere(Wii, "Skylanders Spyro's Adventure"), None);
+        assert_eq!(elsewhere(WiiU, "Skylanders: Spyro's Adventure"), None);
         assert_eq!(elsewhere(Ps3, "LittleBigPlanet 3"), None);
+    }
+
+    #[test]
+    fn a_wii_u_skylanders_game_is_known_by_its_title_id_whatever_its_name() {
+        let japanese = "スカイランダーズ　スパイロの大冒険";
+        assert_eq!(
+            english_name(Console::WiiU, "0005000010142D00", japanese),
+            Some("Skylanders Spyro's Adventure")
+        );
+        assert_eq!(english_name(Console::WiiU, "0005000010142d00", ""), Some("Skylanders Spyro's Adventure"));
+        // A name that says neither "Skylanders" nor the game is replaced too.
+        assert_eq!(
+            english_name(Console::WiiU, "0005000010142D00", "Spyro's Adventure (English)"),
+            Some("Skylanders Spyro's Adventure")
+        );
+        // One that says it is kept, and so is every other game.
+        assert_eq!(english_name(Console::WiiU, "0005000010142D00", "Skylanders: Spyro's Adventure"), None);
+        assert_eq!(english_name(Console::WiiU, "0005000010181F00", "Skylanders Trap Team"), None);
+        assert_eq!(english_name(Console::WiiU, "0005000010181F00", "SKYLANDERS"), Some("Skylanders Trap Team"));
+        assert_eq!(english_name(Console::WiiU, "0005000010145D00", japanese), None, "not Skylanders");
+        assert_eq!(english_name(Console::Wii, "0005000010142D00", japanese), None, "a Wii U id only");
+        assert!(has_portal_menu(Console::WiiU, english_name(Console::WiiU, "0005000010142D00", japanese).unwrap()));
+    }
+
+    #[test]
+    fn a_wii_u_skylanders_disc_is_known_by_its_product_code_whatever_its_file_is_called() {
+        let japanese = "スカイランダーズ　スパイロの大冒険";
+        assert_eq!(disc_english_name("AS7J", japanese), Some("Skylanders Spyro's Adventure"));
+        assert_eq!(disc_english_name("as7j", "game"), Some("Skylanders Spyro's Adventure"));
+        assert_eq!(disc_english_name("BK7P", "Skylanders_Trap_Team"), Some("Skylanders Trap Team"));
+        // A name that says the game is kept, and so is every other disc.
+        assert_eq!(disc_english_name("BK7P", "Skylanders - Trap Team"), None);
+        assert_eq!(disc_english_name("ASFP", "Skylanders - Swap Force"), None);
+        assert_eq!(disc_english_name("ARKE", japanese), None, "not Skylanders");
+        // A game has a disc for each release known by title id at most, so a
+        // code given the wrong game shows.
+        for (code, game) in WII_U_DISCS {
+            assert!(code.len() == 4 && code.bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()), "{code}");
+            let discs = WII_U_DISCS.iter().filter(|(_, other)| *other == game).count();
+            let releases = WII_U.iter().filter(|(_, other)| *other == game).count();
+            assert!(discs <= releases, "{code}: {game:?}");
+        }
     }
 
     #[test]
@@ -917,11 +1385,50 @@ mod tests {
             Some("The portal menu doesn't work in this game yet.")
         );
         assert_eq!(portal_menu_note(Console::WiiU, "Skylanders SuperChargers"), None);
+        for (console, title) in [
+            (Console::WiiU, "Skylanders: Giants"),
+            (Console::WiiU, "Skylanders Spyro's Adventure"),
+            (Console::Wii, "Skylanders Giants"),
+        ] {
+            assert_eq!(
+                portal_menu_note(console, title).as_deref(),
+                Some("Nobody has tested the portal menu in this version yet. Tell us how it goes."),
+                "{console:?} {title}"
+            );
+        }
+        assert_eq!(portal_menu_note(Console::Wii, "Skylanders Spyro's Adventure"), None);
         assert_eq!(portal_menu_note(Console::WiiU, "Mario Kart 8"), None);
         assert_eq!(
             versions(&[Console::Ps3, Console::WiiU, Console::Wii]),
             "the PS3, Wii U and Wii versions"
         );
+    }
+
+    #[test]
+    fn the_menu_key_shows_the_game_pages_line_where_the_menu_isnt_offered() {
+        let portal = Features { portal: true, ..Features::default() };
+        assert_eq!(
+            menu_note(portal, Console::Wii, "Skylanders SWAP Force").as_deref(),
+            Some("The portal menu doesn't work in this version yet. It works in the PS3 and Wii U versions.")
+        );
+        assert_eq!(
+            menu_note(portal, Console::Ps3, "Skylanders SuperChargers").as_deref(),
+            Some("The portal menu doesn't work in this version yet. It works in the Wii U version.")
+        );
+        // An emulator that can't fill the portal has no menu to offer either.
+        assert_eq!(
+            menu_note(Features::default(), Console::Ps3, "Skylanders Giants").as_deref(),
+            Some("The portal menu doesn't work in this game yet.")
+        );
+        // Where the menu works nothing changes, and outside Skylanders the
+        // key does nothing.
+        assert_eq!(menu_note(portal, Console::Wii, "Skylanders Spyro's Adventure"), None);
+        assert_eq!(menu_note(portal, Console::WiiU, "Skylanders SWAP Force"), None);
+        assert_eq!(menu_note(portal, Console::WiiU, "Skylanders Giants"), None);
+        assert_eq!(menu_note(portal, Console::Wii, "Skylanders Giants"), None);
+        assert_eq!(menu_note(portal, Console::WiiU, "Mario Kart 8"), None);
+        // A name that doesn't say which game keeps the menu with every figure.
+        assert_eq!(menu_note(portal, Console::WiiU, "Skylanders_Trap_Team"), None);
     }
 
     #[test]
@@ -1028,6 +1535,12 @@ mod tests {
         assert_eq!(unlisted_name(212, 0x300E).as_deref(), Some("Tempest Timer"));
         assert_eq!(unlisted_name(682, 0x5212), None, "Air Acorn was never sold");
         assert_eq!(unlisted_name(16, 0x0000), None);
+        // Lent for a duel, which Cemu's list has without a variant.
+        assert_eq!(unlisted_name(2013, 0x2000).as_deref(), Some("Rattle Shake (Top)"));
+        assert_eq!(unlisted_name(1013, 0x2000).as_deref(), Some("Rattle Shake (Bottom)"));
+        assert_eq!(unlisted_name(112, 0x1206).as_deref(), Some("Tree Rex"));
+        assert_eq!(unlisted_name(112, 0x2000), None);
+        assert_eq!(unlisted_name(999, 0x2000), None);
     }
 
     #[test]

@@ -31,7 +31,7 @@ pub(super) async fn install(app: AppHandle, cancel: Arc<AtomicBool>) -> Result<S
         return Err("cancelled".into());
     }
     emit(&app, "verifying", 0, 1);
-    if sha256_hex(&image)? != expected.to_ascii_lowercase() {
+    if sha256_hex(&image).map_err(|e| e.to_string())? != expected.to_ascii_lowercase() {
         let _ = std::fs::remove_file(&image);
         return Err("Downloaded RPCS3 AppImage failed checksum verification".into());
     }

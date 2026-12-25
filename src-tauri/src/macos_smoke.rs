@@ -8,6 +8,11 @@ use std::sync::{
 
 async fn check(app: &tauri::AppHandle) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
+    let azahar = crate::backends::azahar::install(app.clone(), cancel.clone()).await?;
+    if azahar != crate::backends::azahar::release::VERSION || !crate::backends::azahar::install::user_dir(app)?.is_dir() {
+        return Err("Azahar's version or private user directory is missing".into());
+    }
+    println!("Installed Azahar {azahar}");
     let rpc_version = rpcs3::install(app.clone(), cancel.clone()).await?;
     if rpcs3::detect_version(app).as_deref() != Some(&rpc_version) {
         return Err("RPCS3 bundle version detection disagrees with installation".into());
@@ -33,7 +38,7 @@ async fn check(app: &tauri::AppHandle) -> Result<(), String> {
             "RPCS3 Intel bundle checked; executable startup remains unverified after the hosted-runner abort"
         );
     }
-    let cemu_version = cemu::install(app.clone(), cancel).await?;
+    let cemu_version = cemu::install(app.clone(), None, cancel).await?;
     let exe = cemu::exe_path(app)?;
     let output = cemu::command(&exe)
         .arg("--version")

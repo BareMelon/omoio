@@ -17,9 +17,11 @@
 //!   the transport. Every one carries a SHA-1 in the manifest, and a download
 //!   that does not match it is thrown away.
 
+use crate::core::library::Game;
+use crate::core::sfo::{Category, Sfo};
 use serde::{Deserialize, Serialize};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use tauri::AppHandle;
 
 const MANIFEST_HOST: &str = "a0.ww.np.dl.playstation.net";
@@ -125,72 +127,17 @@ struct PinnedKey {
 
 impl PinnedKey {
     fn matches(cert: &rustls::pki_types::CertificateDer<'_>) -> bool {
+        Self::pin_of(cert).is_some_and(|pin| pin == PINNED_KEY)
+    }
+
+    /// Read by rustls itself, so this is the very key it then checks the
+    /// server's signature with. A certificate can hold Sony's key elsewhere,
+    /// as in its name, and be signed for with another.
+    fn pin_of(cert: &rustls::pki_types::CertificateDer<'_>) -> Option<String> {
         use sha2::{Digest, Sha256};
-        let Ok((_, parsed)) = x509_public_key(cert) else {
-            return false;
-        };
-        let digest = Sha256::digest(parsed);
-        base64_encode(&digest) == PINNED_KEY
+        let key = rustls::server::ParsedCertificate::try_from(cert).ok()?.subject_public_key_info();
+        Some(base64_encode(&Sha256::digest(&key)))
     }
-}
-
-/// Pulls the SubjectPublicKeyInfo out of a DER certificate.
-///
-/// A certificate is a SEQUENCE whose first element is the TBSCertificate, and
-/// SubjectPublicKeyInfo is the last SEQUENCE inside it before the extensions.
-/// Rather than carry an X.509 parser for one field, this walks the DER far
-/// enough to find it, and refuses anything it does not recognise.
-fn x509_public_key(cert: &[u8]) -> Result<((), &[u8]), ()> {
-    // SubjectPublicKeyInfo always begins with a SEQUENCE holding the algorithm
-    // identifier, and for these certificates that is rsaEncryption. Finding
-    // that OID locates the field without decoding everything before it.
-    const RSA_OID: &[u8] = &[
-        0x30, 0x0d, 0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00,
-    ];
-    let start = cert
-        .windows(RSA_OID.len())
-        .position(|window| window == RSA_OID)
-        .ok_or(())?;
-
-    // Step back to the SEQUENCE header that opens SubjectPublicKeyInfo.
-    let (header, length) = der_header_before(cert, start)?;
-    Ok(((), &cert[header..header + length]))
-}
-
-/// Finds the SEQUENCE header immediately preceding `inner`, and returns where
-/// it starts and how long the whole element is.
-fn der_header_before(der: &[u8], inner: usize) -> Result<(usize, usize), ()> {
-    for start in (0..inner).rev() {
-        if der[start] != 0x30 {
-            continue;
-        }
-        let Some((length, header_len)) = der_length(&der[start + 1..]) else {
-            continue;
-        };
-        let total = 1 + header_len + length;
-        // The element has to begin just before the algorithm identifier and
-        // cover it, which pins down the right SEQUENCE.
-        if start + 1 + header_len == inner && start + total <= der.len() {
-            return Ok((start, total));
-        }
-    }
-    Err(())
-}
-
-fn der_length(bytes: &[u8]) -> Option<(usize, usize)> {
-    let first = *bytes.first()?;
-    if first < 0x80 {
-        return Some((first as usize, 1));
-    }
-    let count = (first & 0x7f) as usize;
-    if count == 0 || count > 4 || bytes.len() < count + 1 {
-        return None;
-    }
-    let mut length = 0usize;
-    for byte in &bytes[1..=count] {
-        length = (length << 8) | *byte as usize;
-    }
-    Some((length, count + 1))
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -323,24 +270,98 @@ pub fn chain(updates: &[Update], installed: &str, target: &str) -> Vec<Update> {
     steps
 }
 
-/// The version RPCS3 has installed for a game, read from the PARAM.SFO its
-/// updates leave in dev_hdd0. `None` when no update has been installed.
+/// The version of a game RPCS3 runs, read from its files now, so the
+/// patches, the fixes and the Updates page follow an update however it went
+/// in: through Omoio, through RPCS3's own window or copied in by hand. A run
+/// of updates starts from it too. Omoio's own note of what it installed can
+/// fall behind, as it did when an update went in and Omoio misread the log,
+/// and it knows nothing of an update put in any other way.
+pub fn running_version(app: &AppHandle, game: &Game) -> Option<String> {
+    // Where RPCS3 keeps dev_hdd0 unless it is moved in RPCS3's settings
+    // (Emu/vfs_config.h, line 13, RPCS3/rpcs3 b2e52d6, read 4 November 2026),
+    // as everywhere else in Omoio.
+    let installed = super::data_dir(app).ok().map(|dir| dir.join("dev_hdd0").join("game"));
+    running_version_in(installed.as_deref(), game)
+}
+
+/// `running_version`, given RPCS3's `dev_hdd0/game` folder.
 ///
-/// This is what a run starts from. Omoio's own note of the version can fall
-/// behind, as it did when an update went in and Omoio misread the log.
-pub fn installed_version(app: &AppHandle, title_id: &str) -> Option<String> {
+/// RPCS3 takes the version from the PARAM.SFO beside the program it boots,
+/// APP_VER or else VERSION, and matches patches against it (Emu/System.cpp,
+/// `Emulator::Load`, lines 1744 to 1756; Emu/system_utils.cpp,
+/// `get_sfo_dir_from_game_path`, lines 533 to 583; Utilities/bin_patch.cpp,
+/// `patch_engine::apply`, lines 1484 to 1535; RPCS3/rpcs3 b2e52d6, read
+/// 4 November 2026).
+///
+/// An installed title, with USRDIR at the top of its folder where launch.rs
+/// finds its program, boots from its own folder, and its updates replace
+/// that folder's PARAM.SFO. A trial with its full game's licence boots C00
+/// inside it instead, which Omoio doesn't look into, as it never reads
+/// licences. A disc, a disc image among them, runs its own version unless
+/// RPCS3 boots an update from dev_hdd0 in its place (`update_in`). A folder
+/// that can't be seen, on a drive that's unplugged, is read as a disc:
+/// dev_hdd0 is on this PC either way, and for an installed title it seldom
+/// holds anything RPCS3 would boot, so that comes to the game's own version.
+fn running_version_in(installed: Option<&Path>, game: &Game) -> Option<String> {
+    // A game noted from the catalogue has no files, so nothing of it runs yet.
+    if !game.is_set_up() {
+        return game.version.clone();
+    }
+    let own_program = |at: &Path| at.join("USRDIR").join("EBOOT.BIN").is_file();
+    let installed_title = !own_program(&game.path.join("PS3_GAME")) && own_program(&game.path);
+    let found = if installed_title {
+        std::fs::read(game.path.join("PARAM.SFO"))
+            .ok()
+            .and_then(|bytes| Sfo::parse(&bytes).ok())
+            .and_then(|sfo| sfo.app_version().map(str::to_string))
+    } else {
+        installed.and_then(|installed| update_installed(installed, &game.title_id))
+    };
+    found.or_else(|| game.version.clone())
+}
+
+/// `update_in` for the disc with this title id, read from RPCS3's
+/// `dev_hdd0/game` folder now.
+fn update_installed(installed: &Path, title_id: &str) -> Option<String> {
+    // A title id is one folder name. Anything else would reach outside.
     if title_id.is_empty() || title_id.contains(['/', '\\', '.', ':']) {
         return None;
     }
-    let path = super::data_dir(app)
-        .ok()?
-        .join("dev_hdd0")
-        .join("game")
-        .join(title_id)
-        .join("PARAM.SFO");
-    let bytes = std::fs::read(path).ok()?;
-    let sfo = crate::core::sfo::Sfo::parse(&bytes).ok()?;
-    sfo.text("APP_VER").map(str::to_string)
+    let folder = installed.join(title_id);
+    let has_eboot = folder.join("USRDIR").join("EBOOT.BIN").is_file();
+    let sfo = has_eboot.then(|| std::fs::read(folder.join("PARAM.SFO")).ok()).flatten();
+    update_in(sfo.as_deref(), has_eboot, title_id)
+}
+
+/// The version of the update RPCS3 boots in place of a disc's own program,
+/// from what `dev_hdd0/game/<title id>/` holds: the bytes of its PARAM.SFO,
+/// if it has one, and whether its USRDIR/EBOOT.BIN is a file. `None` when
+/// RPCS3 boots the disc's own program.
+///
+/// RPCS3's own test, kept whole (Emu/System.cpp, `Emulator::Load`, lines
+/// 2572 to 2599, RPCS3/rpcs3 b2e52d6, read 4 November 2026): that EBOOT.BIN
+/// is a file, and that PARAM.SFO has the disc's TITLE_ID and CATEGORY GD.
+/// RPCS3 then boots from that folder and takes its version as for any boot.
+/// An official update passes, whoever installed it. Data a game keeps for
+/// itself in a folder of that name doesn't: RPCS3 writes it CATEGORY GD and
+/// the game's own data version as VERSION, with no APP_VER and no program
+/// beside it (Emu/Cell/Modules/cellGame.cpp, lines 1169 to 1200 and 1324 to
+/// 1331, same commit), so a version read from it matches neither the disc
+/// nor any update. RPCS3 also needs the program to load, which can't be told
+/// without decrypting it, so the file being there is taken as enough.
+fn update_in(sfo: Option<&[u8]>, has_eboot: bool, title_id: &str) -> Option<String> {
+    if !has_eboot {
+        return None;
+    }
+    let sfo = Sfo::parse(sfo?).ok()?;
+    let boots = sfo.title_id() == Some(title_id) && sfo.category() == Some(Category::GameData);
+    boots.then(|| sfo.app_version().map(str::to_string)).flatten()
+}
+
+fn from_sony(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https") && url.host_str().is_some_and(|host| host.ends_with(".playstation.net"))
+    })
 }
 
 fn downloads_dir(app: &AppHandle) -> Result<PathBuf, String> {
@@ -357,6 +378,7 @@ pub async fn install(
     cancel: &AtomicBool,
     mut progress: impl FnMut(u64, u64),
 ) -> Result<(), String> {
+    use crate::net::or_cancelled;
     use futures_util::StreamExt;
     use sha1::{Digest, Sha1};
     use tokio::io::AsyncWriteExt;
@@ -367,15 +389,14 @@ pub async fn install(
         .url
         .rsplit('/')
         .next()
-        .filter(|name| name.ends_with(".pkg"))
+        .filter(|name| name.ends_with(".pkg") && from_sony(&update.url))
         .ok_or("That update's address doesn't look right.")?;
     let path = dir.join(file_name);
 
-    let response = reqwest::Client::new()
-        .get(&update.url)
-        .header("User-Agent", super::USER_AGENT)
-        .send()
+    let request = crate::net::client().get(&update.url).header("User-Agent", super::USER_AGENT).send();
+    let response = or_cancelled(cancel, request)
         .await
+        .ok_or("cancelled")?
         .map_err(|_| "Couldn't download the update.".to_string())?;
     if !response.status().is_success() {
         return Err("Couldn't download the update.".into());
@@ -392,12 +413,15 @@ pub async fn install(
     let mut done = 0u64;
     let mut stream = response.bytes_stream();
 
-    while let Some(chunk) = stream.next().await {
-        if cancel.load(Ordering::Relaxed) {
+    loop {
+        let Some(next) = or_cancelled(cancel, stream.next()).await else {
             drop(file);
             let _ = std::fs::remove_file(&path);
             return Err("cancelled".into());
-        }
+        };
+        let Some(chunk) = next else {
+            break;
+        };
         let chunk = chunk.map_err(|_| "The download stopped early.".to_string())?;
         file.write_all(&chunk).await.map_err(|e| e.to_string())?;
         done += chunk.len() as u64;
@@ -486,6 +510,191 @@ mod tests {
         assert!(chain(&all, "01.10", "01.02").is_empty(), "going back is not a chain");
     }
 
+    /// A PARAM.SFO with these keys as null-terminated text, as real ones
+    /// carry them.
+    fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
+        const HEADER: usize = 20;
+        let (mut keys, mut data, mut index) = (Vec::new(), Vec::new(), Vec::new());
+        for (key, value) in entries {
+            let key_offset = keys.len();
+            keys.extend_from_slice(key.as_bytes());
+            keys.push(0);
+
+            let data_offset = data.len();
+            data.extend_from_slice(value.as_bytes());
+            data.push(0);
+            let len = value.len() + 1;
+
+            index.extend_from_slice(&(key_offset as u16).to_le_bytes());
+            index.extend_from_slice(&0x0204u16.to_le_bytes());
+            index.extend_from_slice(&(len as u32).to_le_bytes());
+            index.extend_from_slice(&(len as u32).to_le_bytes());
+            index.extend_from_slice(&(data_offset as u32).to_le_bytes());
+        }
+        while keys.len() % 4 != 0 {
+            keys.push(0);
+        }
+
+        let key_table = HEADER + index.len();
+        let mut out = Vec::new();
+        out.extend_from_slice(b"\0PSF");
+        out.extend_from_slice(&0x0101u32.to_le_bytes());
+        out.extend_from_slice(&(key_table as u32).to_le_bytes());
+        out.extend_from_slice(&((key_table + keys.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        out.extend_from_slice(&index);
+        out.extend_from_slice(&keys);
+        out.extend_from_slice(&data);
+        out
+    }
+
+    /// SWAP Force on the PS3, European disc.
+    const DISC: &str = "BLES01860";
+
+    #[test]
+    fn a_disc_with_nothing_installed_runs_its_own_version() {
+        assert_eq!(update_in(None, false, DISC), None);
+    }
+
+    #[test]
+    fn an_official_update_runs_however_it_went_in() {
+        let update = sfo(&[("APP_VER", "01.01"), ("CATEGORY", "GD"), ("TITLE_ID", DISC), ("VERSION", "01.00")]);
+        assert_eq!(update_in(Some(&update), true, DISC).as_deref(), Some("01.01"));
+    }
+
+    #[test]
+    fn an_update_with_no_app_ver_runs_its_version() {
+        let update = sfo(&[("CATEGORY", "GD"), ("TITLE_ID", DISC), ("VERSION", "01.01")]);
+        assert_eq!(update_in(Some(&update), true, DISC).as_deref(), Some("01.01"));
+    }
+
+    #[test]
+    fn data_the_game_wrote_for_itself_is_not_an_update() {
+        // What RPCS3 writes for a game's own data: GD, the game's id, its
+        // data version, no APP_VER and no program.
+        let data = sfo(&[("CATEGORY", "GD"), ("TITLE", "Skylanders SWAP Force"), ("TITLE_ID", DISC), ("VERSION", "00.03")]);
+        assert_eq!(update_in(Some(&data), false, DISC), None);
+    }
+
+    #[test]
+    fn a_package_with_no_program_is_not_an_update() {
+        // Add-on content, or a package the disc installs on its first boot.
+        let package = sfo(&[("APP_VER", "01.00"), ("CATEGORY", "GD"), ("TITLE_ID", DISC), ("VERSION", "01.00")]);
+        assert_eq!(update_in(Some(&package), false, DISC), None);
+    }
+
+    #[test]
+    fn an_update_for_another_game_is_not_booted() {
+        let other = sfo(&[("APP_VER", "01.05"), ("CATEGORY", "GD"), ("TITLE_ID", "BLES02055"), ("VERSION", "01.00")]);
+        assert_eq!(update_in(Some(&other), true, DISC), None);
+    }
+
+    #[test]
+    fn only_game_data_is_booted_in_a_discs_place() {
+        let installed = sfo(&[("APP_VER", "01.05"), ("CATEGORY", "HG"), ("TITLE_ID", DISC), ("VERSION", "01.00")]);
+        assert_eq!(update_in(Some(&installed), true, DISC), None);
+    }
+
+    #[test]
+    fn a_param_sfo_that_does_not_read_is_not_an_update() {
+        assert_eq!(update_in(Some(b"not a PARAM.SFO at all"), true, DISC), None);
+        assert_eq!(update_in(None, true, DISC), None);
+    }
+
+    struct TempDir(PathBuf);
+
+    impl TempDir {
+        fn new(name: &str) -> Self {
+            let path = std::env::temp_dir().join(format!("omoio-updates-{}-{name}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&path);
+            std::fs::create_dir_all(&path).unwrap();
+            Self(path)
+        }
+
+        fn write(&self, relative: &str, bytes: &[u8]) {
+            let path = self.0.join(relative);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, bytes).unwrap();
+        }
+    }
+
+    impl Drop for TempDir {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn game(title_id: &str, version: &str, path: PathBuf) -> Game {
+        Game {
+            console: crate::core::console::Console::Ps3,
+            title_id: title_id.to_string(),
+            title: "Skylanders SWAP Force".to_string(),
+            version: Some(version.to_string()),
+            update_version: None,
+            path,
+            size_bytes: 1,
+        }
+    }
+
+    #[test]
+    fn a_disc_runs_the_update_in_dev_hdd0() {
+        let dir = TempDir::new("disc");
+        dir.write("disc/PS3_DISC.SFB", &[0; 16]);
+        dir.write("disc/PS3_GAME/USRDIR/EBOOT.BIN", &[0; 16]);
+        let hdd0 = dir.0.join("dev_hdd0").join("game");
+        let disc = game(DISC, "01.00", dir.0.join("disc"));
+        assert_eq!(running_version_in(Some(&hdd0), &disc).as_deref(), Some("01.00"));
+
+        dir.write(
+            &format!("dev_hdd0/game/{DISC}/PARAM.SFO"),
+            &sfo(&[("APP_VER", "01.01"), ("CATEGORY", "GD"), ("TITLE_ID", DISC)]),
+        );
+        assert_eq!(running_version_in(Some(&hdd0), &disc).as_deref(), Some("01.00"), "no program, no update");
+        dir.write(&format!("dev_hdd0/game/{DISC}/USRDIR/EBOOT.BIN"), &[0; 16]);
+        assert_eq!(running_version_in(Some(&hdd0), &disc).as_deref(), Some("01.01"));
+
+        // The drive the disc is on unplugged: the update is still on this PC.
+        let unplugged = game(DISC, "01.00", dir.0.join("gone"));
+        assert_eq!(running_version_in(Some(&hdd0), &unplugged).as_deref(), Some("01.01"));
+        // A disc image has no folder of its own to look in.
+        let image = game(DISC, "01.00", dir.0.join("SWAP Force.iso"));
+        assert_eq!(running_version_in(Some(&hdd0), &image).as_deref(), Some("01.01"));
+        // A game noted from the catalogue has no files and no version yet.
+        let noted = Game::not_set_up(crate::core::console::Console::Ps3, DISC.to_string(), "SWAP Force".to_string());
+        assert_eq!(running_version_in(Some(&hdd0), &noted), None);
+    }
+
+    #[test]
+    fn an_installed_title_runs_its_own_folders_version_read_now() {
+        let dir = TempDir::new("installed");
+        let id = "NPEB01234";
+        dir.write("title/USRDIR/EBOOT.BIN", &[0; 16]);
+        dir.write("title/PARAM.SFO", &sfo(&[("APP_VER", "01.00"), ("CATEGORY", "HG"), ("TITLE_ID", id)]));
+        let hdd0 = dir.0.join("dev_hdd0").join("game");
+        let title = game(id, "01.00", dir.0.join("title"));
+        assert_eq!(running_version_in(Some(&hdd0), &title).as_deref(), Some("01.00"));
+
+        // Its update replaces the folder's PARAM.SFO; the library still says
+        // what it said at import.
+        dir.write("title/PARAM.SFO", &sfo(&[("APP_VER", "01.02"), ("CATEGORY", "HG"), ("TITLE_ID", id)]));
+        assert_eq!(running_version_in(Some(&hdd0), &title).as_deref(), Some("01.02"));
+
+        // Unplugged, it is the version the library has.
+        let unplugged = game(id, "01.00", dir.0.join("gone"));
+        assert_eq!(running_version_in(Some(&hdd0), &unplugged).as_deref(), Some("01.00"));
+    }
+
+    #[test]
+    fn a_title_id_that_is_not_one_folder_name_reads_nothing() {
+        // Laid out as an update one folder up, where ".." would reach.
+        let dir = TempDir::new("escape");
+        dir.write("dev_hdd0/PARAM.SFO", &sfo(&[("APP_VER", "09.99"), ("CATEGORY", "GD"), ("TITLE_ID", "..")]));
+        dir.write("dev_hdd0/USRDIR/EBOOT.BIN", &[0; 16]);
+        let hdd0 = dir.0.join("dev_hdd0").join("game");
+        assert_eq!(update_installed(&hdd0, ".."), None);
+        assert_eq!(update_installed(&hdd0, ""), None);
+    }
+
     #[test]
     fn a_game_with_no_updates_is_not_an_error() {
         let empty = r#"<?xml version='1.0'?><titlepatch status="notfound" titleid="X"></titlepatch>"#;
@@ -504,14 +713,50 @@ mod tests {
         assert_eq!(base64_encode(b"foobar"), "Zm9vYmFy");
     }
 
+    /// One DER element. Every length here fits two bytes.
+    fn der(tag: u8, parts: &[&[u8]]) -> Vec<u8> {
+        let inside = parts.concat();
+        let mut out = vec![tag];
+        match inside.len() {
+            len @ 0..=127 => out.push(len as u8),
+            len => out.extend([0x82, (len >> 8) as u8, len as u8]),
+        }
+        out.extend(inside);
+        out
+    }
+
+    /// An RSA public key as a certificate holds it.
+    fn rsa_key(fill: u8) -> Vec<u8> {
+        let algorithm = der(0x30, &[&[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x01, 0x05, 0x00]]);
+        der(0x30, &[&algorithm, &der(0x03, &[&[0; 1], &[fill; 256]])])
+    }
+
     #[test]
-    fn der_lengths_are_read_the_way_der_writes_them() {
-        assert_eq!(der_length(&[0x05]), Some((5, 1)));
-        assert_eq!(der_length(&[0x81, 0x80]), Some((128, 2)));
-        assert_eq!(der_length(&[0x82, 0x01, 0x22]), Some((290, 3)));
-        // Indefinite and oversized lengths are not something we accept.
-        assert_eq!(der_length(&[0x80]), None);
-        assert_eq!(der_length(&[0x88, 1, 2, 3, 4, 5, 6, 7, 8]), None);
+    fn a_key_written_into_a_certificates_name_is_not_its_key() {
+        let (sonys, attackers) = (rsa_key(1), rsa_key(2));
+        let certificate = |subject: &[u8], key: &[u8]| {
+            let signed_with = der(0x30, &[&[0x06, 0x09, 0x2a, 0x86, 0x48, 0x86, 0xf7, 0x0d, 0x01, 0x01, 0x0b, 0x05, 0x00]]);
+            let version = der(0xa0, &[&[0x02, 0x01, 0x02]]);
+            let serial = der(0x02, &[&[1]]);
+            let empty = der(0x30, &[]);
+            let body = der(0x30, &[&version, &serial, &signed_with, &empty, &empty, &der(0x30, &[subject]), key]);
+            let whole = der(0x30, &[&body, &signed_with, &der(0x03, &[&[0; 257]])]);
+            rustls::pki_types::CertificateDer::from(whole)
+        };
+        let pin = PinnedKey::pin_of(&certificate(&[], &sonys));
+        assert!(pin.is_some());
+        assert_eq!(PinnedKey::pin_of(&certificate(&attackers, &sonys)), pin);
+        assert_ne!(PinnedKey::pin_of(&certificate(&sonys, &attackers)), pin);
+        assert_eq!(PinnedKey::pin_of(&rustls::pki_types::CertificateDer::from(sonys)), None);
+    }
+
+    #[test]
+    fn packages_come_from_sony_only() {
+        assert!(from_sony("http://b0.ww.np.dl.playstation.net/tppkg/np/BCES00850/x/a.pkg"));
+        assert!(!from_sony("http://playstation.net.example.org/a.pkg"));
+        assert!(!from_sony("http://notplaystation.net/a.pkg"));
+        assert!(!from_sony("http://b0.ww.np.dl.playstation.net@example.org/a.pkg"));
+        assert!(!from_sony("file:///C:/a.pkg"));
     }
 
     /// Reads the key out of the certificate Sony actually serves. Point

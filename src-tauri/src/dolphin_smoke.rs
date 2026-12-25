@@ -25,7 +25,7 @@ pub async fn check(app: &tauri::AppHandle) -> Result<(), String> {
         println!("DolphinTool integration passed");
     }
     let user = dolphin::install::user_dir(app)?;
-    dolphin::settings::prepare(&user.join("Config"), true, &user.join("Figures")).map_err(|e| e.to_string())?;
+    dolphin::settings::prepare(&user.join("Config"), Some(crate::core::toys::Toy::Skylanders), &user.join("Figures")).map_err(|e| e.to_string())?;
     let child = dolphin::install::command(&dolphin::install::exe_path(app)?)
         .arg("--user").arg(&user).spawn().map_err(|e| e.to_string())?;
     let pid = crate::platform::track(child);

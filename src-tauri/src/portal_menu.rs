@@ -5,26 +5,34 @@
 //!
 //! Figures are the user's own files, copied into Omoio's figures folder from
 //! Settings, or new ones of any character, which the emulator's own figure
-//! maker makes into the same folder. Omoio never writes figure data itself;
-//! a Trap Team trap is read, for the villain it holds, and a file the user
-//! brought only as far as its plain first blocks, to tell a Creation Crystal.
+//! maker makes into the same folder. Omoio never writes figure data itself.
+//! The menu reads a Trap Team trap, for the villain it holds, and a file the
+//! user brought only as far as its plain first blocks, to tell which figure
+//! it is. The Skylanders page reads how far each Skylander has come
+//! (`used_skylanders`).
+//! Before a figure goes on, a copy of its file is kept aside (`back_up`).
 
-use crate::backends::EmulatorBackend;
+use crate::backends::{self, EmulatorBackend, Listed};
 use crate::core::console::Console;
 use crate::core::figure_data::{self, Trapped};
 use crate::core::figures::{self, Character, Class, Element, Kind, Movement};
+use crate::core::files::{change_list, move_without_replacing, read_list, replace};
 use crate::core::imaginators::{self, BattleClass, Casing};
 use crate::core::settings::Settings;
+use crate::core::toys::{self, Toy};
 use crate::core::vehicles::{self, Terrain};
-use crate::core::villains::{Villain, VILLAINS};
+use crate::core::villains::{variant_name, Villain, VILLAINS};
 use crate::session::Session;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::Duration;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(windows)]
-use tauri::{WebviewUrl, WebviewWindowBuilder};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetAsyncKeyState, VIRTUAL_KEY, VK_CONTROL, VK_INSERT, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_TAB,
+};
 
 const LABEL: &str = "portal";
 
@@ -35,10 +43,162 @@ const EXTENSIONS: [&str; 4] = ["sky", "bin", "dump", "dmp"];
 const RECENT: usize = 30;
 
 /// The kind of pad that opened the menu, so its buttons are named as printed
-/// on that pad.
+/// on that pad, or `BY_KEYBOARD` when Insert, Tab or the Portal button
+/// opened it, so the menu names the keys instead (src/portal.ts, `named`).
 static FAMILY: Mutex<String> = Mutex::new(String::new());
 
-fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
+/// What `FAMILY` holds for a menu no pad opened: the family the keyboard and
+/// mouse have as a player's pad (core/pad_layout.rs, `Pad::keyboard`), which
+/// no pad plugged in has (pads.rs, `family_of`).
+const BY_KEYBOARD: &str = "keyboard";
+
+/// The key that opens and closes the menu as the pad button does, for a
+/// player with no pad Omoio can read (a player tried F8 and other keys,
+/// reported 8 to 14 October 2026). Insert, since none of the three
+/// emulators uses it unless the user binds it:
+/// - RPCS3's shortcuts are Ctrl, Alt or Shift with a letter, a number, plus,
+///   minus, F5, F10 or F11, and Alt+Return, Esc, F11 and F12, and its
+///   keyboard pad uses W A S D, Q E R T F G, Z X C V, the arrows, Return,
+///   Space, Backspace, Delete, End, Page Down and Home
+///   (`rpcs3qt/shortcut_settings.cpp`, `shortcut_settings::shortcut_settings`,
+///   lines 64 to 97; `Input/keyboard_pad_handler.cpp`, `init_config`, lines
+///   37 to 61; commit 6d7020d5). Its game window hears no other key
+///   (`rpcs3qt/gs_frame.cpp`, `handle_shortcut`).
+/// - Cemu 2.6 hears Escape, Alt+Return, F11 and F12 in its game window, and
+///   Alt+F4 and Ctrl+Q (`gui/MainWindow.cpp`, `OnKeyUp` and `OnKeyDown`,
+///   lines 1426 to 1453, tag v2.6), and gives a pad no key unless the user
+///   does: its own layouts are for SDL and XInput pads only
+///   (`input/emulated/VPADController.cpp`, `set_default_mapping`, line 509).
+/// - Dolphin 2609a's hotkeys are Escape, Tab, F1 to F12 alone or with Shift
+///   or Alt, Alt+Return, Alt+A, Ctrl with O, P or I, and for a Game Boy
+///   Advance Ctrl+Shift with O, W or R, M, and the numeric keypad's 1 to 4,
+///   plus and minus (`Core/HotkeyManager.cpp`, `HotkeyManager::LoadDefaults`,
+///   lines 395 to 476). Its Wii Remote uses 1, 2, Q, E, Return and the
+///   arrows, and its Nunchuk W A S D, left Ctrl and left Shift
+///   (`Core/HW/WiimoteEmu/WiimoteEmu.cpp`, `Wiimote::LoadDefaults`, lines 689
+///   to 798; `Extension/Nunchuk.cpp`, `Nunchuk::LoadDefaults`, line 177);
+///   its GameCube pad X Z C S D, Return, T F G H, I J K L, 1 2 3, Q W, Ctrl,
+///   Shift and the arrows (`Core/HW/GCPadEmu.cpp`, `GCPad::LoadDefaults`,
+///   lines 190 to 262; tag 2609a).
+/// - The menu itself uses the arrows, Page Up and Down, Q, E, Enter, Delete,
+///   Backspace, Escape, F2, F3, P and Y (`src/menu/input.ts`).
+/// With Shift or Ctrl held it is left alone, since text boxes paste and copy
+/// with those. All read 14 October 2026. The menu and the Portal button's
+/// setting name it.
+#[cfg(windows)]
+const MENU_KEY: VIRTUAL_KEY = VK_INSERT;
+
+/// Tab opens and closes the menu too, for a keyboard with no Insert key,
+/// such as a Surface's (Bertram, 21 October 2026): a keyboard player's
+/// mouse is kept inside the game (cursor.rs), so the Portal button can't be
+/// reached either. Tab is on every keyboard and is no key a player can be
+/// given (core/keys.rs). It counts only with the game's window or the menu
+/// in front, so it still moves between buttons in Omoio's own window, and
+/// never with Ctrl, Alt or a Windows key held, nor with Alt or a Windows key
+/// held at the look before, so Alt+Tab and Windows+Tab still switch
+/// programs however quickly they are let go. Shift is let through: a
+/// keyboard player holds it for the left stick's press (core/keys.rs).
+///
+/// The emulators still hear Tab, since Omoio can't keep a key from them.
+/// RPCS3 and Cemu give it no job (rpcs3qt/shortcut_settings.cpp lines 73 to
+/// 94, build 0.0.43-20344; MainWindow::OnKeyUp, Cemu v2.6), though RPCS3
+/// hears it as another key, Backtab, while Shift is held (Qt's
+/// qwindowskeymapper.cpp lines 1219 to 1220, Qt 6.12.0), which no layout
+/// uses. Dolphin turns its speed limit off while Tab is held
+/// (HotkeyManager.cpp line 433, `HK_TOGGLE_THROTTLE`, 2609a), which the
+/// Hotkeys.ini Omoio writes leaves out (backends/dolphin/settings.rs,
+/// `quiet_hotkeys`) unless the player has set hotkeys up in Dolphin.
+#[cfg(windows)]
+const SECOND_MENU_KEY: VIRTUAL_KEY = VK_TAB;
+
+/// Whether the menu key went down since the last look, from whether it was
+/// down then (`was`), is down now (`down`), and Windows' note that it went
+/// down since the last ask (`tapped`). Looked at every 50 ms, a tap of about
+/// a tenth of a second is seen down; one shorter than a look is caught by
+/// the note. The note isn't relied on alone, since another program asking
+/// can take it (`GetAsyncKeyState`, Microsoft's documentation, Remarks). Once
+/// the key has been seen down, nothing counts again until it has been seen
+/// up, so holding it never opens and closes the menu over and over.
+fn key_went_down(was: bool, down: bool, tapped: bool) -> bool {
+    !was && (down || tapped)
+}
+
+/// Reads `key`, remembering in `was` whether it was down.
+#[cfg(windows)]
+fn menu_key_pressed(key: VIRTUAL_KEY, was: &mut bool) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16;
+    let down = state & 0x8000 != 0;
+    let pressed = key_went_down(*was, down, state & 0x0001 != 0);
+    *was = down;
+    pressed
+}
+
+/// Whether one of Omoio's windows or the game's own window is in front, so
+/// a key pressed in another program, or typed in one of the emulator's
+/// other windows such as its settings, does nothing here. The key is read
+/// from anywhere, as F11 is (`session::watch`).
+#[cfg(windows)]
+fn omoio_or_game_in_front(game: Option<isize>) -> bool {
+    use crate::backends::rpcs3::overlay;
+    let front = overlay::front();
+    front != 0 && (Some(front) == game || overlay::process_of(front) == std::process::id())
+}
+
+#[cfg(windows)]
+fn key_held(key: VIRTUAL_KEY) -> bool {
+    let state = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16;
+    state & 0x8000 != 0
+}
+
+/// Whether Shift or Ctrl is held with the menu key.
+#[cfg(windows)]
+fn with_shift_or_ctrl() -> bool {
+    key_held(VK_SHIFT) || key_held(VK_CONTROL)
+}
+
+/// The two keys as they are read again and again from one place, for the
+/// window with a friend's game in it (coop/friend/real.rs).
+#[derive(Default)]
+pub(crate) struct MenuKeys {
+    key_was: bool,
+    second_was: bool,
+    switching_was: bool,
+}
+
+impl MenuKeys {
+    /// Whether each of the two went down since the last look, alone. Asked
+    /// every time, in front or not, so a press meant for another program is
+    /// used up rather than kept for later.
+    #[cfg(windows)]
+    fn look(&mut self) -> (bool, bool) {
+        let key = menu_key_pressed(MENU_KEY, &mut self.key_was);
+        let second = menu_key_pressed(SECOND_MENU_KEY, &mut self.second_was);
+        // Alt+Tab let go between two looks reads as Tab alone.
+        let switching = key_held(VK_MENU) || key_held(VK_LWIN) || key_held(VK_RWIN);
+        let switched = std::mem::replace(&mut self.switching_was, switching) || switching;
+        (key && !with_shift_or_ctrl(), second && !key_held(VK_CONTROL) && !switched)
+    }
+
+    pub(crate) fn pressed(&mut self) -> bool {
+        let (key, second) = self.look();
+        key || second
+    }
+}
+
+/// Whether the game's window or the menu is in front, for `SECOND_MENU_KEY`.
+#[cfg(windows)]
+fn game_or_menu_in_front(app: &AppHandle, game: Option<isize>) -> bool {
+    use crate::backends::rpcs3::overlay;
+    let front = overlay::front();
+    let menu = app
+        .get_webview_window(LABEL)
+        .filter(|_| showing(app))
+        .and_then(|window| window.hwnd().ok())
+        .map(|hwnd| hwnd.0 as isize);
+    front != 0 && (Some(front) == game || Some(front) == menu)
+}
+
+pub(crate) fn data_dir(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(app.path().data_dir().map_err(|e| e.to_string())?.join("Omoio"))
 }
 
@@ -47,10 +207,13 @@ pub fn folder(app: &AppHandle) -> Result<PathBuf, String> {
     Ok(data_dir(app)?.join("figures"))
 }
 
-fn is_figure(path: &Path) -> bool {
+/// Whether a file is one of the player's figures. One Omoio lent for a duel
+/// isn't, wherever it was copied to.
+pub(crate) fn is_figure(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|e| EXTENSIONS.iter().any(|known| known.eq_ignore_ascii_case(e)))
+        && !crate::duel_loans::is_loan(path)
 }
 
 #[derive(serde::Serialize)]
@@ -58,12 +221,16 @@ pub struct Figure {
     /// The file's name without its extension.
     pub name: String,
     pub path: String,
-    /// The character, for a figure Omoio had the emulator make, or for a
-    /// Creation Crystal the user brought, told from its file so the menu can
-    /// keep it with the crystals. Any other file the user brought has none,
-    /// and is listed in every game as before.
+    /// The character: noted when Omoio had the emulator make the figure, told
+    /// from the file for one the user brought. `None` for a file that isn't a
+    /// figure Omoio knows.
     pub id: Option<u16>,
     pub variant: Option<u16>,
+    /// A file the user brought. Listed in every game, but for a Creation
+    /// Crystal, whether or not the game reads it.
+    pub brought: bool,
+    /// The character's plain figure (`figures::is_plain`).
+    pub plain: bool,
     pub element: Option<Element>,
     pub kind: Option<Kind>,
     pub series: Option<u8>,
@@ -80,6 +247,10 @@ pub struct Figure {
     pub casing: Option<Casing>,
     /// The villain a trap holds, read from the data the game wrote to it.
     pub holds: Option<Trapped>,
+    /// Starred by the player.
+    pub favourite: bool,
+    /// On the running game's portal at some time since the game started.
+    pub been_on: bool,
 }
 
 /// The villain in a trap file. Only a trap is opened, and only read.
@@ -91,35 +262,51 @@ fn held(path: &Path, id: Option<u16>) -> Option<Trapped> {
     figure_data::trapped(&<[u8; figure_data::SIZE]>::try_from(bytes.as_slice()).ok()?)
 }
 
-/// The id and variant of a Creation Crystal in a file the user brought. A
-/// file that isn't a figure's size isn't opened.
-fn brought_crystal(path: &Path) -> Option<[u16; 2]> {
+/// The id and variant of the figure in a file the user brought. A file that
+/// isn't a figure's size isn't opened.
+fn brought(path: &Path) -> Option<[u16; 2]> {
     if path.metadata().ok()?.len() != figure_data::SIZE as u64 {
         return None;
     }
-    crystal_in(&std::fs::read(path).ok()?)
+    figure_in(&std::fs::read(path).ok()?)
 }
 
-/// A crystal's id and variant, read from the figure's first two blocks,
-/// which no game encrypts. Nothing is decrypted, and a file whose own number
-/// doesn't check out isn't taken for a figure.
-fn crystal_in(bytes: &[u8]) -> Option<[u16; 2]> {
+/// A figure's id and variant, read from its first two blocks, which no game
+/// encrypts. Nothing is decrypted. A file whose own number doesn't check
+/// out isn't taken for a figure, nor is a character Omoio has no element for.
+fn figure_in(bytes: &[u8]) -> Option<[u16; 2]> {
     let figure = <[u8; figure_data::SIZE]>::try_from(bytes).ok()?;
     let id = figure_data::id(&figure);
-    (imaginators::is_crystal(id) && figure_data::number_ok(&figure)).then(|| [id, figure_data::variant(&figure)])
+    let known = figures::kind(id) != Kind::Character || figures::element(id).is_some();
+    (known && figure_data::number_ok(&figure)).then(|| [id, figure_data::variant(&figure)])
 }
 
 /// Which character each figure Omoio had made is, by file name.
 fn made_file(app: &AppHandle) -> Result<PathBuf, String> {
-    Ok(data_dir(app)?.join("made-figures.json"))
+    Ok(made_in(&data_dir(app)?))
 }
 
-fn made_list(app: &AppHandle) -> BTreeMap<String, [u16; 2]> {
-    made_file(app)
-        .ok()
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default()
+pub(crate) fn made_in(data: &Path) -> PathBuf {
+    data.join("made-figures.json")
+}
+
+/// Figures' ids and variants by file name.
+pub(crate) type Numbers = BTreeMap<String, [u16; 2]>;
+
+pub(crate) fn made_list(app: &AppHandle) -> Numbers {
+    made_file(app).ok().and_then(|file| read_list(&file).ok()).unwrap_or_default()
+}
+
+/// Which character a saved figure is, as `list` tells it.
+pub(crate) fn character_of(app: &AppHandle, figure: &Path) -> Option<[u16; 2]> {
+    let file = figure.file_name()?.to_string_lossy();
+    made_list(app).get(file.as_ref()).copied().or_else(|| brought(figure))
+}
+
+/// A saved figure as a log names it: by its number, since its file's name
+/// may be the player's own words, such as a child's name.
+pub(crate) fn in_log(character: Option<[u16; 2]>) -> String {
+    character.map_or_else(|| "a figure Omoio doesn't know".to_string(), |[id, variant]| format!("figure {id} {variant:#06x}"))
 }
 
 /// Remembers which character a new figure is, so the menu files it under
@@ -128,10 +315,112 @@ pub fn made(app: &AppHandle, figure: &Path, character: &Character) {
     let (Ok(file), Some(name)) = (made_file(app), figure.file_name()) else {
         return;
     };
-    let mut list = made_list(app);
-    list.insert(name.to_string_lossy().into_owned(), [character.id, character.variant]);
-    if let Ok(text) = serde_json::to_string(&list) {
-        let _ = std::fs::write(file, text);
+    let kept = change_list(&file, |list: &mut Numbers| {
+        list.insert(name.to_string_lossy().into_owned(), [character.id, character.variant]);
+        true
+    });
+    if let Err(why) = kept {
+        crate::omoio_log::line(&format!("Couldn't note which character {} is: {why}", name.to_string_lossy()));
+    }
+}
+
+/// Where a figure's file is copied before its variant is put right, inside
+/// the figures folder, which lists files only.
+const BEFORE_FIX: &str = "Before the variant fix";
+
+/// Puts the game's own variant on a figure Omoio made before with a wrong
+/// one from an emulator's list, as it goes on the portal: SWAP Force left
+/// location pieces locked (GitHub issue #40, 7 December 2026), and Trap Team
+/// takes some traps for others. The file is copied into `BEFORE_FIX` first.
+/// A figure a game has written to is never touched
+/// (`figure_data::with_variant`): it keeps its wrong variant and all it has
+/// done.
+pub fn correct(app: &AppHandle, figure: &Path) {
+    let Some(name) = figure.file_name().map(|name| name.to_string_lossy().into_owned()) else {
+        return;
+    };
+    let Some(&[id, variant]) = made_list(app).get(&name) else {
+        return;
+    };
+    let Some(right) = figures::right_variant(id, variant) else {
+        return;
+    };
+    match correct_file(figure, id, variant, right) {
+        Ok(true) => {
+            if let Ok(file) = made_file(app) {
+                let _ = change_list(&file, |list: &mut Numbers| {
+                    list.insert(name.clone(), [id, right]);
+                    true
+                });
+            }
+            crate::omoio_log::line(&format!("Figure {id}: variant {variant:#06x} put right as {right:#06x}"));
+        }
+        Ok(false) => crate::omoio_log::line(&format!(
+            "Figure {id}: variant {variant:#06x} left as made, the file isn't a new figure of it"
+        )),
+        Err(e) => crate::omoio_log::line(&format!("Figure {id}: couldn't put its variant right: {e}")),
+    }
+}
+
+/// Copies `figure` into `BEFORE_FIX` beside it, unless the same copy is
+/// there already, and writes it again with `right`. `false` when the file is not a
+/// new figure of `id` with `variant`, and nothing is written.
+pub(crate) fn correct_file(figure: &Path, id: u16, variant: u16, right: u16) -> std::io::Result<bool> {
+    let bytes = std::fs::read(figure)?;
+    let Ok(current) = <[u8; figure_data::SIZE]>::try_from(bytes.as_slice()) else {
+        return Ok(false);
+    };
+    if (figure_data::id(&current), figure_data::variant(&current)) != (id, variant) {
+        return Ok(false);
+    }
+    let Some(fixed) = figure_data::with_variant(&current, right) else {
+        return Ok(false);
+    };
+    let (Some(folder), Some(name)) = (figure.parent(), figure.file_name()) else {
+        return Ok(false);
+    };
+    let kept = folder.join(BEFORE_FIX);
+    std::fs::create_dir_all(&kept)?;
+    // A figure made again under a name already backed up gets a copy of its
+    // own beside the first, so no original is ever lost.
+    let stem = Path::new(name).file_stem().unwrap_or(name).to_string_lossy().into_owned();
+    let extension = Path::new(name).extension().map(|e| format!(".{}", e.to_string_lossy())).unwrap_or_default();
+    let mut copy = kept.join(name);
+    let mut number = 1;
+    while copy.exists() && std::fs::read(&copy)? != bytes {
+        number += 1;
+        copy = kept.join(format!("{stem} ({number}){extension}"));
+    }
+    if !copy.exists() {
+        replace(&copy, &bytes)?;
+    }
+    replace(figure, fixed)?;
+    Ok(true)
+}
+
+/// A figure's file as the menu shows it: which character it is, when Omoio
+/// knows, and what a trap holds.
+fn described(path: &Path, character: Option<[u16; 2]>) -> Figure {
+    let id = character.map(|[id, _]| id);
+    Figure {
+        name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
+        path: path.to_string_lossy().into_owned(),
+        id,
+        variant: character.map(|[_, variant]| variant),
+        brought: false,
+        plain: character.is_some_and(|[id, variant]| figures::is_plain(id, variant)),
+        element: id.and_then(figures::element),
+        kind: id.map(figures::kind),
+        series: character.and_then(|[_, variant]| figures::series(variant)),
+        movement: id.and_then(figures::movement),
+        class: id.and_then(figures::class),
+        terrain: id.and_then(vehicles::terrain),
+        partner: id.and_then(vehicles::partner),
+        battle_class: id.and_then(imaginators::battle_class),
+        casing: character.and_then(|[id, variant]| imaginators::crystal(id, variant)).map(|crystal| crystal.casing),
+        holds: held(path, id),
+        favourite: false,
+        been_on: false,
     }
 }
 
@@ -152,25 +441,9 @@ pub fn list(app: &AppHandle) -> Vec<Figure> {
                 .filter(|path| path.is_file() && is_figure(path))
                 .map(|path| {
                     let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    let character = made.get(&file).copied().or_else(|| brought_crystal(&path));
-                    let holds = held(&path, character.map(|[id, _]| id));
-                    Figure {
-                        name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
-                        path: path.to_string_lossy().into_owned(),
-                        id: character.map(|[id, _]| id),
-                        variant: character.map(|[_, variant]| variant),
-                        element: character.and_then(|[id, _]| figures::element(id)),
-                        kind: character.map(|[id, _]| figures::kind(id)),
-                        series: character.and_then(|[_, variant]| figures::series(variant)),
-                        movement: character.and_then(|[id, _]| figures::movement(id)),
-                        class: character.and_then(|[id, _]| figures::class(id)),
-                        terrain: character.and_then(|[id, _]| vehicles::terrain(id)),
-                        partner: character.and_then(|[id, _]| vehicles::partner(id)),
-                        battle_class: character.and_then(|[id, _]| imaginators::battle_class(id)),
-                        casing: character
-                            .and_then(|[id, variant]| imaginators::crystal(id, variant))
-                            .map(|crystal| crystal.casing),
-                        holds,
+                    match made.get(&file) {
+                        Some(&character) => described(&path, Some(character)),
+                        None => Figure { brought: true, ..described(&path, brought(&path)) },
                     }
                 })
                 .collect()
@@ -186,7 +459,66 @@ pub fn list(app: &AppHandle) -> Vec<Figure> {
             figure.name.to_lowercase(),
         )
     });
+    crate::figure_notes::mark(app, &mut found);
     found
+}
+
+/// A Skylander the player has used, for the Skylanders page.
+#[derive(serde::Serialize)]
+pub struct UsedSkylander {
+    /// The file's name without its extension.
+    pub name: String,
+    pub id: u16,
+    pub variant: u16,
+    pub element: Option<Element>,
+    pub kind: Kind,
+    pub class: Option<Class>,
+    pub half: Option<figures::Half>,
+    /// Its picture and its element's symbol, from the user's own games.
+    pub picture: Option<PathBuf>,
+    pub symbol: Option<PathBuf>,
+    #[serde(flatten)]
+    pub progress: figure_data::Progress,
+}
+
+/// Every saved Skylander and Creation Crystal a game has written to, read
+/// for how far it has come. What each is comes from its own file, so ones
+/// the user brought are in it too.
+pub fn used_skylanders(app: &AppHandle) -> Vec<UsedSkylander> {
+    let Ok(data) = data_dir(app) else {
+        return Vec::new();
+    };
+    let library = crate::core::library::Library::load(&data.join("library.json"));
+    let (pictures, symbols) = crate::collection::pictures(&data, library.games());
+    let files = folder(app).ok().and_then(|dir| std::fs::read_dir(dir).ok());
+    files
+        .into_iter()
+        .flatten()
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|path| is_figure(path) && path.metadata().is_ok_and(|file| file.is_file() && file.len() == figure_data::SIZE as u64))
+        .filter_map(|path| {
+            let figure = as_it_was(&path)?;
+            let progress = figure_data::progress(&figure)?;
+            let (id, variant) = (figure_data::id(&figure), figure_data::variant(&figure));
+            let element = figures::element(id);
+            Some(UsedSkylander {
+                name: path.file_stem()?.to_string_lossy().into_owned(),
+                id,
+                variant,
+                element,
+                kind: figures::kind(id),
+                class: figures::class(id),
+                half: figures::half(id),
+                picture: crate::collection::picture(&pictures, id, variant),
+                symbol: element.and_then(|element| {
+                    let name = serde_json::to_value(element).ok()?;
+                    symbols.get(&format!("element-{}", name.as_str()?)).cloned()
+                }),
+                progress,
+            })
+        })
+        .collect()
 }
 
 /// A villain as the menu's villains tab shows it.
@@ -220,70 +552,71 @@ fn caught_file(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Every Trap Team villain: which ones the user has caught and which saved
-/// trap holds each now.
+/// trap holds each now. One in several traps is there once for each.
 pub fn villains(app: &AppHandle) -> Vec<VillainState> {
     let traps: Vec<Figure> = list(app).into_iter().filter(|figure| figure.holds.is_some()).collect();
-    let file = caught_file(app).ok();
-    let mut caught: std::collections::BTreeSet<u16> = file
-        .as_ref()
-        .and_then(|file| std::fs::read_to_string(file).ok())
-        .and_then(|text| serde_json::from_str(&text).ok())
-        .unwrap_or_default();
-    let known = caught.len();
-    caught.extend(traps.iter().filter_map(|trap| trap.holds.map(|holds| holds.villain)));
-    if caught.len() != known {
-        if let (Some(file), Ok(text)) = (file, serde_json::to_string(&caught)) {
-            let _ = std::fs::write(file, text);
-        }
+    let mut caught: BTreeSet<u16> = traps.iter().filter_map(|trap| trap.holds.map(|holds| holds.villain)).collect();
+    if let Ok(file) = caught_file(app) {
+        let _ = change_list(&file, |known: &mut BTreeSet<u16>| {
+            let before = known.len();
+            known.append(&mut caught);
+            caught.clone_from(known);
+            caught.len() != before
+        });
     }
-    VILLAINS
-        .iter()
-        .map(|&villain| {
-            let trap = traps.iter().find_map(|trap| {
-                let holds = trap.holds.filter(|holds| holds.villain == villain.id)?;
-                Some(HeldIn {
-                    name: trap.name.clone(),
-                    path: trap.path.clone(),
-                    id: trap.id?,
-                    variant: trap.variant?,
-                    element: trap.element,
-                    variant_form: holds.variant,
-                    evolved: holds.evolved,
-                })
-            });
-            VillainState { villain, caught: caught.contains(&villain.id), trap }
-        })
-        .collect()
+    VILLAINS.iter().flat_map(|&villain| states(villain, caught.contains(&villain.id), &traps)).collect()
 }
 
-/// Moves one of the user's saved figures to the Recycle Bin, and forgets
-/// which character it was and that it was used. Only a figure file in the
-/// figures folder is taken. The Recycle Bin rather than gone for good, so a
-/// figure deleted by mistake, with everything its game saved on it, can be
-/// put back.
-pub fn delete(app: &AppHandle, figure: &str) -> Result<(), String> {
+/// A villain in each trap that holds it, its variant form under its own
+/// name, or once in no trap.
+fn states(villain: Villain, caught: bool, traps: &[Figure]) -> Vec<VillainState> {
+    let mut found: Vec<VillainState> = traps
+        .iter()
+        .filter_map(|trap| {
+            let holds = trap.holds.filter(|holds| holds.villain == villain.id)?;
+            let name = holds.variant.then(|| variant_name(villain.id)).flatten().unwrap_or(villain.name);
+            let held = HeldIn {
+                name: trap.name.clone(),
+                path: trap.path.clone(),
+                id: trap.id?,
+                variant: trap.variant?,
+                element: trap.element,
+                variant_form: holds.variant,
+                evolved: holds.evolved,
+            };
+            Some(VillainState { villain: Villain { name, ..villain }, caught, trap: Some(held) })
+        })
+        .collect();
+    if found.is_empty() {
+        found.push(VillainState { villain, caught, trap: None });
+    }
+    found
+}
+
+/// `figure` as a path, when it is a figure file in the figures folder.
+pub(crate) fn saved<'a>(app: &AppHandle, figure: &'a str) -> Result<&'a Path, String> {
     let dir = folder(app)?;
     let path = Path::new(figure);
     let in_folder = path.parent().is_some_and(|parent| parent == dir);
     if !in_folder || !is_figure(path) || !path.is_file() {
         return Err("That isn't one of your saved figures.".to_string());
     }
+    Ok(path)
+}
+
+/// Moves one of the user's saved figures to the Recycle Bin, and forgets
+/// what was kept of it (`figure_notes::gone`). Only a figure file in the
+/// figures folder is taken. The Recycle Bin rather than gone for good, so a
+/// figure deleted by mistake, with everything its game saved on it, can be
+/// put back.
+pub fn delete(app: &AppHandle, figure: &str) -> Result<(), String> {
+    let path = saved(app, figure)?;
+    crate::coop::away::is_here(app, path)?;
     to_recycle_bin(path)?;
     let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
         return Ok(());
     };
-    let mut list = made_list(app);
-    if list.remove(&name).is_some() {
-        if let (Ok(file), Ok(text)) = (made_file(app), serde_json::to_string(&list)) {
-            let _ = std::fs::write(file, text);
-        }
-    }
-    if let Ok(dir) = data_dir(app) {
-        let file = dir.join("settings.json");
-        let mut settings = Settings::load(&file);
-        settings.recent_figures.retain(|used| *used != name);
-        let _ = settings.save(&file);
-    }
+    crate::figure_notes::gone(&data_dir(app)?, &name);
     Ok(())
 }
 
@@ -291,8 +624,9 @@ pub fn delete(app: &AppHandle, figure: &str) -> Result<(), String> {
 /// asking or showing anything: Windows' own file operation, with undo
 /// allowed.
 #[cfg(windows)]
-fn to_recycle_bin(path: &Path) -> Result<(), String> {
+pub(crate) fn to_recycle_bin(path: &Path) -> Result<(), String> {
     use std::os::windows::ffi::OsStrExt;
+    #[cfg(windows)]
     use windows::Win32::UI::Shell::{
         SHFileOperationW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, FO_DELETE, SHFILEOPSTRUCTW,
     };
@@ -312,13 +646,18 @@ fn to_recycle_bin(path: &Path) -> Result<(), String> {
 }
 
 #[cfg(unix)]
-fn to_recycle_bin(path: &Path) -> Result<(), String> {
+pub(crate) fn to_recycle_bin(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|e| format!("Couldn't move that figure to the Trash: {e}"))
 }
 
-/// Copies figure files the user picked into the figures folder. A file of the
-/// same name already there is kept. Returns how many were added.
+/// Copies figure files the user picked into the figures folder, and a
+/// Disney Infinity figure or a LEGO Dimensions tag into its toy's own folder
+/// inside it, told by its size (`toy_menu::toy_of_file`), so the Skylanders
+/// menu never lists it. A file of the same name already where it goes is
+/// kept. A figure Omoio lent for a duel is turned away, and nothing is added
+/// then. Returns how many were added.
 pub fn add(app: &AppHandle, paths: &[String]) -> Result<usize, String> {
+    paths.iter().try_for_each(|path| crate::duel_loans::turn_away(Path::new(path)))?;
     let dir = folder(app)?;
     std::fs::create_dir_all(&dir).map_err(|_| "Couldn't make the figures folder.".to_string())?;
     let mut added = 0;
@@ -327,8 +666,19 @@ pub fn add(app: &AppHandle, paths: &[String]) -> Result<usize, String> {
         let Some(name) = from.file_name() else {
             continue;
         };
-        let to = dir.join(name);
-        if !is_figure(from) || to.exists() {
+        if !is_figure(from) {
+            continue;
+        }
+        let into = match crate::toy_menu::toy_of_file(from) {
+            Some(toy) => {
+                let toys = crate::toy_menu::folder(app, toy)?;
+                std::fs::create_dir_all(&toys).map_err(|_| "Couldn't make the figures folder.".to_string())?;
+                toys
+            }
+            None => dir.clone(),
+        };
+        let to = into.join(name);
+        if to.exists() {
             continue;
         }
         std::fs::copy(from, &to).map_err(|_| "Couldn't copy that figure file.".to_string())?;
@@ -337,49 +687,332 @@ pub fn add(app: &AppHandle, paths: &[String]) -> Result<usize, String> {
     Ok(added)
 }
 
+/// How many copies of one figure are kept, the newest. A copy is 1 KB. A
+/// folder can hold as many again of figures that had the name before
+/// (`move_backups`).
+const BACKUPS_KEPT: usize = 20;
+
+/// Where the copies are kept, inside the figures folder so a player who
+/// opens it from Settings finds them: a folder for each figure by its file
+/// name, and in it the file as it was each time it went on, when it had
+/// changed since, named for the second it was taken, as save backups are
+/// (saves.rs).
+fn backups(app: &AppHandle) -> Result<PathBuf, String> {
+    Ok(folder(app)?.join("Backups"))
+}
+
+/// Keeps a copy of a figure's file before it goes on the portal, so a
+/// figure the game later calls broken can be put back as it was. While a
+/// figure is on, its emulator writes each block the game sends straight into
+/// the file (Cemu's `SkylanderUSB::WriteBlock` and `Skylander::Save`,
+/// Skylander.cpp lines 919 to 939 and 1001 to 1008, v2.6; RPCS3's
+/// `sky_portal::write_block` and `skylander::save`, Emu/Io/Skylander.cpp
+/// lines 35 to 47 and 144 to 163, master 599ab4f; read 22 October 2026), so
+/// a write cut off by the figure coming off or the emulator closing stays
+/// as far as the game got. The copy is the file's bytes as they are; nothing
+/// in them is decrypted or changed. A figure that can't be copied still goes
+/// on.
+pub fn back_up(app: &AppHandle, figure: &Path) {
+    let taken = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    if let Ok(backups) = backups(app) {
+        let _ = back_up_into(figure, &backups, taken);
+    }
+}
+
+/// Copies `figure` into its folder among `backups`, unless the newest copy
+/// there already holds the same bytes, and lets the oldest copies go past
+/// `BACKUPS_KEPT`, counting this figure's and any other's apart. Returns the
+/// copy made, if one was.
+pub(crate) fn back_up_into(figure: &Path, backups: &Path, taken: u64) -> std::io::Result<Option<PathBuf>> {
+    let (Some(name), Some(extension)) = (figure.file_name(), figure.extension()) else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(figure)?;
+    keep_copy(name, extension, &bytes, backups, taken)
+}
+
+/// The second half of `back_up_into`, for bytes already read.
+pub(crate) fn keep_copy(name: &OsStr, extension: &OsStr, bytes: &[u8], backups: &Path, taken: u64) -> std::io::Result<Option<PathBuf>> {
+    let kept = backups.join(name);
+    let copies = copies_in(&kept);
+    if copies.last().is_some_and(|newest| std::fs::read(newest).is_ok_and(|held| held == bytes)) {
+        return Ok(None);
+    }
+    std::fs::create_dir_all(&kept)?;
+    // Always after the newest one: two in the same second, as a figure put
+    // on, taken off and put on again can make, would share a name, and with
+    // the PC's clock set back this one would count as the oldest and go.
+    let newest = copies.last().and_then(|copy| second_of(copy));
+    let second = newest.map_or(taken, |newest| taken.max(newest + 1));
+    let copy = kept.join(second.to_string()).with_extension(extension);
+    replace(&copy, bytes)?;
+    let (own, others): (Vec<_>, Vec<_>) = copies_in(&kept)
+        .into_iter()
+        .partition(|copy| std::fs::read(copy).is_ok_and(|held| serial(&held) == serial(bytes)));
+    for copies in [own, others] {
+        for old in &copies[..copies.len().saturating_sub(BACKUPS_KEPT)] {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    Ok(Some(copy))
+}
+
+/// What tells a figure from every other: the first 16 bytes of its file,
+/// which carry the serial number in all three toys and which no game writes.
+fn serial(figure: &[u8]) -> &[u8] {
+    &figure[..figure.len().min(16)]
+}
+
+/// A copy of a figure that can be put back, and the second it was taken.
+#[derive(Debug, PartialEq, serde::Serialize)]
+pub struct FigureCopy {
+    pub path: PathBuf,
+    pub taken: u64,
+}
+
+/// The kept copies of one of the user's figures that differ from it as it is
+/// now, the newest first.
+pub fn copies(app: &AppHandle, figure: &str) -> Result<Vec<FigureCopy>, String> {
+    let path = saved(app, figure)?;
+    let now = std::fs::read(path).map_err(|_| "Couldn't read that figure's file.".to_string())?;
+    Ok(copies_of(path, &now, &backups(app)?))
+}
+
+fn copies_of(figure: &Path, now: &[u8], backups: &Path) -> Vec<FigureCopy> {
+    let Some(name) = figure.file_name() else {
+        return Vec::new();
+    };
+    copies_in(&backups.join(name))
+        .into_iter()
+        .rev()
+        .filter(|copy| std::fs::read(copy).is_ok_and(|bytes| bytes != now && can_replace(&bytes, now)))
+        .filter_map(|path| Some(FigureCopy { taken: second_of(&path)?, path }))
+        .collect()
+}
+
+/// Whether a copy is the same figure as the file it would replace: a whole
+/// figure with the same two first blocks, its serial, number and variant,
+/// which no game changes. A figure deleted and made again under the same
+/// name has another serial. A file too broken to say takes any whole copy.
+fn can_replace(copy: &[u8], now: &[u8]) -> bool {
+    let whole = |bytes: &[u8]| <[u8; figure_data::SIZE]>::try_from(bytes).is_ok_and(|figure| figure_data::number_ok(&figure));
+    whole(copy) && (!whole(now) || copy[..0x20] == now[..0x20])
+}
+
+/// Puts a kept copy of one of the user's figures back in its place, whole
+/// and as it was. The figure as it is now becomes a copy first, so this can
+/// be undone the same way.
+pub fn restore(app: &AppHandle, figure: &str, copy: &str) -> Result<(), String> {
+    let path = saved(app, figure)?;
+    crate::coop::away::is_here(app, path)?;
+    let taken = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs());
+    restore_from(path, Path::new(copy), &backups(app)?, taken)?;
+    crate::omoio_log::line(&format!(
+        "Put back {}'s copy {}",
+        in_log(character_of(app, path)),
+        Path::new(copy).file_name().unwrap_or_default().to_string_lossy()
+    ));
+    Ok(())
+}
+
+/// Windows' error for a file another program has open (ERROR_SHARING_VIOLATION).
+pub(crate) fn in_use(error: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    { error.raw_os_error() == Some(32) }
+    #[cfg(unix)]
+    { error.kind() == std::io::ErrorKind::WouldBlock }
+}
+
+/// The figure's file is opened for Omoio alone. Every emulator keeps the file
+/// open for as long as the figure is on its portal (Cemu's `skyFile`, RPCS3's
+/// `skylander::sky_file`, Dolphin's `m_sky_file`), so while one has it this
+/// fails and nothing is written, whatever the menu believes is on.
+fn restore_from(figure: &Path, copy: &Path, backups: &Path, taken: u64) -> Result<(), String> {
+    use std::io::{Read, Seek, Write};
+    #[cfg(windows)]
+    use std::os::windows::fs::OpenOptionsExt;
+    #[cfg(unix)]
+    use crate::platform::ExclusiveOpen;
+    let failed = |_| "Couldn't put that copy back. The figure is as it was.".to_string();
+    let (Some(name), Some(extension)) = (figure.file_name(), figure.extension()) else {
+        return Err("That isn't one of your saved figures.".to_string());
+    };
+    let mut file = std::fs::OpenOptions::new().read(true).write(true).share_mode(0).open(figure).map_err(|e| {
+        if in_use(&e) {
+            "That figure is on the portal. Take it off first, then put the copy back.".to_string()
+        } else {
+            failed(e)
+        }
+    })?;
+    let mut now = Vec::new();
+    file.read_to_end(&mut now).map_err(failed)?;
+    if !copies_of(figure, &now, backups).iter().any(|kept| kept.path == copy) {
+        return Err("That copy isn't of this figure, or isn't there any more.".to_string());
+    }
+    // Read before the figure is kept, which can let the oldest copy go.
+    let bytes = std::fs::read(copy).map_err(failed)?;
+    keep_copy(name, extension, &now, backups, taken).map_err(failed)?;
+    file.rewind().map_err(failed)?;
+    let written = file.write_all(&bytes).and_then(|()| file.set_len(bytes.len() as u64)).and_then(|()| file.sync_all());
+    written.map_err(|_| "Couldn't write the figure's file. The figure as it was is among its earlier copies.".to_string())
+}
+
+/// The second a copy was taken, which is its name.
+fn second_of(copy: &Path) -> Option<u64> {
+    copy.file_stem()?.to_str()?.parse().ok()
+}
+
+/// A saved figure's bytes, for showing what it has done. Dolphin keeps the
+/// file of one on the portal to itself, so that one is read from its newest
+/// copy, taken as it went on (`back_up`).
+pub(crate) fn as_it_was(figure: &Path) -> Option<[u8; figure_data::SIZE]> {
+    let bytes = std::fs::read(figure).ok().or_else(|| {
+        let copies = copies_in(&figure.parent()?.join("Backups").join(figure.file_name()?));
+        std::fs::read(copies.last()?).ok()
+    })?;
+    bytes.try_into().ok()
+}
+
+/// The copies kept of one figure, oldest first, by the second in each name.
+pub(crate) fn copies_in(kept: &Path) -> Vec<PathBuf> {
+    let mut copies: Vec<(u64, PathBuf)> = std::fs::read_dir(kept)
+        .map(|entries| {
+            entries
+                .flatten()
+                .map(|entry| entry.path())
+                .filter(|path| path.is_file())
+                .filter_map(|path| Some((second_of(&path)?, path)))
+                .collect()
+        })
+        .unwrap_or_default();
+    copies.sort();
+    copies.into_iter().map(|(_, path)| path).collect()
+}
+
+/// A renamed figure's backups (`back_up`) go with it, so putting it back as
+/// it was still finds them. Where copies are kept under the new name
+/// already, from a figure of that name deleted before, they stay, and these
+/// join them under names of their own. Where only the case changes, Windows
+/// sees one folder, which is renamed.
+pub(crate) fn move_backups(backups: &Path, old: &str, new: &str, same_file: bool) {
+    let (from, to) = (backups.join(old), backups.join(new));
+    if !from.is_dir() {
+        return;
+    }
+    if same_file || !to.exists() {
+        let _ = move_without_replacing(&from, &to);
+        return;
+    }
+    for copy in std::fs::read_dir(&from).into_iter().flatten().flatten() {
+        let copy = copy.path();
+        let (Some(second), Some(extension)) =
+            (copy.file_stem().and_then(|s| s.to_str()).and_then(|s| s.parse::<u64>().ok()), copy.extension())
+        else {
+            continue;
+        };
+        let mut second = second;
+        let mut into = to.join(second.to_string()).with_extension(extension);
+        while into.exists() {
+            second += 1;
+            into = to.join(second.to_string()).with_extension(extension);
+        }
+        let _ = move_without_replacing(&copy, &into);
+    }
+    let _ = std::fs::remove_dir(&from);
+}
+
 /// The characters an emulator's figure maker offered, kept with the
-/// emulator's version so a newer emulator is asked again.
+/// emulator's version so a newer emulator is asked again, and whether the
+/// read reached both ends of the maker's list (`backends::kept_or_read`).
+/// A list kept by Omoio 0.3.5 or before doesn't say, so it is read once more.
+///
+/// `all_answered` says the read counted as whole only when every question
+/// it asked was answered, as reads have since 0.4.0. Dolphin's maker is
+/// asked about each figure one by one, and up to 0.3.6 its read was kept as
+/// whole even when some questions went wrong, so a Dolphin list kept
+/// without it is read once more (backends/dolphin/portal.rs, `characters`).
+/// The other makers list their figures at once and are read as before.
 #[derive(serde::Serialize, serde::Deserialize)]
 struct Kept {
     version: String,
+    #[serde(default)]
+    whole: bool,
+    #[serde(default)]
+    all_answered: bool,
     characters: Vec<Character>,
+}
+
+impl Kept {
+    /// Whether this kept list can be offered without reading again, for a
+    /// maker that `lists` its figures at once or not.
+    fn whole(&self, lists: bool) -> bool {
+        self.whole && (lists || self.all_answered)
+    }
 }
 
 /// Every character the running game's emulator can make a figure of. Read
 /// from the emulator the first time and kept, since the list only changes
 /// with a new emulator. An emulator whose maker doesn't list them with
 /// their numbers gets those Omoio read from the others.
+/// The emulator, by process, whose figure list was read during this game.
+/// A list that still isn't whole is read again only once a game: Dolphin's
+/// read asks about some ninety figures through its windows, and doing that
+/// at every opening of the menu, for a figure that never answers, made the
+/// menu slow to open every time.
+static READ_FOR: Mutex<Option<u32>> = Mutex::new(None);
+
 pub fn characters(
     app: &AppHandle,
     backend: &dyn EmulatorBackend,
     console: Console,
+    game: Option<figures::Game>,
     pid: u32,
 ) -> Result<Vec<Character>, String> {
-    let key = serde_json::to_string(&console).unwrap_or_default().replace('"', "");
-    let own = format!("characters-{key}.json");
-    if !backend.lists_characters() {
-        return from_the_others(app, &own);
-    }
+    let own = figures::characters_file_for(console, game);
     let version = backend.detect_version(app).unwrap_or_default();
-    let file = data_dir(app)?.join(own);
+    let file = data_dir(app)?.join(&own);
+    let lists = backend.lists_characters();
+    let read_already = *READ_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(pid);
     let kept = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| serde_json::from_str::<Kept>(&text).ok())
-        .filter(|kept| kept.version == version && !kept.characters.is_empty());
-    if let Some(kept) = kept {
-        return Ok(kept.characters);
+        .map(|kept| {
+            let whole = kept.whole(lists) || read_already;
+            (kept.version, Listed { items: kept.characters, whole })
+        });
+    let read = || {
+        *READ_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pid);
+        backend.portal_characters(pid, game)
+    };
+    let (listed, keep) = backends::kept_or_read(kept, &version, read, |a, b| a.name == b.name);
+    if let Some(keep) = keep.filter(|keep| !keep.items.is_empty()) {
+        let kept = Kept { version, whole: keep.whole, all_answered: keep.whole, characters: keep.items };
+        if let Ok(text) = serde_json::to_string(&kept) {
+            let _ = replace(&file, text);
+        }
     }
-    let characters = backend.portal_characters(pid)?;
-    if let Ok(text) = serde_json::to_string(&Kept { version, characters: characters.clone() }) {
-        let _ = std::fs::write(&file, text);
+    if backend.lists_characters() {
+        return listed;
     }
-    Ok(characters)
+    // A maker that names only some of its figures with their numbers, as
+    // Dolphin's does (backends/dolphin/portal.rs, `characters`): those, and
+    // the ones read from the other emulators' makers beside them.
+    let listed = listed.unwrap_or_default();
+    match from_the_others(&data_dir(app)?, &own) {
+        Ok(others) => Ok(merge([listed, others].into_iter())),
+        Err(_) if !listed.is_empty() => Ok(listed),
+        Err(why) => Err(why),
+    }
 }
 
 /// The characters kept from every other emulator's maker, each once by its
 /// number, in the order of the files' names.
-fn from_the_others(app: &AppHandle, own: &str) -> Result<Vec<Character>, String> {
-    let mut files: Vec<PathBuf> = std::fs::read_dir(data_dir(app)?)
+pub(crate) fn from_the_others(data: &Path, own: &str) -> Result<Vec<Character>, String> {
+    let mut files: Vec<PathBuf> = std::fs::read_dir(data)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
         .unwrap_or_default();
     files.retain(|file| {
@@ -421,18 +1054,22 @@ pub fn new_figure(app: &AppHandle, name: &str) -> Result<PathBuf, String> {
     Ok(dir.join(figures::free_name(name, |file| dir.join(file).exists())))
 }
 
-/// Remembers a figure as just used, so the menu lists it first.
+/// Remembers a figure as just used, so the menu lists it first, and the game
+/// it was used in, whose names its upgrades then have.
 pub fn used(app: &AppHandle, figure: &str) {
     let (Ok(dir), Some(name)) = (data_dir(app), Path::new(figure).file_name()) else {
         return;
     };
     let name = name.to_string_lossy().into_owned();
+    if let Some(playing) = app.state::<Session>().playing() {
+        crate::upgrades::used_in(&dir, &name, &playing.title_id);
+    }
     let file = dir.join("settings.json");
-    let mut settings = Settings::load(&file);
-    settings.recent_figures.retain(|known| *known != name);
-    settings.recent_figures.insert(0, name);
-    settings.recent_figures.truncate(RECENT);
-    let _ = settings.save(&file);
+    let _ = Settings::edit(&file, |settings| {
+        settings.recent_figures.retain(|known| *known != name);
+        settings.recent_figures.insert(0, name);
+        settings.recent_figures.truncate(RECENT);
+    });
 }
 
 #[derive(Clone, serde::Serialize)]
@@ -454,6 +1091,48 @@ fn tell(app: &AppHandle, open: bool) {
     let _ = app.emit_to(LABEL, "portal-menu", MenuState { open, family: family() });
 }
 
+/// What the window over the game shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Page {
+    /// The menu of a toy.
+    Toy(Toy),
+    /// The card about the friend in the game (src/friend.html), over any
+    /// game.
+    Friend,
+}
+
+impl Page {
+    fn file(self) -> &'static str {
+        match self {
+            Page::Toy(toy) => toy.page(),
+            Page::Friend => "friend.html",
+        }
+    }
+
+    fn title(self) -> &'static str {
+        match self {
+            Page::Toy(toy) => toy.title(),
+            Page::Friend => "Playing with a friend",
+        }
+    }
+}
+
+/// The page the window was last made with or turned to. The
+/// window lives for one game, but the watch of the game before closes it up
+/// to a look after the next game started (`watch`), and a window still up
+/// then, made for another toy, is turned to this game's page rather than
+/// shown as it is.
+static BUILT_FOR: Mutex<Option<Page>> = Mutex::new(None);
+
+/// The toy of the game running now, whose page the window shows. The
+/// portal's for a game with none, where the menu never opens (`watch`).
+fn running_toy(app: &AppHandle) -> Toy {
+    app.state::<Session>()
+        .playing()
+        .and_then(|playing| toys::toy_of(playing.console, &playing.title_id, &playing.title))
+        .unwrap_or(Toy::Skylanders)
+}
+
 /// Whether the menu is on the screen.
 pub fn showing(app: &AppHandle) -> bool {
     app.get_webview_window(LABEL)
@@ -461,55 +1140,151 @@ pub fn showing(app: &AppHandle) -> bool {
         .unwrap_or(false)
 }
 
-/// Shows the menu over the whole screen Omoio is on. Made the first time and
-/// kept, hidden, after that, so opening it again is instant. The game stops
-/// hearing the pad while it is up.
-#[cfg(windows)]
+/// Whether what is on the screen is the card about a friend, which has no
+/// toy to ready.
+pub fn card_showing(app: &AppHandle) -> bool {
+    *BUILT_FOR.lock().unwrap() == Some(Page::Friend) && showing(app)
+}
+
+/// Whether the running game has a menu of its own that works in it.
+pub fn offered(app: &AppHandle) -> bool {
+    app.state::<Session>().playing().is_some_and(|playing| {
+        toys::toy_of(playing.console, &playing.title_id, &playing.title).is_some() && note(app).is_none()
+    })
+}
+
+/// Opens the card about the friend over the running game, or turns the menu
+/// that is up into it. Waits until it is up, so not on the main thread.
+pub fn open_card(app: &AppHandle) -> Result<(), String> {
+    const FAILED: &str = "Couldn't open the card over the game.";
+    if !crate::coop::is_seated(app) || app.state::<Session>().playing().is_none() {
+        return Err("Start a game with a friend first.".to_string());
+    }
+    let (done, opened) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        // From the button in Omoio's window, as in `open_by_button`.
+        *FAMILY.lock().unwrap() = BY_KEYBOARD.to_string();
+        let _ = done.send(open_page(&handle, Page::Friend));
+    })
+    .map_err(|_| FAILED)?;
+    opened.recv_timeout(Duration::from_secs(10)).map_err(|_| FAILED)?.map_err(|_| FAILED.to_string())
+}
+
+/// Closes the card, and leaves any other menu up.
+pub fn close_card(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if card_showing(&handle) {
+            close(&handle);
+        }
+    });
+}
+
+/// Puts the menu over the whole screen Omoio is on now, which may have
+/// changed, or changed size, since the menu was last up. In the screen's own
+/// pixels: a place given in scaled ones is read by the scale of whichever
+/// screen tao tries first, and with two scales that can be the wrong screen
+/// (`WindowBuilder`'s position, platform_impl/windows/window.rs, `init`, tao
+/// 0.35.3).
+fn cover_screen(app: &AppHandle, menu: &WebviewWindow) -> Result<(), String> {
+    let main = app.get_webview_window("main").ok_or("Omoio's window isn't there.")?;
+    let monitor = main
+        .current_monitor()
+        .map_err(|e| e.to_string())?
+        .ok_or("No screen found for the menu.")?;
+    // Moved first: arriving on a screen of another scale changes its size.
+    menu.set_position(*monitor.position()).map_err(|e| e.to_string())?;
+    menu.set_size(*monitor.size()).map_err(|e| e.to_string())
+}
+
+/// Shows the menu over the whole screen Omoio is on, with the page of the
+/// running game's toy: the portal's, the base's or the Toy Pad's. Made the
+/// first time and kept, hidden, after that, so opening it again is instant.
+/// The game stops hearing the pad while it is up.
 fn open(app: &AppHandle) -> Result<(), String> {
+    open_page(app, Page::Toy(running_toy(app)))
+}
+
+fn open_page(app: &AppHandle, wanted: Page) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(LABEL) {
+        // A second window can't be made under the same label while the
+        // first is there (`Error::WindowLabelAlreadyExists`, tauri 2.11.5
+        // src/error.rs line 38), so the one there goes to the new page, at
+        // the address its own page has (`WebviewWindow::navigate` and `url`,
+        // src/webview/webview_window.rs lines 2379 to 2386, read 4 November
+        // 2026).
+        let mut built = BUILT_FOR.lock().unwrap();
+        if *built != Some(wanted) {
+            let page = window
+                .url()
+                .map_err(|e| e.to_string())?
+                .join(wanted.file())
+                .map_err(|e| e.to_string())?;
+            window.navigate(page).map_err(|e| e.to_string())?;
+            let _ = window.set_title(wanted.title());
+            *built = Some(wanted);
+        }
+        drop(built);
+        let _ = window.set_content_protected(hidden_from_capture(app));
+        cover_screen(app, &window)?;
         window.show().map_err(|e| e.to_string())?;
         let _ = window.set_focus();
         tell(app, true);
         crate::session::quiet_game(app);
         return Ok(());
     }
-    let main = app.get_webview_window("main").ok_or("Omoio's window isn't there.")?;
-    let monitor = main
-        .current_monitor()
-        .map_err(|e| e.to_string())?
-        .ok_or("No screen found for the menu.")?;
-    let scale = monitor.scale_factor();
-    let (position, size) = (monitor.position(), monitor.size());
-    WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PathBuf::from("portal.html")))
-        .title("Portal")
+    let window = WebviewWindowBuilder::new(app, LABEL, WebviewUrl::App(PathBuf::from(wanted.file())))
+        .title(wanted.title())
         .decorations(false)
         .transparent(true)
         .shadow(false)
         .always_on_top(true)
         .skip_taskbar(true)
         .resizable(false)
+        .content_protected(hidden_from_capture(app))
         .focused(true)
-        .position(position.x as f64 / scale, position.y as f64 / scale)
-        .inner_size(size.width as f64 / scale, size.height as f64 / scale)
+        .visible(false)
         .build()
         .map_err(|e| e.to_string())?;
+    cover_screen(app, &window)?;
+    window.show().map_err(|e| e.to_string())?;
+    let _ = window.set_focus();
+    *BUILT_FOR.lock().unwrap() = Some(wanted);
     crate::session::quiet_game(app);
     Ok(())
 }
 
-#[cfg(not(windows))]
-fn open(_app: &AppHandle) -> Result<(), String> {
-    Err("Omoio's in-game portal menu is available only on Windows. Use the emulator's own portal tools.".into())
+/// Whether the player keeps the menu out of streams and recordings. Windows
+/// then leaves the window out of what any program captures of the screen
+/// (WDA_EXCLUDEFROMCAPTURE, tao's `set_content_protection`), so a PC played
+/// over a stream of its own screen shows no menu either.
+fn hidden_from_capture(app: &AppHandle) -> bool {
+    data_dir(app).is_ok_and(|dir| Settings::load(&dir.join("settings.json")).hide_menu_from_capture)
 }
 
 /// Hides the menu. The game underneath carries on, and hears the pad again:
-/// an RPCS3 game hears it only while its window is in front.
+/// an RPCS3 game hears it only while its window is in front. While Cemu's
+/// figure maker is at work, the game is let hear only once it is done
+/// (`take_front`, which every portal command calls at its end): letting it
+/// hear closes a window of Cemu's that the maker's own window sits over,
+/// which Cemu can't do then, and the game stayed deaf
+/// (`backends::cemu::portal::making`). The figure is made and kept all the
+/// same, and is on the portal when the menu opens again.
 pub fn close(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
+        // The game takes the front while the menu still has it: hiding the
+        // window in front lets Windows choose who gets the front next, and
+        // in Big Picture Omoio may then be refused it
+        // (session::give_game_front).
+        app.state::<Session>().focus_game();
         let _ = window.hide();
         tell(app, false);
-        crate::session::quiet_game(app);
-        app.state::<Session>().focus_game();
+        #[cfg(windows)]
+        if !crate::backends::cemu::portal::making() {
+            crate::session::quiet_game(app);
+        }
+        crate::session::give_game_front(app);
     }
 }
 
@@ -517,13 +1292,72 @@ pub fn close(app: &AppHandle) {
 /// a figure, so the game stays deaf to the pad until the menu closes, and
 /// Omoio may hand the game the keyboard then. With the menu closed while
 /// the figure went on, the game is let hear again instead: those windows
-/// may have taken the keyboard from it after the menu handed it over.
+/// may have taken the keyboard from it after the menu handed it over, and
+/// with Cemu's figure maker at work `close` left the game deaf until now.
 pub fn take_front(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL).filter(|_| showing(app)) {
-        let _ = window.set_focus();
+        // An errand can take seconds, and a player who went to another
+        // program meanwhile stays there.
+        let ours = app.state::<Session>().pid().is_some_and(crate::session::front_is_ours);
+        if ours {
+            let _ = window.set_focus();
+        }
     } else {
         crate::session::quiet_game(app);
     }
+}
+
+/// What the menu shows instead of itself over a game whose toy's menu isn't
+/// offered in it: the game page's own line (`toys::menu_note`, which is
+/// `figures::menu_note` for a Skylanders game). Its key and its pad button
+/// open it there too, and it closes as the menu does, but nothing is read
+/// from the toy or put on it, and the emulator's own window for it isn't
+/// opened (`session::quiet_game`). `None` where the menu works, and while
+/// nothing runs.
+pub fn note(app: &AppHandle) -> Option<String> {
+    let playing = app.state::<Session>().playing()?;
+    let backend = crate::backends::for_console(playing.console)?;
+    if crate::own_portal::in_this_game() {
+        return Some(crate::own_portal::NOTE.to_string());
+    }
+    toys::menu_note(backend.features(), playing.console, &playing.title_id, &playing.title)
+}
+
+/// Opens the menu from the Portal button over the running game, for a
+/// player whose pad Omoio can't read. Only in a game the menu works in, as
+/// the button shows only there. The window is made on the main thread, as
+/// the pad's press makes it, and this waits until it is up.
+pub fn open_by_button(app: &AppHandle) -> Result<(), String> {
+    let playing = app.state::<Session>().playing().ok_or("Start a game first.")?;
+    // "portal menu" for a Skylanders game, as it always said.
+    let menu = crate::toy_menu::menu_name(running_toy(app));
+    let works = !crate::own_portal::in_this_game() && crate::backends::for_console(playing.console).is_some_and(|backend| {
+        toys::offers_menu(backend.features(), playing.console, &playing.title_id, &playing.title)
+    });
+    if !works {
+        return Err(format!("The {menu} doesn't work in this game."));
+    }
+    let (done, opened) = std::sync::mpsc::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        // The card about a friend is turned into the menu, which it offers.
+        let _ = done.send(if showing(&handle) && !card_showing(&handle) {
+            Ok(())
+        } else {
+            // The button is clicked, or pressed with Enter or Space, in
+            // Omoio's window (src/components/playingBar.ts): no pad opens it.
+            // From the card it is chosen with whatever opened that.
+            if !card_showing(&handle) {
+                *FAMILY.lock().unwrap() = BY_KEYBOARD.to_string();
+            }
+            open(&handle)
+        });
+    })
+    .map_err(|_| format!("Couldn't open the {menu}."))?;
+    opened
+        .recv_timeout(Duration::from_secs(10))
+        .map_err(|_| format!("Couldn't open the {menu}."))?
+        .map_err(|_| format!("Couldn't open the {menu}."))
 }
 
 /// The pad button that opens the menu, as a place on the pad.
@@ -539,27 +1373,55 @@ pub fn set_button(app: &AppHandle, place: &str) -> Result<(), String> {
         return Err("That isn't a button Omoio knows.".to_string());
     }
     let file = data_dir(app)?.join("settings.json");
-    let mut settings = Settings::load(&file);
-    settings.portal_button = place.to_string();
-    settings.save(&file)
+    Settings::edit(&file, |settings| settings.portal_button = place.to_string())
 }
 
-/// While a Skylanders game runs, the chosen button on any pad opens or
-/// closes the menu. Read twenty times a second, since a press lasts about a
-/// tenth of one, and the choice is read again every two seconds so one made
-/// while playing counts. It ends with the game and takes the menu with it.
+/// Whether a page of Omoio's hears the pads. The menu's own hears them only
+/// while it is up, and the main window's only while it isn't, so one press
+/// never works in both.
+pub fn hears(page: &str, menu_up: bool) -> bool {
+    match page {
+        LABEL => menu_up,
+        "main" => !menu_up,
+        _ => true,
+    }
+}
+
+/// Whether the menu's button does anything. It closes a menu that is up from
+/// anywhere. It opens one only over the game: while the game waits behind Big
+/// Picture there is none to put a figure in, and the presses would go to Big
+/// Picture's own page, with Quit game on it, too.
+fn answers(menu_up: bool, waiting: bool, in_front: bool) -> bool {
+    menu_up || (!waiting && in_front)
+}
+
+/// While a game played with a toy runs, a Skylanders game or another, the
+/// chosen button on any pad opens or closes its menu, and so does the menu
+/// key while Omoio or the game is in front. In one the menu isn't offered
+/// in, the same window shows only why (`note`). Read twenty times a second,
+/// since a press lasts about a tenth of one, and the choice is read again
+/// every two seconds so one made while playing counts. It ends with the game
+/// and takes the menu with it. In a game played with a friend the same button
+/// is theirs too (`coop::button`), so there it is listened for whatever the
+/// game is.
+#[cfg(windows)]
 pub fn watch(app: AppHandle, pid: u32) {
     if !cfg!(windows) { return; }
     std::thread::spawn(move || {
         let mut was = false;
         let mut wanted = button(&app);
         let mut ticks = 0u32;
+        // Windows keeps its note of a press until asked, so one from before
+        // the game started is cleared rather than taken for a press now.
+        let mut keys = MenuKeys::default();
+        keys.look();
         loop {
             std::thread::sleep(Duration::from_millis(50));
             ticks = ticks.wrapping_add(1);
             if ticks % 40 == 0 {
                 wanted = button(&app);
             }
+            let (key, second) = keys.look();
             let session = app.state::<Session>();
             if session.pid() != Some(pid) {
                 let handle = app.clone();
@@ -573,24 +1435,72 @@ pub fn watch(app: AppHandle, pid: u32) {
             let Some(playing) = session.playing() else {
                 continue;
             };
-            if !figures::is_skylanders(&playing.title) {
+            // Every Skylanders game, as `figures::is_skylanders` says, and a
+            // game played with another toy.
+            let toy = toys::toy_of(playing.console, &playing.title_id, &playing.title).is_some();
+            if !toy && !crate::coop::is_seated(&app) {
                 return;
+            }
+            // Asked for from the game's page before the game was up. It opens
+            // where the button would open it, so a player who went to another
+            // program or to Big Picture meanwhile meets it once they are back
+            // in the game.
+            let may_open = || answers(false, session.is_hidden(), crate::session::front_is_ours(pid));
+            if toy && session.window().is_some() && !showing(&app) && crate::runs::asked_for(&playing.title_id) && may_open() {
+                // A look after the window comes, so it has the front first.
+                std::thread::sleep(Duration::from_secs(1));
+                if !may_open() {
+                    continue;
+                }
+                crate::runs::opened_for();
+                *FAMILY.lock().unwrap() =
+                    crate::pads::connected().into_iter().next().map_or_else(|| BY_KEYBOARD.to_string(), |pad| pad.family);
+                let handle = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    let _ = open(&handle);
+                });
+                continue;
             }
             let pressing = crate::pads::connected()
                 .into_iter()
                 .find(|pad| crate::pads::held(&pad.device).is_some_and(|held| held.iter().any(|h| *h == wanted)));
             let now = pressing.is_some();
-            if now && !was {
-                if let Some(pad) = pressing {
-                    *FAMILY.lock().unwrap() = pad.family;
+            // A pad is read wherever the player is, so it opens the menu only
+            // over Omoio or the game, never over a program the player went
+            // to. It closes the menu from anywhere, since the menu stays
+            // drawn over the screen.
+            let by_pad = now && !was && answers(showing(&app), session.is_hidden(), crate::session::front_is_ours(pid));
+            let by_key = ((key && omoio_or_game_in_front(session.window()))
+                || (second && game_or_menu_in_front(&app, session.window())))
+                && answers(showing(&app), session.is_hidden(), true);
+            // A menu that is up closes. Otherwise a friend in the game comes
+            // first, and taking the controller back waits for no window.
+            let opens = if !(by_pad || by_key) {
+                None
+            } else if showing(&app) {
+                Some(None)
+            } else {
+                match crate::coop::button(&app) {
+                    crate::coop::Pressed::Card => Some(Some(Page::Friend)),
+                    crate::coop::Pressed::OwnMenu if toy => Some(Some(Page::Toy(running_toy(&app)))),
+                    crate::coop::Pressed::OwnMenu | crate::coop::Pressed::Taken => None,
                 }
+            };
+            if let Some(page) = opens {
+                *FAMILY.lock().unwrap() = match pressing.filter(|_| by_pad) {
+                    Some(pad) => pad.family,
+                    None => BY_KEYBOARD.to_string(),
+                };
                 let handle = app.clone();
                 // Windows are made and shown on the main thread.
                 let _ = app.run_on_main_thread(move || {
-                    if showing(&handle) {
-                        close(&handle);
-                    } else {
-                        let _ = open(&handle);
+                    match page {
+                        // Closed or opened meanwhile by something else.
+                        _ if showing(&handle) => close(&handle),
+                        Some(page) => {
+                            let _ = open_page(&handle, page);
+                        }
+                        None => {}
                     }
                 });
             }
@@ -603,6 +1513,83 @@ pub fn watch(app: AppHandle, pid: u32) {
 mod tests {
     use super::*;
 
+    /// As Dolphin has a figure on the portal: nobody else opens its file.
+    #[cfg(windows)]
+    #[test]
+    fn a_figure_held_by_the_game_is_read_from_its_newest_copy() {
+        #[cfg(windows)]
+        use std::os::windows::fs::OpenOptionsExt;
+        #[cfg(unix)]
+        use crate::platform::ExclusiveOpen;
+        let root = std::env::temp_dir().join(format!("omoio-held-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let figure = root.join("Spyro.sky");
+        for level in [1u8, 2] {
+            std::fs::write(&figure, [level; figure_data::SIZE]).unwrap();
+            back_up_into(&figure, &root.join("Backups"), u64::from(level)).unwrap();
+        }
+        std::fs::write(&figure, [3u8; figure_data::SIZE]).unwrap();
+        assert_eq!(as_it_was(&figure).unwrap()[0], 3);
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&figure).unwrap();
+        assert_eq!(as_it_was(&figure).unwrap()[0], 2);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_villain_in_two_traps_is_shown_in_each_and_a_variant_by_its_name() {
+        let trap = |file: &str, villain, variant| Figure {
+            holds: Some(Trapped { villain, variant, evolved: false }),
+            ..described(Path::new(file), Some([211, 0x3002]))
+        };
+        let traps = [trap("One.sky", 1016, false), trap("Two.sky", 1016, true), trap("Three.sky", 1009, false)];
+        let brawl = states(VILLAINS[15], true, &traps);
+        let shown: Vec<_> = brawl.iter().map(|s| (s.villain.name, s.trap.as_ref().unwrap().name.as_str())).collect();
+        assert_eq!(shown, [("Brawl and Chain", "One"), ("Outlaw Brawl and Chain", "Two")]);
+        let loose = states(VILLAINS[0], true, &traps);
+        assert_eq!((loose.len(), loose[0].trap.is_none(), loose[0].caught), (1, true, true));
+    }
+
+    #[test]
+    fn the_menu_never_opens_over_big_picture_or_shares_its_presses() {
+        assert!(answers(false, false, true), "over the game");
+        assert!(!answers(false, false, false), "not over another program");
+        assert!(!answers(false, true, true), "not while the game waits behind Big Picture");
+        assert!(answers(true, true, false), "one that is up always closes");
+        for up in [true, false] {
+            assert_ne!(hears(LABEL, up), hears("main", up));
+        }
+        assert!(hears(LABEL, true));
+    }
+
+    #[test]
+    fn a_dolphin_list_kept_before_every_answer_counted_is_read_again() {
+        let kept = |text: &str| serde_json::from_str::<Kept>(text).unwrap();
+        let old = kept(r#"{"version":"2609a","whole":true,"characters":[]}"#);
+        assert!(!old.whole(false), "Dolphin's, from 0.3.6");
+        assert!(old.whole(true), "a maker that lists its figures at once");
+        let new = kept(r#"{"version":"2609a","whole":true,"all_answered":true,"characters":[]}"#);
+        assert!(new.whole(false));
+        let gaps = kept(r#"{"version":"2609a","whole":false,"all_answered":false,"characters":[]}"#);
+        assert!(!gaps.whole(false) && !gaps.whole(true));
+    }
+
+    #[test]
+    fn the_menu_key_counts_once_for_each_press() {
+        // Seen down at a look: a press.
+        assert!(key_went_down(false, true, true));
+        assert!(key_went_down(false, true, false), "Windows' note was taken by another program");
+        // Down and up between two looks: only the note says so.
+        assert!(key_went_down(false, false, true));
+        // Held: not again, whatever the note says.
+        assert!(!key_went_down(true, true, true));
+        assert!(!key_went_down(true, true, false));
+        // Let go: nothing, even with a note still there.
+        assert!(!key_went_down(true, false, true));
+        assert!(!key_went_down(false, false, false));
+    }
+
     #[test]
     fn figure_files_are_told_by_the_emulators_own_extensions() {
         assert!(is_figure(Path::new("Whirlwind.sky")));
@@ -610,6 +1597,13 @@ mod tests {
         assert!(is_figure(Path::new("x.dump")));
         assert!(!is_figure(Path::new("notes.txt")));
         assert!(!is_figure(Path::new("no extension")));
+        // A loan copied in among them is in no list.
+        let file = std::env::temp_dir().join(format!("omoio-loan-copied-{}.sky", std::process::id()));
+        std::fs::write(&file, [0u8; 16]).unwrap();
+        assert!(is_figure(&file));
+        std::fs::write(&file, b"\0\0\0\0\0\0\0\0OmoioLn1").unwrap();
+        assert!(!is_figure(&file));
+        std::fs::remove_file(&file).unwrap();
     }
 
     /// A figure as an emulator's figure maker makes it, with its number and
@@ -625,19 +1619,262 @@ mod tests {
     }
 
     #[test]
-    fn a_crystal_the_user_brought_is_told_by_its_plain_first_blocks() {
-        assert_eq!(crystal_in(&made_figure(680, 0x5208)), Some([680, 0x5208]));
+    fn a_figure_the_user_brought_is_told_by_its_plain_first_blocks() {
+        assert_eq!(figure_in(&made_figure(680, 0x5208)), Some([680, 0x5208]));
         // One whose design Omoio has no name for is still a crystal.
-        assert_eq!(crystal_in(&made_figure(682, 0x5212)), Some([682, 0x5212]));
-        // Every other figure stays unknown, as it was.
-        assert_eq!(crystal_in(&made_figure(217, 0x3003)), None); // a trap
-        assert_eq!(crystal_in(&made_figure(601, 0x5000)), None); // King Pen
-        assert_eq!(crystal_in(&made_figure(16, 0x0000)), None); // Spyro
+        assert_eq!(figure_in(&made_figure(682, 0x5212)), Some([682, 0x5212]));
+        assert_eq!(figure_in(&made_figure(217, 0x3003)), Some([217, 0x3003])); // a trap
+        assert_eq!(figure_in(&made_figure(601, 0x5000)), Some([601, 0x5000])); // King Pen
+        assert_eq!(figure_in(&made_figure(16, 0x0000)), Some([16, 0x0000])); // Spyro
+        // A number no Skylander has.
+        assert_eq!(figure_in(&made_figure(9999, 0x0000)), None);
         // A file whose number doesn't check out, or isn't a figure's size.
         let mut broken = made_figure(680, 0x5208);
         broken[0x1E] ^= 0xFF;
-        assert_eq!(crystal_in(&broken), None);
-        assert_eq!(crystal_in(&made_figure(680, 0x5208)[..512]), None);
-        assert_eq!(crystal_in(&[made_figure(680, 0x5208), vec![0]].concat()), None);
+        assert_eq!(figure_in(&broken), None);
+        assert_eq!(figure_in(&made_figure(680, 0x5208)[..512]), None);
+        assert_eq!(figure_in(&[made_figure(680, 0x5208), vec![0]].concat()), None);
+    }
+
+    /// A folder of its own for one test, emptied first.
+    fn scratch(name: &str) -> PathBuf {
+        let root = std::env::temp_dir().join(format!("omoio-figure-backups-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        root
+    }
+
+    #[test]
+    fn a_location_piece_made_with_0x0000_is_put_right_and_kept_beside() {
+        let root = scratch("variant-fix");
+        let forge = root.join("Fiery Forge.sky");
+        std::fs::write(&forge, made_figure(3302, 0x0000)).unwrap();
+        assert!(correct_file(&forge, 3302, 0x0000, 0x2206).unwrap());
+        assert_eq!(std::fs::read(&forge).unwrap(), made_figure(3302, 0x2206));
+        let kept = root.join(BEFORE_FIX).join("Fiery Forge.sky");
+        assert_eq!(std::fs::read(&kept).unwrap(), made_figure(3302, 0x0000));
+        assert!(!correct_file(&forge, 3302, 0x0000, 0x2206).unwrap(), "already right");
+        assert_eq!(std::fs::read(&kept).unwrap(), made_figure(3302, 0x0000), "the first copy stays");
+        // Another figure made later under the same name keeps its own copy.
+        std::fs::write(&forge, made_figure(3303, 0x0000)).unwrap();
+        assert!(correct_file(&forge, 3303, 0x0000, 0x2206).unwrap());
+        assert_eq!(std::fs::read(&kept).unwrap(), made_figure(3302, 0x0000));
+        let second = root.join(BEFORE_FIX).join("Fiery Forge (2).sky");
+        assert_eq!(std::fs::read(&second).unwrap(), made_figure(3303, 0x0000));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_piece_a_game_wrote_to_is_not_put_right() {
+        let root = scratch("variant-played");
+        let hammer = root.join("Battle Hammer.sky");
+        let mut figure = made_figure(3200, 0x0000);
+        figure[0x80] = 0x2A;
+        std::fs::write(&hammer, &figure).unwrap();
+        assert!(!correct_file(&hammer, 3200, 0x0000, 0x2000).unwrap());
+        assert_eq!(std::fs::read(&hammer).unwrap(), figure);
+        assert!(!root.join(BEFORE_FIX).exists());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// King Pen as the game might have left him, `mark` standing in for
+    /// what it wrote.
+    fn played(mark: u8) -> Vec<u8> {
+        let mut figure = made_figure(601, 0x5000);
+        figure[0x80] = mark;
+        figure
+    }
+
+    #[test]
+    fn a_figure_is_copied_as_it_is_before_it_goes_on() {
+        let root = scratch("copied");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        std::fs::write(&figure, played(1)).unwrap();
+        let copy = back_up_into(&figure, &backups, 1_000).unwrap().unwrap();
+        assert_eq!(copy, backups.join("King Pen.sky").join("1000.sky"));
+        assert_eq!(std::fs::read(&copy).unwrap(), played(1));
+        assert_eq!(std::fs::read(&figure).unwrap(), played(1), "the figure itself is left as it was");
+        // On again, unchanged: nothing new.
+        assert_eq!(back_up_into(&figure, &backups, 2_000).unwrap(), None);
+        // Changed by the game since: a new copy beside the old one.
+        std::fs::write(&figure, played(2)).unwrap();
+        let newer = back_up_into(&figure, &backups, 3_000).unwrap().unwrap();
+        assert_eq!(std::fs::read(&newer).unwrap(), played(2));
+        assert_eq!(copies_in(&backups.join("King Pen.sky")), [copy, newer]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn copies_taken_in_the_same_second_each_keep_their_own() {
+        let root = scratch("second");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        std::fs::write(&figure, played(1)).unwrap();
+        back_up_into(&figure, &backups, 500).unwrap();
+        std::fs::write(&figure, played(2)).unwrap();
+        let second = back_up_into(&figure, &backups, 500).unwrap().unwrap();
+        assert_eq!(second, backups.join("King Pen.sky").join("501.sky"));
+        assert_eq!(std::fs::read(backups.join("King Pen.sky").join("500.sky")).unwrap(), played(1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_the_newest_copies_are_kept() {
+        let root = scratch("newest");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        let made = BACKUPS_KEPT as u64 + 3;
+        // From 90, so the names go from two digits to three and are told
+        // apart by number rather than as text.
+        for n in 0..made {
+            std::fs::write(&figure, played(n as u8)).unwrap();
+            back_up_into(&figure, &backups, 90 + n).unwrap();
+        }
+        let copies = copies_in(&backups.join("King Pen.sky"));
+        assert_eq!(copies.len(), BACKUPS_KEPT);
+        assert_eq!(copies[0], backups.join("King Pen.sky").join("93.sky"));
+        assert_eq!(std::fs::read(&copies[BACKUPS_KEPT - 1]).unwrap(), played(made as u8 - 1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_figure_given_a_deleted_ones_name_keeps_its_own_copies() {
+        let root = scratch("merged");
+        let backups = root.join("Backups");
+        let deleted = |n: u8| {
+            let mut figure = played(n);
+            figure[0] ^= 1;
+            figure
+        };
+        let figure = root.join("Mine.sky");
+        for n in 0..BACKUPS_KEPT as u8 {
+            std::fs::write(&figure, played(n)).unwrap();
+            back_up_into(&figure, &backups, 100 + u64::from(n)).unwrap();
+            let other = root.join("King Pen.sky");
+            std::fs::write(&other, deleted(n)).unwrap();
+            back_up_into(&other, &backups, 200 + u64::from(n)).unwrap();
+        }
+        move_backups(&backups, "Mine.sky", "King Pen.sky", false);
+        let figure = root.join("King Pen.sky");
+        let now = played(77);
+        std::fs::write(&figure, &now).unwrap();
+        back_up_into(&figure, &backups, 300).unwrap().unwrap();
+
+        let held: Vec<Vec<u8>> = copies_in(&backups.join("King Pen.sky")).iter().map(|copy| std::fs::read(copy).unwrap()).collect();
+        let own: Vec<&Vec<u8>> = held.iter().filter(|copy| copy[0] == now[0]).collect();
+        assert_eq!(own.len(), BACKUPS_KEPT);
+        assert_eq!(*own[0], played(1), "only its oldest went");
+        assert_eq!(*own[BACKUPS_KEPT - 1], now);
+        assert_eq!(held.len() - own.len(), BACKUPS_KEPT, "the deleted one's are still there, and no more of them");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn an_earlier_copy_goes_back_whole_and_can_be_undone() {
+        let root = scratch("put-back");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        std::fs::write(&figure, played(9)).unwrap();
+        let rich = back_up_into(&figure, &backups, 100).unwrap().unwrap();
+        std::fs::write(&figure, played(1)).unwrap();
+        back_up_into(&figure, &backups, 200).unwrap();
+        // The one it already is isn't offered.
+        assert_eq!(copies_of(&figure, &played(1), &backups), [FigureCopy { path: rich.clone(), taken: 100 }]);
+
+        // As it is while the figure is on the portal: refused, and unchanged.
+        let on = std::fs::OpenOptions::new().read(true).write(true).open(&figure).unwrap();
+        #[cfg(unix)]
+        on.lock_shared().unwrap();
+        assert!(restore_from(&figure, &rich, &backups, 300).unwrap_err().contains("on the portal"));
+        drop(on);
+        assert_eq!(std::fs::read(&figure).unwrap(), played(1));
+
+        std::fs::write(&figure, played(2)).unwrap();
+        restore_from(&figure, &rich, &backups, 300).unwrap();
+        assert_eq!(std::fs::read(&figure).unwrap(), played(9));
+        let undo = backups.join("King Pen.sky").join("300.sky");
+        assert_eq!(std::fs::read(&undo).unwrap(), played(2), "what it was is kept");
+        restore_from(&figure, &undo, &backups, 400).unwrap();
+        assert_eq!(std::fs::read(&figure).unwrap(), played(2));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn the_oldest_copy_can_go_back_when_keeping_the_figure_lets_it_go() {
+        let root = scratch("put-back-oldest");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        for n in 0..BACKUPS_KEPT as u8 {
+            std::fs::write(&figure, played(n)).unwrap();
+            back_up_into(&figure, &backups, 100 + u64::from(n)).unwrap();
+        }
+        std::fs::write(&figure, played(77)).unwrap();
+        restore_from(&figure, &backups.join("King Pen.sky").join("100.sky"), &backups, 900).unwrap();
+        assert_eq!(std::fs::read(&figure).unwrap(), played(0));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_copy_made_with_the_clock_set_back_is_kept_as_the_newest() {
+        let root = scratch("clock");
+        let figure = root.join("King Pen.sky");
+        let backups = root.join("Backups");
+        for n in 0..BACKUPS_KEPT as u8 {
+            std::fs::write(&figure, played(n)).unwrap();
+            back_up_into(&figure, &backups, 1000 + u64::from(n)).unwrap();
+        }
+        std::fs::write(&figure, played(77)).unwrap();
+        let folder = backups.join("King Pen.sky");
+        restore_from(&figure, &folder.join("1005.sky"), &backups, 5).unwrap();
+        assert_eq!(std::fs::read(&figure).unwrap(), played(5));
+        let copies = copies_in(&folder);
+        assert_eq!(copies.len(), BACKUPS_KEPT);
+        assert_eq!(std::fs::read(copies.last().unwrap()).unwrap(), played(77), "so it can be undone");
+        assert!(!folder.join("1000.sky").exists(), "the oldest went");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn only_a_copy_of_the_same_figure_goes_back() {
+        assert!(can_replace(&played(1), &played(2)));
+        let mut another = played(1);
+        another[0] ^= 1;
+        assert!(!can_replace(&another, &played(2)), "another figure that had the name before");
+        assert!(!can_replace(&made_figure(601, 0x5001), &played(2)));
+        assert!(!can_replace(&played(1)[..512], &played(2)), "a copy cut short");
+        assert!(can_replace(&played(1), &played(2)[..512]), "a broken figure takes a whole copy");
+
+        let root = scratch("put-back-elsewhere");
+        let figure = root.join("King Pen.sky");
+        let outside = root.join("100.sky");
+        std::fs::write(&figure, played(1)).unwrap();
+        std::fs::write(&outside, played(2)).unwrap();
+        assert!(restore_from(&figure, &outside, &root.join("Backups"), 100).is_err());
+        assert_eq!(std::fs::read(&figure).unwrap(), played(1));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn each_figure_file_has_copies_of_its_own() {
+        let root = scratch("own");
+        let backups = root.join("Backups");
+        for name in ["King Pen.sky", "King Pen.bin", "King Pen 2.sky"] {
+            std::fs::write(root.join(name), played(7)).unwrap();
+            assert!(back_up_into(&root.join(name), &backups, 10).unwrap().is_some(), "{name}");
+        }
+        assert_eq!(copies_in(&backups.join("King Pen.bin")), [backups.join("King Pen.bin").join("10.bin")]);
+        // A figure that isn't there anymore is left to the emulator to report.
+        assert!(back_up_into(&root.join("Gone.sky"), &backups, 10).is_err());
+        assert!(!backups.join("Gone.sky").exists());
+        let _ = std::fs::remove_dir_all(&root);
     }
 }
+
+#[cfg(unix)]
+impl MenuKeys {
+    fn look(&mut self) -> (bool, bool) { (false, false) }
+}
+
+#[cfg(unix)]
+pub fn watch(_: AppHandle, _: u32) {}

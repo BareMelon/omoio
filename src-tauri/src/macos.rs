@@ -72,6 +72,10 @@ fn replace_bundle(source: &Path, dest: &Path, name: &str, binary: &str) -> Resul
 }
 
 pub fn install_7z(archive: &Path, dest: &Path, name: &str, binary: &str) -> Result<(), String> {
+    install_archive(archive, dest, Path::new(name), name, binary)
+}
+
+pub fn install_archive(archive: &Path, dest: &Path, source: &Path, name: &str, binary: &str) -> Result<(), String> {
     let stage = staging(dest)?;
     // macOS ships bsdtar with 7z support. It preserves the executable bits
     // and framework symlinks required by a signed macOS application bundle.
@@ -83,7 +87,7 @@ pub fn install_7z(archive: &Path, dest: &Path, name: &str, binary: &str) -> Resu
             .arg(&stage),
         "Couldn't extract the macOS emulator",
     )
-    .and_then(|()| replace_bundle(&stage.join(name), dest, name, binary));
+    .and_then(|()| replace_bundle(&stage.join(source), dest, name, binary));
     let _ = std::fs::remove_dir_all(stage);
     result
 }

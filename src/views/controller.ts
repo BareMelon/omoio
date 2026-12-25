@@ -1,21 +1,42 @@
 import {
   controllerView,
   forgetController,
+  CONSOLE_SHORT,
+  getSettings,
   padInput,
+  padsConnected,
+  padsHeld,
+  portalButton,
   saveController,
+  setButtonsShownAs,
   setUpController,
+  steamRunning,
   type ControllerView,
+  type Pad,
+  type PlayerSetup,
 } from "../api";
+import { icon } from "../components/icons";
 import { capFace, partOf } from "../components/padArt";
-import { nameOf } from "../components/padNames";
+import {
+  BUTTONS_AS,
+  BUTTONS_AS_HELP,
+  keyNames,
+  keyboardLayout,
+  nameOf,
+  pressName,
+  showButtonsAs,
+  type KeyLayout,
+} from "../components/padNames";
 import {
   DIRECTION,
   FACE,
   GROUPS,
+  KEY_GROUPS,
   MIDDLE,
   SHOULDERS,
   assignInput,
   consoleWords,
+  groupTitle,
   padStage,
   type Callout,
 } from "../components/padStage";
@@ -32,6 +53,123 @@ let refocus: string | null = null;
 /// How long a label waits for a press before giving up.
 const LISTEN_MS = 6000;
 
+/// No controller, chosen for a player so no pad is given to them by itself.
+/// Kept in the layout as Omoio keeps it (core/pad_layout.rs, `Pad::none`):
+/// no device, and a handler of its own.
+const NO_PAD: Pad = { device: "", name: "No controller", handler: "None", family: "generic" };
+
+function isNoPad(pad: Pad): boolean {
+  return pad.handler === NO_PAD.handler;
+}
+
+/// The keyboard and mouse have a handler of their own in the layout
+/// (core/pad_layout.rs, `KEYBOARD`).
+function isKeyboard(pad: Pad): boolean {
+  return pad.handler === "Keyboard";
+}
+
+/// Something to say once the screen is drawn again, such as why a change was
+/// not saved, as a change draws the whole screen anew.
+let told: string | null = null;
+
+/// The mouse moving each way, for the right stick's directions, which can
+/// have it back after a key was put there.
+const MOUSE_MOVE: Record<string, string> = {
+  "RS Y+": "MouseMoveUp",
+  "RS Y-": "MouseMoveDown",
+  "RS X-": "MouseMoveLeft",
+  "RS X+": "MouseMoveRight",
+};
+
+/// The mouse's buttons by `MouseEvent.button`, named as core/keys.rs names
+/// them.
+const MOUSE_BUTTON = ["MouseLeft", "MouseMiddle", "MouseRight", "MouseBack", "MouseForward"];
+
+/// A second press soon after the click that started a wait is that click
+/// made double, not an answer. Windows' own double-click time is 500 ms by
+/// default.
+const DOUBLE_CLICK_MS = 500;
+
+/// A place as the first console with it calls it, for a line about it:
+/// "Cross on PS3". The directions and the sticks' presses by their own
+/// names, such as "Left stick up".
+function placeName(view: ControllerView, place: string): string {
+  if (DIRECTION[place]) return nameOf("keyboard", place);
+  const named = view.consoles.find((each) => each.buttons[place]);
+  return named ? `${named.buttons[place]} on ${named.name}` : place;
+}
+
+/// Whether a place does anything on the consoles shown. For one game that is
+/// only its own, and the GameCube's pad, for one, has a single shoulder.
+function used(view: ControllerView, place: string): boolean {
+  return view.consoles.some((each) => each.buttons[place]);
+}
+
+/// What a button does, or pressing a stick, which is a button of its own on
+/// some consoles, the Wii's 2 among them.
+function pressWords(view: ControllerView, place: string): HTMLElement {
+  const words = consoleWords(view.consoles, place);
+  if (DIRECTION[place] && view.consoles.length > 1) words.prepend(`${DIRECTION[place]} `);
+  return words;
+}
+
+/// Gives a keyboard player's `place` this one input. Another place that had
+/// it loses it, so no key ever does two things by accident, and one left
+/// with nothing takes what `place` had, as a pad's buttons swap. The mouse
+/// moving only ever turns a stick, so it is not handed on. Returns a place
+/// left with nothing even so.
+function giveKey(buttons: Record<string, string>, place: string, input: string): string | null {
+  const was = (buttons[place] ?? "")
+    .split(" ")
+    .filter((each) => each && !Object.values(MOUSE_MOVE).includes(each))
+    .join(" ");
+  let emptied: string | null = null;
+  for (const other of Object.keys(buttons)) {
+    if (other === place) continue;
+    const inputs = buttons[other].split(" ").filter((each) => each);
+    if (!inputs.includes(input)) continue;
+    buttons[other] = inputs.filter((each) => each !== input).join(" ") || was;
+    if (!buttons[other]) emptied = other;
+  }
+  buttons[place] = input;
+  return emptied;
+}
+
+/// Keeps the rest of a mouse press that answered a wait from doing anything
+/// else: its release, the click after it, and the menu a right click opens,
+/// which Windows sends a moment after the release.
+function swallowRestOfPress(): void {
+  const kinds = ["mouseup", "click", "auxclick", "contextmenu"];
+  const done = () => {
+    for (const kind of kinds) window.removeEventListener(kind, eat, true);
+  };
+  function eat(event: Event): void {
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.type === "mouseup") window.setTimeout(done, 250);
+  }
+  for (const kind of kinds) window.addEventListener(kind, eat, true);
+  window.setTimeout(done, LISTEN_MS);
+}
+
+/// A wheel turned one notch sends several events. Once the first has
+/// answered a wait, the rest don't scroll the screen.
+function swallowRestOfWheel(): void {
+  const eat = (event: Event) => event.preventDefault();
+  window.addEventListener("wheel", eat, { capture: true, passive: false });
+  window.setTimeout(() => window.removeEventListener("wheel", eat, true), 300);
+}
+
+function subtitleOf(view: ControllerView): string {
+  return view.connected.length === 0
+    ? view.unread > 0
+      ? "Windows has a controller Omoio can't read. Omoio's log on the Logs page says which"
+      : "Nothing plugged in right now"
+    : view.connected.length === 1
+      ? "1 controller plugged in"
+      : `${view.connected.length} controllers plugged in`;
+}
+
 function scopePicker(scope: string): HTMLElement {
   const games = (store.get().games ?? []).filter((game) => game.set_up);
   const label = document.createElement("label");
@@ -40,11 +178,50 @@ function scopePicker(scope: string): HTMLElement {
   const select = document.createElement("select");
   select.className = "select";
   select.add(new Option("Every game", ""));
-  for (const game of games) select.add(new Option(game.title, game.title_id));
+  for (const game of games) select.add(new Option(`${game.title} (${CONSOLE_SHORT[game.console]})`, game.title_id));
   select.value = scope;
   select.onchange = () => store.setControllerScope(select.value);
   label.append(select);
   return label;
+}
+
+/// Which kind of pad every pad's buttons are named and drawn as.
+function shownAsPicker(chosen: string, failed: (words: string) => void): HTMLElement {
+  const label = document.createElement("label");
+  label.className = "pad-scope";
+  label.title = BUTTONS_AS_HELP;
+  label.append("Buttons shown as");
+  const select = document.createElement("select");
+  select.className = "select";
+  for (const each of BUTTONS_AS) select.add(new Option(each.label, each.value));
+  select.value = chosen;
+  select.onchange = async () => {
+    try {
+      await setButtonsShownAs(select.value);
+      store.redraw();
+    } catch (err) {
+      select.value = chosen;
+      failed(typeof err === "string" ? err : "Couldn't save that setting.");
+    }
+  };
+  label.append(select);
+  return label;
+}
+
+/// The remote's moves a Wii game asks for, on the buttons that make them
+/// (backends/dolphin/controllers.rs, `WII`), which `draw` puts on a keycap
+/// as this player has them.
+function wiiMoves(draw: (cap: HTMLElement, place: string) => void): HTMLElement {
+  const line = document.createElement("p");
+  line.className = "pad-moves";
+  const key = (place: string) => {
+    const el = document.createElement("span");
+    el.className = "cap";
+    draw(el, place);
+    return el;
+  };
+  line.append("When the game asks you to move the remote, press ", key("RB"), " to shake it or ", key("RT"), " to push it forward.");
+  return line;
 }
 
 /// One player as a tab: their number, their pad, and whether it is in.
@@ -72,32 +249,380 @@ function playerTab(view: ControllerView, index: number): HTMLButtonElement {
   return tab;
 }
 
+const PADS_EVERY_MS = 1000;
+/// What a new drawing of the page would cut short. An older WebView2 can't
+/// say that a list is open, only that it has the keyboard.
+const IN_USE = `.listening, [data-waits], .pad-choose, ${CSS.supports("selector(select:open)") ? "select:open" : "select:focus"}`;
+
+/// Draws the page again when a pad is plugged in or pulled out while it is
+/// up, whoever has it. Not while it waits for a press or a list is open,
+/// which would go with it.
+function followPads(content: HTMLElement, view: ControllerView): void {
+  const names = (pads: Pad[]) => pads.map((pad) => pad.device).sort().join("\n");
+  const drawn = names(view.connected);
+  const timer = window.setInterval(async () => {
+    if (!content.isConnected) return window.clearInterval(timer);
+    if (content.querySelector(IN_USE)) return;
+    const now = await padsConnected().catch(() => null);
+    if (now === null || names(now) === drawn || !content.isConnected) return;
+    window.clearInterval(timer);
+    store.redraw();
+  }, PADS_EVERY_MS);
+}
+
+/// Puts the keyboard's focus back where it was before a change drew the
+/// screen again.
+function restoreFocus(content: HTMLElement): void {
+  if (!refocus) return;
+  const again = refocus;
+  refocus = null;
+  requestAnimationFrame(() => content.querySelector<HTMLElement>(`[data-key="${again}"]`)?.focus());
+}
+
+/// A keyboard-and-mouse player: every place in a list with the keys and
+/// mouse inputs on it, each changed by picking it and then pressing a key
+/// or a mouse button, and how fast the mouse turns a stick. `said` is a line
+/// left from before the screen was drawn again.
+function keyboardBoard(
+  view: ControllerView,
+  scope: string,
+  player: PlayerSetup,
+  layout: KeyLayout,
+  head: HTMLElement,
+  content: HTMLElement,
+  said: string | null
+): { parts: HTMLElement[]; how: HTMLElement } {
+  const number = shownPlayer + 1;
+  const buttons: Record<string, string> = { ...player.buttons };
+
+  // Says what a wait for a key wants, and why a key was refused, to screen
+  // readers as well.
+  const live = document.createElement("div");
+  live.className = "note plain key-live";
+  live.setAttribute("aria-live", "polite");
+  live.textContent = said ?? "";
+
+  const save = async (next: Record<string, string>, mouse = player.mouse) => {
+    try {
+      await saveController(scope, number, player.pad, next, mouse);
+    } catch (err) {
+      told = typeof err === "string" ? err : "Couldn't save the controller settings.";
+    }
+    store.redraw();
+  };
+
+  // Only once a key differs from the layout the keyboard starts with, so it
+  // is there exactly when it would do something. No keys saved is that
+  // layout (core/pad_layout.rs, `Player::with_buttons`).
+  if (view.inputs.some((place) => (buttons[place] ?? "") !== (view.keyboard.defaults[place] ?? ""))) {
+    const undo = document.createElement("button");
+    undo.className = "small-btn";
+    undo.dataset.key = "reset-keys";
+    undo.textContent = "Reset keys";
+    undo.onclick = () => {
+      refocus = `player:${shownPlayer}`;
+      void save({});
+    };
+    head.append(undo);
+  }
+
+  const [slowest, fastest] = view.keyboard.mouse_range;
+  const speed = document.createElement("label");
+  speed.className = "key-speed";
+  const range = document.createElement("input");
+  range.type = "range";
+  range.min = String(slowest);
+  range.max = String(fastest);
+  range.step = "10";
+  range.value = String(player.mouse);
+  range.dataset.key = "mouse-speed";
+  const percent = document.createElement("span");
+  percent.className = "key-speed-value";
+  percent.textContent = `${player.mouse}%`;
+  range.oninput = () => (percent.textContent = `${range.value}%`);
+  range.onchange = () => {
+    refocus = "mouse-speed";
+    void save(buttons, Number(range.value));
+  };
+  speed.append("Mouse speed", range, percent);
+
+  const rows = new Map<string, { el: HTMLButtonElement; inputs: HTMLElement }>();
+  let listening: { place: string; since: number; timer: number } | null = null;
+
+  const paint = () => {
+    for (const [place, row] of rows) {
+      const waiting = listening?.place === place;
+      row.el.classList.toggle("listening", waiting);
+      row.inputs.replaceChildren();
+      if (waiting) {
+        const asking = document.createElement("span");
+        asking.className = "pad-asking";
+        asking.textContent = "Press a key or click";
+        row.inputs.append(asking);
+        continue;
+      }
+      const names = keyNames(buttons[place] ?? "", layout);
+      if (names.length === 0) {
+        const nothing = document.createElement("span");
+        nothing.className = "key-or";
+        nothing.textContent = "Nothing";
+        row.inputs.append(nothing);
+      }
+      names.forEach((name, at) => {
+        if (at > 0) {
+          const or = document.createElement("span");
+          or.className = "key-or";
+          or.textContent = "or";
+          row.inputs.append(or);
+        }
+        const cap = document.createElement("span");
+        cap.className = "cap";
+        cap.textContent = name;
+        row.inputs.append(cap);
+      });
+    }
+  };
+
+  // While a place waits, the next key pressed anywhere, or the next mouse
+  // button or wheel turn on this screen, is its answer. The press or click
+  // that picked the place is over by then, as a button is picked once it is
+  // let go, and a key held down repeating is not a new press.
+  const stop = () => {
+    if (!listening) return;
+    window.clearTimeout(listening.timer);
+    listening = null;
+    window.removeEventListener("keydown", onKey, true);
+    window.removeEventListener("mousedown", onMouse, true);
+    window.removeEventListener("wheel", onWheel, true);
+    paint();
+  };
+  const giveUpLater = () =>
+    window.setTimeout(() => {
+      stop();
+      live.textContent = "";
+    }, LISTEN_MS);
+
+  const take = (input: string) => {
+    const place = listening!.place;
+    stop();
+    live.textContent = "";
+    if (buttons[place] === input) return;
+    refocus = `key:${place}`;
+    const next = { ...buttons };
+    const emptied = giveKey(next, place, input);
+    if (emptied && used(view, emptied)) told = `${placeName(view, emptied)} has nothing on it now. Pick it to give it a key.`;
+    void save(next);
+  };
+
+  function onKey(event: KeyboardEvent): void {
+    if (!listening) return;
+    if (!content.isConnected) return stop();
+    // Tab, Space and Backspace would otherwise move the focus, press the
+    // button or scroll while the key is meant for the game.
+    event.preventDefault();
+    event.stopPropagation();
+    if (event.repeat) return;
+    if (event.code === "Escape") {
+      stop();
+      live.textContent = "";
+      return;
+    }
+    const refused = view.keyboard.refused.find(([code]) => code === event.code);
+    if (refused || !view.keyboard.keys.includes(event.code)) {
+      live.textContent = refused ? refused[1] : "That key belongs to Windows or the emulators, so it can't be a button.";
+      window.clearTimeout(listening.timer);
+      listening.timer = giveUpLater();
+      return;
+    }
+    take(event.code);
+  }
+
+  function onMouse(event: MouseEvent): void {
+    if (!listening) return;
+    if (!content.isConnected) return stop();
+    // A click elsewhere, such as on the rail, does what it was meant to
+    // and stops the wait.
+    if (!(event.target instanceof Node) || !content.contains(event.target)) {
+      stop();
+      live.textContent = "";
+      return;
+    }
+    event.preventDefault();
+    event.stopPropagation();
+    swallowRestOfPress();
+    if (event.detail > 1 && Date.now() - listening.since < DOUBLE_CLICK_MS) return;
+    const input = MOUSE_BUTTON[event.button];
+    if (input) take(input);
+  }
+
+  function onWheel(event: WheelEvent): void {
+    if (!listening) return;
+    if (!content.isConnected) return stop();
+    if (!(event.target instanceof Node) || !content.contains(event.target) || event.deltaY === 0) return;
+    event.preventDefault();
+    swallowRestOfWheel();
+    take(event.deltaY < 0 ? "WheelUp" : "WheelDown");
+  }
+
+  const listen = (place: string) => {
+    stop();
+    listening = { place, since: Date.now(), timer: giveUpLater() };
+    window.addEventListener("keydown", onKey, true);
+    window.addEventListener("mousedown", onMouse, true);
+    window.addEventListener("wheel", onWheel, { capture: true, passive: false });
+    live.textContent = "Press a key or click. Escape stops.";
+    paint();
+  };
+
+  const row = (place: string, words: HTMLElement): HTMLElement => {
+    const line = document.createElement("div");
+    line.className = "key-row";
+    const el = document.createElement("button");
+    el.className = "key-place";
+    el.dataset.key = `key:${place}`;
+    const inputs = document.createElement("span");
+    inputs.className = "key-inputs";
+    el.append(words, inputs);
+    el.onclick = () => listen(place);
+    rows.set(place, { el, inputs });
+    line.append(el);
+    const move = MOUSE_MOVE[place];
+    if (move && !(buttons[place] ?? "").split(" ").includes(move)) {
+      const mouse = document.createElement("button");
+      mouse.className = "link-btn key-mouse";
+      mouse.dataset.key = `mouse:${place}`;
+      mouse.textContent = "Use the mouse";
+      mouse.onclick = () => {
+        const next = { ...buttons };
+        giveKey(next, place, move);
+        refocus = `key:${place}`;
+        void save(next);
+      };
+      line.append(mouse);
+    }
+    return line;
+  };
+
+  const groups = document.createElement("div");
+  groups.className = "key-groups";
+  for (const group of KEY_GROUPS) {
+    const box = document.createElement("div");
+    box.className = "key-group";
+    const heading = document.createElement("div");
+    heading.className = "sec-h";
+    heading.textContent = groupTitle(view.consoles, group);
+    box.append(heading);
+    for (const place of group.places.filter((each) => used(view, each))) {
+      // Within a direction group the direction alone says enough, and a
+      // stick's press says what it is on each console, as on a pad's list.
+      const pressed = place === "LS" || place === "RS";
+      let words: HTMLElement;
+      if (DIRECTION[place] && !pressed) {
+        words = document.createElement("span");
+        words.className = "pad-words";
+        words.textContent = DIRECTION[place];
+      } else {
+        words = pressWords(view, place);
+      }
+      box.append(row(place, words));
+    }
+    groups.append(box);
+  }
+  paint();
+
+  // Players look for Start by name, and the list says it by what it is on
+  // each console.
+  const startKeys = keyNames(buttons.Start ?? "", layout);
+  const how = document.createElement("div");
+  how.className = "note plain";
+  how.textContent =
+    `${startKeys.length > 0 ? `Start is ${startKeys.join(" or ")}. ` : ""}The mouse aims on PS3, Wii and Wii U. On Wii U, what it turns can be changed in a game's settings. Insert or Tab opens the portal menu, and changes take effect the next time a game starts. ${TWO_PLAYERS}`;
+
+  return { parts: [speed, live, groups], how };
+}
+
+const TWO_PLAYERS =
+  "For two players, have both controllers in before you press Play. In a Skylanders game, player 2 joins once a second figure is on the portal.";
+
+const STEAM = "Steam is open and can keep a controller to itself. Close Steam, then try again.";
+
+/// Whether the button that opens a toy's menu reaches Omoio, asked for by
+/// pressing it. Windows' Game Bar and Steam both use the home button, and
+/// neither says so. What it found goes in `said`.
+function menuButtonCheck(said: HTMLElement): HTMLButtonElement {
+  const check = document.createElement("button");
+  check.className = "small-btn";
+  check.textContent = "Check the menu button";
+  check.onclick = async () => {
+    check.disabled = true;
+    check.dataset.waits = "";
+    try {
+      const wanted = await portalButton();
+      said.textContent = `Press ${pressName(wanted)} on the controller now.`;
+      const down = new Set(await padsHeld());
+      const until = Date.now() + LISTEN_MS;
+      let pressed: string | undefined;
+      while (!pressed && Date.now() < until && check.isConnected) {
+        await new Promise((resolve) => setTimeout(resolve, 60));
+        const now = await padsHeld();
+        pressed = now.find((input) => !down.has(input) && !/^(LS|RS) [XY][+-]$/.test(input));
+        for (const input of [...down]) if (!now.includes(input)) down.delete(input);
+      }
+      if (pressed === wanted) {
+        said.textContent = "Omoio sees it. It opens the menu while you play.";
+      } else if (pressed) {
+        said.textContent = `Omoio saw ${pressName(pressed)}, but the menu opens with ${pressName(wanted)}. Change that on the game's page.`;
+      } else {
+        const steam = await steamRunning().catch(() => false);
+        said.textContent = `Omoio saw nothing. ${
+          steam ? STEAM : "If Windows' Game Bar opened, switch off its controller button in Windows Settings, under Gaming, Xbox Game Bar."
+        } Insert or Tab on the keyboard opens the menu too.`;
+      }
+    } catch {
+      said.textContent = "Couldn't check the button. Try again.";
+    } finally {
+      check.disabled = false;
+      delete check.dataset.waits;
+    }
+  };
+  return check;
+}
+
 export async function renderController(): Promise<View> {
   const scope = store.get().controllerScope ?? "";
-  const view = await controllerView(scope);
+  const [view, settings] = await Promise.all([controllerView(scope), getSettings()]);
+  showButtonsAs(settings.buttons_shown_as);
+  // With one game chosen, a button says only what it does there.
+  const game = (store.get().games ?? []).find((each) => each.title_id === scope);
+  if (game) view.consoles = view.consoles.filter((each) => each.console === game.console);
+  const shown = (content: HTMLElement): View => {
+    followPads(content, view);
+    return { title: game ? `Controls for ${game.title}` : "Controllers", subtitle: subtitleOf(view), content };
+  };
   if (shownPlayer >= view.players.length) shownPlayer = 0;
   const content = document.createElement("div");
   content.className = "controller";
 
   const note = document.createElement("div");
   note.className = "note plain";
+  const said = told;
+  told = null;
 
+  // What to choose on the left and what to do on the right, the same whether
+  // or not there is anything to say under them.
   const head = document.createElement("div");
   head.className = "pad-top";
   const status = document.createElement("div");
   status.className = "pad-status";
-  const plugged = view.players.filter((p) => p.connected).length;
   status.textContent = !view.saved
     ? "Nothing saved yet. Pressing Play sets up these four players."
     : scope && !view.own
       ? "This game uses the layout for every game. Changing a button gives it its own."
-      : plugged === 0
-        ? "No pads plugged in. Each player waits for theirs."
-        : `${plugged} of ${view.players.length} players have their pad plugged in.`;
+      : "";
 
-  const actions = document.createElement("div");
-  actions.className = "row-actions";
-  actions.appendChild(scopePicker(scope));
+  const choices = document.createElement("div");
+  choices.className = "row-actions";
+  choices.append(shownAsPicker(settings.buttons_shown_as ?? "", (words) => (note.textContent = words)), scopePicker(scope));
   if (scope && view.own) {
     const back = document.createElement("button");
     back.className = "link-btn";
@@ -106,8 +631,10 @@ export async function renderController(): Promise<View> {
       await forgetController(scope);
       store.redraw();
     };
-    actions.appendChild(back);
+    status.append("This game has a layout of its own. ", back);
   }
+  const actions = document.createElement("div");
+  actions.className = "row-actions";
   const reset = document.createElement("button");
   reset.className = "small-btn";
   reset.textContent = view.saved ? "Reset all players" : "Save these players";
@@ -119,9 +646,31 @@ export async function renderController(): Promise<View> {
       note.textContent = typeof err === "string" ? err : "Couldn't set up the controllers.";
     }
   };
-  actions.appendChild(reset);
-  head.append(status, actions);
-  content.append(head, note);
+  actions.append(reset);
+  const checked = document.createElement("div");
+  checked.className = "pad-status";
+  checked.setAttribute("role", "status");
+  if ((store.get().games ?? []).some((game) => game.toy_menu)) actions.append(menuButtonCheck(checked));
+  head.append(choices, actions);
+  // The library still has the game's page open when this was opened from it.
+  if (game && store.get().selected === scope) {
+    const back = document.createElement("button");
+    back.className = "back";
+    back.innerHTML = `${icon("arrow-left")}Back to the game`;
+    back.onclick = () => store.setView("library");
+    content.append(back);
+  }
+  content.append(head, status, checked, note);
+  // Only with no controller to show: Steam and Omoio get along on most PCs.
+  if (view.connected.length === 0) {
+    const steam = document.createElement("div");
+    steam.className = "note plain";
+    content.append(steam);
+    void steamRunning().then(
+      (open) => (steam.textContent = open ? `Plugged in a controller that isn't shown? ${STEAM}` : ""),
+      () => {}
+    );
+  }
 
   const tabs = document.createElement("div");
   tabs.className = "player-tabs";
@@ -134,6 +683,7 @@ export async function renderController(): Promise<View> {
   // it, and the pad they have.
   const player = view.players[shownPlayer];
   const pad = player.pad;
+  const none = isNoPad(pad);
   const family = pad.family;
   const buttons: Record<string, string> = { ...player.buttons };
 
@@ -148,26 +698,68 @@ export async function renderController(): Promise<View> {
   picker.className = "select";
   picker.setAttribute("aria-label", `Pad for player ${shownPlayer + 1}`);
   for (const option of view.pads) {
+    if (isNoPad(option) || isKeyboard(option)) continue;
     const isIn = view.connected.some((c) => c.device === option.device);
     picker.add(new Option(isIn ? `${option.name} (plugged in)` : option.name, option.device));
   }
-  picker.value = pad.device;
+  picker.add(new Option(view.keyboard.pad.name, view.keyboard.pad.device));
+  picker.add(new Option(NO_PAD.name, NO_PAD.device));
+  picker.value = none ? NO_PAD.device : pad.device;
   picker.onchange = async () => {
-    const chosen = view.pads.find((p) => p.device === picker.value);
+    const chosen =
+      picker.value === NO_PAD.device
+        ? NO_PAD
+        : picker.value === view.keyboard.pad.device
+          ? view.keyboard.pad
+          : view.pads.find((p) => p.device === picker.value);
     if (!chosen) return;
+    // Between the keyboard and a pad, the buttons go with the device
+    // (core/pad_layout.rs, `give`).
     try {
       await saveController(scope, shownPlayer + 1, chosen, player.buttons);
-      note.textContent = "";
     } catch (err) {
-      note.textContent = typeof err === "string" ? err : "Couldn't save the controller settings.";
+      told = typeof err === "string" ? err : "Couldn't save the controller settings.";
     }
     store.redraw();
   };
   const state = document.createElement("span");
   state.className = "pad-board-state";
   state.innerHTML = `<span class="dot${player.connected ? " on" : ""}"></span>`;
-  state.append(player.connected ? "Plugged in" : "Waiting for this pad");
+  state.append(none ? "No controller" : player.connected ? "Plugged in" : "Waiting for this pad");
   boardHead.append(boardTitle, picker, state);
+
+  const how = document.createElement("div");
+  how.className = "note plain";
+  how.textContent =
+    "One layout works in every emulator. A pad plugged in that no player has takes the place of the first player whose pad is missing when you press Play. A player set to No controller keeps none. A virtual joystick such as vJoy only plays once you pick it. Changes take effect the next time a game starts. " +
+    TWO_PLAYERS;
+
+  if (isKeyboard(pad)) {
+    const layout = await keyboardLayout();
+    const { parts, how } = keyboardBoard(view, scope, player, layout, boardHead, content, said);
+    board.append(boardHead);
+    if (game?.console === "wii") {
+      board.append(
+        wiiMoves((cap, place) => (cap.textContent = keyNames(player.buttons[place] ?? "", layout).join(" or ") || "Nothing"))
+      );
+    }
+    board.append(...parts);
+    content.append(board, how);
+    restoreFocus(content);
+    return shown(content);
+  }
+  note.textContent = said ?? "";
+
+  // A player with no controller has no buttons to show or test, and the
+  // layout they had is kept for when they get a pad again.
+  if (none) {
+    const empty = document.createElement("div");
+    empty.className = "note plain";
+    empty.textContent = `Player ${shownPlayer + 1} has no controller, so games see no one there. Pick a pad above to give them one.`;
+    board.append(boardHead, empty);
+    content.append(board, how);
+    return shown(content);
+  }
 
   const save = async () => {
     try {
@@ -280,31 +872,31 @@ export async function renderController(): Promise<View> {
     first?.focus({ preventScroll: true });
   };
 
-  const callouts: Callout[] = SHOULDERS.map(([place, side]) => ({
+  const callouts: Callout[] = SHOULDERS.filter(([place]) => used(view, place)).map(([place, side]) => ({
     key: place,
     at: partOf(buttons[place]),
     side,
     rows: [target(place, "pad-place", consoleWords(view.consoles, place))],
   }));
   callouts.push(
-    { key: "face", at: "Face", side: "right", rows: FACE.map((place) => target(place, "pad-place", consoleWords(view.consoles, place))) },
-    { key: "middle", at: "Guide", side: "below", rows: MIDDLE.map((place) => target(place, "pad-place", consoleWords(view.consoles, place))) }
+    { key: "face", at: "Face", side: "right", rows: FACE.filter((place) => used(view, place)).map((place) => target(place, "pad-place", consoleWords(view.consoles, place))) },
+    { key: "middle", at: "Middle", side: "below", rows: MIDDLE.filter((place) => used(view, place)).map((place) => target(place, "pad-place", consoleWords(view.consoles, place))) }
   );
   for (const group of GROUPS) {
     const el = document.createElement("button");
     el.className = "pad-group";
     el.dataset.key = `group:${group.key}`;
-    if (group.key !== "Dpad") el.dataset.part = group.key;
+    el.dataset.part = group.key;
     el.innerHTML = `<span class="cap">${capFace(family, group.key === "Dpad" ? "Dpad" : buttons[group.key])}</span>`;
     const words = document.createElement("span");
     words.className = "pad-words";
     words.innerHTML = `<span class="pad-word"></span><span class="pad-console">Directions</span>`;
-    words.querySelector(".pad-word")!.textContent = group.title;
+    words.querySelector(".pad-word")!.textContent = groupTitle(view.consoles, group);
     el.append(words);
     el.onclick = () => openDirections(group.key);
     callouts.push({ key: group.key, at: group.key, side: group.side, rows: [el] });
   }
-  const { stage, art } = padStage(family, callouts);
+  const { stage, press } = padStage(family, callouts);
 
   const foot = document.createElement("div");
   foot.className = "pad-board-foot";
@@ -329,36 +921,28 @@ export async function renderController(): Promise<View> {
     box.dataset.group = group.key;
     const heading = document.createElement("div");
     heading.className = "sec-h";
-    heading.textContent = group.title;
+    heading.textContent = groupTitle(view.consoles, group);
     box.append(heading);
-    for (const place of group.places) {
+    for (const place of group.places.filter((each) => used(view, each))) {
       // A stick's press is a button of its own on some consoles, the Wii's 2
       // among them, so it says what it is on each.
       const pressed = place === "LS" || place === "RS";
-      const words = pressed ? consoleWords(view.consoles, place) : document.createElement("span");
+      const words = pressed ? pressWords(view, place) : document.createElement("span");
       words.className = "pad-words";
-      if (pressed) words.prepend(`${DIRECTION[place]} `);
-      else words.textContent = DIRECTION[place];
+      if (!pressed) words.textContent = DIRECTION[place];
       box.append(target(place, "pad-dir", words));
     }
     dirs.append(box);
   }
   paint();
 
-  board.append(boardHead, stage, foot, dirs);
+  board.append(boardHead);
+  if (game?.console === "wii") board.append(wiiMoves((cap, place) => (cap.innerHTML = capFace(family, buttons[place]))));
+  board.append(stage, foot, dirs);
   content.appendChild(board);
 
-  const how = document.createElement("div");
-  how.className = "note plain";
-  how.textContent =
-    "One layout works in every emulator. A pad plugged in that no player has takes the place of the first player whose pad is missing when you press Play. Changes take effect the next time a game starts.";
   content.appendChild(how);
-
-  if (refocus) {
-    const again = refocus;
-    refocus = null;
-    requestAnimationFrame(() => content.querySelector<HTMLElement>(`[data-key="${again}"]`)?.focus());
-  }
+  restoreFocus(content);
 
   // While this screen is up, the pad is read several times a second: what is
   // held lights on the drawing and on its label, and a label waiting for a
@@ -383,9 +967,7 @@ export async function renderController(): Promise<View> {
       }
       if (answer === null) return;
       const now = new Set(answer);
-      for (const el of art.querySelectorAll("[data-part]")) {
-        el.classList.toggle("down", [...now].some((input) => partOf(input) === el.getAttribute("data-part")));
-      }
+      press(now);
       for (const [place, entry] of targets) entry.el.classList.toggle("flash", now.has(buttons[place]));
       if (listening) {
         const pressed = [...now].find((input) => !held.has(input));
@@ -405,12 +987,6 @@ export async function renderController(): Promise<View> {
     }
   }, player.connected ? 60 : 500);
 
-  const subtitle =
-    view.connected.length === 0
-      ? "Nothing plugged in right now"
-      : view.connected.length === 1
-        ? "1 controller plugged in"
-        : `${view.connected.length} controllers plugged in`;
-  return { title: "Controller", subtitle, content };
+  return shown(content);
 }
 

@@ -7,21 +7,23 @@
 
 use serde::{Deserialize, Serialize};
 
-/// What RPCS3 writes in front of every line. Taken from its own logs.cpp
-/// rather than guessed, because the whole reading of a session rests on it.
-const FATAL: &str = "·F";
-const ERROR: &str = "·E";
+/// What RPCS3 writes in front of a warning. Taken from its own logs.cpp
+/// rather than guessed. Its fatals and errors are read in core/ending.rs.
 const WARNING: &str = "·W";
 
 /// How a session ended. Only `Crashed` claims a crash, and only on evidence:
-/// a fatal line or a bad exit. Closing a game is not a crash, and telling
-/// someone their game crashed when they closed it is worse than saying nothing.
+/// an exception exit code, the emulator's own crash mark, or Windows' report
+/// of the crash (`decide` in core/ending.rs). Closing a game is not a crash,
+/// and telling someone their game crashed when they closed it is worse than
+/// saying nothing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Ending {
     Stopped,
     Closed,
     Crashed,
+    /// The emulator said it couldn't start the game, and why.
+    Refused,
 }
 
 impl Ending {
@@ -30,6 +32,7 @@ impl Ending {
             Self::Stopped => "Stopped from Omoio",
             Self::Closed => "Closed normally",
             Self::Crashed => "Ended unexpectedly",
+            Self::Refused => "Didn't start",
         }
     }
 }
@@ -57,10 +60,28 @@ pub struct Session {
     pub seconds: u64,
     pub ending: Ending,
     pub machine: Machine,
-    /// The lines worth reading. A session runs to thousands of lines and a
-    /// handful matter.
+    /// The lines worth reading from the emulator's own log. A session runs
+    /// to thousands of lines and a handful matter.
     pub problems: Vec<String>,
     pub log_file: String,
+    /// Its time is in the totals (playtime.rs), or is no play time. Not set in
+    /// a session from before Omoio kept totals.
+    #[serde(default)]
+    pub counted: bool,
+    /// The emulator's exit code, when Omoio read one. Sessions kept before
+    /// Omoio read it have none.
+    #[serde(default)]
+    pub exit_code: Option<u32>,
+    /// Omoio's own notes about how it ended: the exit code in words and
+    /// what Windows logged about the emulator (`core::ending::notes`). They
+    /// are in the kept log too.
+    #[serde(default)]
+    pub notes: Vec<String>,
+    /// The line the Logs page shows for the session, in plain words
+    /// (`core::ending::summary`). Sessions kept before it was written have
+    /// none, and the page works theirs out as it always did.
+    #[serde(default)]
+    pub summary: Option<String>,
 }
 
 /// RPCS3's header is the first few lines, before any timestamped entry.
@@ -94,32 +115,6 @@ fn after_colon(line: &str) -> String {
         .unwrap_or_else(|| line.trim().to_string())
 }
 
-/// Fatals and errors, in order, deduplicated. RPCS3 repeats the same failure
-/// for every frame it happens on, and fifty copies of one line is not fifty
-/// problems.
-pub fn read_problems(log: &str, limit: usize) -> Vec<String> {
-    let mut seen = std::collections::HashSet::new();
-    let mut problems = Vec::new();
-    for line in log.lines() {
-        if !line.starts_with(FATAL) && !line.starts_with(ERROR) {
-            continue;
-        }
-        // The timestamp differs every time; compare on what was said.
-        let body = line.splitn(3, ' ').nth(2).unwrap_or(line).to_string();
-        if seen.insert(body.clone()) {
-            problems.push(line.trim().to_string());
-            if problems.len() >= limit {
-                break;
-            }
-        }
-    }
-    problems
-}
-
-pub fn has_fatal(log: &str) -> bool {
-    log.lines().any(|line| line.starts_with(FATAL))
-}
-
 pub fn count_warnings(log: &str) -> usize {
     log.lines().filter(|line| line.starts_with(WARNING)).count()
 }
@@ -134,8 +129,9 @@ pub fn count_warnings(log: &str) -> usize {
 ///
 /// `applied` is what the user has already changed for this game, as display
 /// paths and values. An assistant that cannot see those will keep suggesting
-/// settings that are already set.
-pub fn troubleshooting_prompt(session: &Session, applied: &[(String, String)]) -> String {
+/// settings that are already set. `scale` is the Resolution Scale the game runs
+/// at, which Omoio may have set for every game.
+pub fn troubleshooting_prompt(session: &Session, applied: &[(String, String)], scale: Option<&str>) -> String {
     let mut out = String::new();
 
     out.push_str(
@@ -146,10 +142,10 @@ pub fn troubleshooting_prompt(session: &Session, applied: &[(String, String)]) -
     out.push_str(
         "I use Omoio, a launcher that manages RPCS3 for me. Before you advise anything:\n\n\
          - I never see the RPCS3 interface. Omoio starts the emulator and shows the game inside its own window, so RPCS3 menu paths are no use to me.\n\
-         - Every setting RPCS3 has is available to me in Omoio, per game. I open the game and press Change settings. There is a Common tab for the usual ones and an Advanced tab holding all of them, with a search box.\n\
+         - Every setting RPCS3 has is available to me in Omoio, per game. I open the game and press Game settings. There is a Common tab for the usual ones and an Advanced tab holding all of them, with a search box.\n\
          - Advanced lists settings under RPCS3's own names and sections. Name a setting exactly as RPCS3 names it, like \"Video / Vulkan / Asynchronous Texture Streaming\", and I can paste that straight into the search box.\n\
-         - Anything I change applies to this game alone. Anything I leave alone stays at RPCS3's own default.\n\
-         - I do not edit configuration files by hand, and I cannot swap in a different RPCS3 build. Omoio manages the emulator.\n\
+         - Anything I change applies to this game alone. Anything I leave alone follows what Omoio and RPCS3 set for it.\n\
+         - I do not edit configuration files by hand. I can go back to an earlier RPCS3 in Settings, under Emulators, if I have updated it, but I can't choose any other build.\n\
          - The game, the firmware and any updates are already installed. Do not tell me where to obtain any of them, and do not suggest anything involving decryption keys or copy protection.\n\n",
     );
 
@@ -171,6 +167,7 @@ pub fn troubleshooting_prompt(session: &Session, applied: &[(String, String)]) -
             Ending::Crashed => "ended unexpectedly",
             Ending::Closed => "closed normally",
             Ending::Stopped => "was stopped by me from Omoio",
+            Ending::Refused => "never started: the emulator refused the game",
         },
         format_duration(session.seconds)
     ));
@@ -190,12 +187,14 @@ pub fn troubleshooting_prompt(session: &Session, applied: &[(String, String)]) -
 
     out.push_str("\n## Settings already changed for this game\n\n");
     if applied.is_empty() {
-        out.push_str("None. This game is running on RPCS3's own defaults throughout.\n");
+        out.push_str("I haven't changed any setting for this game.\n");
     } else {
         for (path, value) in applied {
             out.push_str(&format!("- {path} = {value}\n"));
         }
-        out.push_str("\nEverything else is at RPCS3's default.\n");
+    }
+    if let Some(scale) = scale {
+        out.push_str(&format!("\nIt runs at Video / Resolution Scale = {scale}.\n"));
     }
 
     if session.problems.is_empty() {
@@ -255,42 +254,6 @@ Qt version: Compiled against Qt 6.11.2\n\
     }
 
     #[test]
-    fn keeps_errors_and_fatals_and_leaves_the_noise() {
-        let log = "·! 0:00:01.0 SYS: starting\n\
-·W 0:00:02.0 sys_fs: a warning\n\
-·E 0:00:03.0 sys_fs: could not open thing\n\
-·T 0:00:04.0 trace noise\n\
-·F 0:00:05.0 RSX: it fell over\n";
-        let problems = read_problems(log, 20);
-        assert_eq!(problems.len(), 2);
-        assert!(problems[0].contains("could not open thing"));
-        assert!(problems[1].contains("it fell over"));
-    }
-
-    #[test]
-    fn one_failure_repeated_every_frame_is_still_one_problem() {
-        let log = "·E 0:00:01.0 RSX: same thing\n\
-·E 0:00:02.5 RSX: same thing\n\
-·E 0:00:09.9 RSX: same thing\n\
-·E 0:00:11.0 RSX: a different thing\n";
-        assert_eq!(read_problems(log, 20).len(), 2);
-    }
-
-    #[test]
-    fn stops_collecting_at_the_limit() {
-        let log: String = (0..50).map(|i| format!("·E 0:00:0{i}.0 problem {i}\n")).collect();
-        assert_eq!(read_problems(&log, 10).len(), 10);
-    }
-
-    #[test]
-    fn a_crash_is_only_claimed_when_something_fatal_was_logged() {
-        assert!(has_fatal("·! fine\n·F 0:00:01.0 RSX: it fell over\n"));
-        // A session full of errors that still ended cleanly is not a crash.
-        assert!(!has_fatal("·E 0:00:01.0 sys_fs: missing optional file\n·W 0:00:02.0 warning\n"));
-        assert!(!has_fatal(""));
-    }
-
-    #[test]
     fn counts_warnings_without_counting_anything_else() {
         assert_eq!(count_warnings("·W a\n·E b\n·W c\n·! d\n"), 2);
     }
@@ -307,9 +270,13 @@ Qt version: Compiled against Qt 6.11.2\n\
             machine: read_machine(HEADER),
             problems: vec!["·F 0:00:05.0 RSX: it fell over".into()],
             log_file: "logs/BCES00850-1.log".into(),
+            exit_code: None,
+            notes: Vec::new(),
+            summary: None,
+            counted: true,
         };
         let applied = [("Video / Renderer".to_string(), "OpenGL".to_string())];
-        let prompt = troubleshooting_prompt(&session, &applied);
+        let prompt = troubleshooting_prompt(&session, &applied, Some("150"));
 
         assert!(prompt.contains("LittleBigPlanet 2"));
         assert!(prompt.contains("BCES00850"));
@@ -321,6 +288,7 @@ Qt version: Compiled against Qt 6.11.2\n\
         // Whatever has already been tried has to be in there, or the advice
         // comes back telling us to set what is already set.
         assert!(prompt.contains("Video / Renderer = OpenGL"));
+        assert!(prompt.contains("Video / Resolution Scale = 150"));
     }
 
     /// The prompt is worth little if the reader does not know that RPCS3's own
@@ -337,14 +305,18 @@ Qt version: Compiled against Qt 6.11.2\n\
             machine: Machine::default(),
             problems: vec!["·F 0:00:05.0 RSX: it fell over".into()],
             log_file: "logs/x.log".into(),
+            exit_code: None,
+            notes: Vec::new(),
+            summary: None,
+            counted: true,
         };
-        let prompt = troubleshooting_prompt(&session, &[]);
+        let prompt = troubleshooting_prompt(&session, &[], None);
 
         assert!(prompt.contains("Omoio"));
         assert!(prompt.contains("never see the RPCS3 interface"));
         assert!(prompt.contains("Advanced"));
         assert!(prompt.contains("one thing at a time"));
-        assert!(prompt.contains("running on RPCS3's own defaults"));
+        assert!(prompt.contains("I haven't changed any setting for this game."));
         // The setup has to come before the evidence, or it reads as an
         // afterthought and gets skimmed past.
         assert!(prompt.find("How my setup works") < prompt.find("it fell over"));
@@ -362,8 +334,12 @@ Qt version: Compiled against Qt 6.11.2\n\
             machine: Machine::default(),
             problems: vec![],
             log_file: "logs/x.log".into(),
+            exit_code: None,
+            notes: Vec::new(),
+            summary: None,
+            counted: true,
         };
-        assert!(troubleshooting_prompt(&session, &[]).contains("logged no warnings or errors"));
+        assert!(troubleshooting_prompt(&session, &[], None).contains("logged no warnings or errors"));
     }
 
     #[test]

@@ -117,7 +117,7 @@ struct Files {
 }
 
 const SOURCE: &str = "the Dolphin community";
-const NOT_INSTALLED: &str = "Install Dolphin from the Emulators screen. Its patches and codes come with it.";
+const NOT_INSTALLED: &str = "Install Dolphin in Settings, under Emulators. Its patches and codes come with it.";
 const ON_BY_DOLPHIN: &str = "On unless you turn it off, as Dolphin has it for this game.";
 const GONE: &str = "That patch isn't in Dolphin's list for this game any more.";
 const UNREADABLE: &str = "Couldn't read Dolphin's settings for this game, so Omoio left them as they are. Try again in a moment.";
@@ -444,12 +444,23 @@ pub fn set(app: &AppHandle, title_id: &str, revision: Option<u16>, change: &Pack
     if text == files.user[files.own] {
         return Ok(());
     }
+    save_own_file(app, id, &text)
+}
+
+/// The user's file for the game's whole id, which this and the game's
+/// settings (game_config.rs) both change. Empty when there is none.
+pub(super) fn own_file(app: &AppHandle, id: &str) -> Result<String, String> {
+    ini::read(&user_dir(app)?.join(format!("{id}.ini"))).map_err(|_| UNREADABLE.to_string())
+}
+
+/// Writes that file, or takes it away once nothing is left in it.
+pub(super) fn save_own_file(app: &AppHandle, id: &str, text: &str) -> Result<(), String> {
     let failed = |_: std::io::Error| "Couldn't save that in Dolphin's settings for this game.".to_string();
     let path = user_dir(app)?.join(format!("{id}.ini"));
     if text.trim().is_empty() {
         return if path.exists() { std::fs::remove_file(&path).map_err(failed) } else { Ok(()) };
     }
-    ini::write(&path, &text).map_err(failed)
+    ini::write(&path, text).map_err(failed)
 }
 
 #[cfg(test)]

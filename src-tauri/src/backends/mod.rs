@@ -4,19 +4,30 @@
 //! launch and cover art go through here, so adding an emulator means adding an
 //! implementation and a line in `all`, not touching the library or a screen.
 
+pub mod azahar;
 pub mod cemu;
 pub mod dolphin;
+pub mod friend;
+pub mod portal_ipc;
+pub mod processes;
 #[cfg(windows)]
 pub mod qt;
 pub mod rpcs3;
 
 use crate::core::community::{MadeFigures, PackChange, Packs};
 use crate::core::console::{Console, Features};
+use crate::core::coop::turns::Way;
+use crate::core::dimensions::PadLight;
 use crate::core::game_settings::{Chosen, GameSettings};
 use crate::core::import_warning::Imported;
 use crate::core::library::Game;
 use crate::core::figures::Character;
 use crate::core::pad_layout::{Pad, Player};
+use crate::core::picture::{Picture, Screen};
+use crate::core::toys::{Toy, ToyFigure};
+use crate::core::trophies::Trophies;
+use crate::prepared_graphics::Prepared;
+use crate::process_watch::Launched;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 use std::time::Duration;
@@ -25,6 +36,57 @@ use tauri::AppHandle;
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 #[cfg(windows)]
 use windows::Win32::System::Threading::{OpenProcess, WaitForSingleObject, PROCESS_SYNCHRONIZE};
+
+/// A file an install needs only while it runs, deleted however it ends, so a
+/// failed one doesn't go on filling the drive. Made before the file is
+/// opened, so the file is closed again by then.
+pub struct Temporary(pub PathBuf);
+
+impl Drop for Temporary {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.0);
+    }
+}
+
+/// What an install says when a file of the emulator's couldn't be written.
+/// Windows' own words go to Omoio's log.
+pub fn not_written(emulator: &str, why: &std::io::Error) -> String {
+    crate::omoio_log::line(&format!("{emulator}: couldn't write its files: {why}"));
+    if why.kind() == std::io::ErrorKind::StorageFull {
+        "The drive Omoio is on is full. Free some room and try again.".to_string()
+    } else {
+        "Couldn't write the files. Another program, such as a virus scanner, may be in the way. Try again.".to_string()
+    }
+}
+
+/// The same for unpacking, which can also find the archive damaged. Only
+/// Windows gives an error a number: the zip and 7z readers' own have none.
+pub fn not_unpacked(emulator: &str, why: &std::io::Error) -> String {
+    if why.raw_os_error().is_some() {
+        return not_written(emulator, why);
+    }
+    crate::omoio_log::line(&format!("{emulator}: couldn't unpack the download: {why}"));
+    format!("The {emulator} download is damaged. Try again.")
+}
+
+/// The same for a .7z, whose reader wraps what Windows said.
+pub fn not_unpacked_7z(emulator: &str, why: sevenz_rust2::Error) -> String {
+    match why {
+        sevenz_rust2::Error::Io(why, _) | sevenz_rust2::Error::FileOpen(why, _) => not_unpacked(emulator, &why),
+        other => not_unpacked(emulator, &std::io::Error::other(other.to_string())),
+    }
+}
+
+/// What a console says that a friend can't play along on.
+pub const NO_FRIENDS_YET: &str = "Playing with a friend doesn't work on this console yet.";
+
+/// The place in a game a friend plays in.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize)]
+pub struct Seat {
+    /// The controller it has, as the host has it set up, in words for the
+    /// host: "Player 2 has a Wii U Pro Controller."
+    pub plays_with: String,
+}
 
 pub trait EmulatorBackend: Sync {
     fn console(&self) -> Console;
@@ -38,6 +100,22 @@ pub trait EmulatorBackend: Sync {
     /// `refresh_catalogue`; `'static` because it borrows nothing.
     fn newest_version(&self) -> futures_util::future::BoxFuture<'static, Result<String, String>>;
 
+    /// Whether the player chose the release installed over the one Omoio
+    /// would update to, so no update replaces it.
+    fn stays_as_it_is(&self, _app: &AppHandle) -> bool {
+        false
+    }
+
+    /// Whether the emulator's own release is installed where Omoio has a
+    /// build of its own to put there instead.
+    fn on_official(&self, _app: &AppHandle) -> bool {
+        false
+    }
+
+    /// Whether Omoio's own copy of the emulator is running, in a game or
+    /// opened by itself, as Dolphin is for RetroAchievements.
+    fn is_running(&self, app: &AppHandle) -> bool;
+
     fn features(&self) -> Features;
 
     /// Whether this looks like one of this console's dumps. It must not
@@ -47,11 +125,33 @@ pub trait EmulatorBackend: Sync {
 
     fn identify(&self, path: &Path) -> Result<Game, String>;
 
+    /// Whether the emulator runs on Microsoft's Visual C++ runtime, which
+    /// takes administrator rights to put in.
+    fn needs_vc_runtime(&self) -> bool {
+        true
+    }
+
     /// Whether a file, by its name alone, is a whole game of this console's
     /// that a scan of a drive should take, such as a Wii U .wua. A scan meets
     /// thousands of files, so this must not open them.
     fn is_game_file(&self, _name: &str) -> bool {
         false
+    }
+
+    /// The id Omoio gave this game up to 0.4.0, where that was another one.
+    /// A game in the library keeps the id it came in with.
+    fn older_id(&self, _game: &Game) -> Option<String> {
+        None
+    }
+
+    /// Whether this very folder is one of this console's games, unpacked, and
+    /// not a folder one lies in. A scan asks it of every folder it meets.
+    fn is_game_folder(&self, folder: &Path) -> bool;
+
+    /// Whether `found`, which the player picked, is the library's game `had`,
+    /// to play from its new place.
+    fn is_same_game(&self, had: &Game, found: &Game) -> bool {
+        had.title_id == found.title_id
     }
 
     /// Which of this console's games an archive holds, from the one small
@@ -60,6 +160,19 @@ pub trait EmulatorBackend: Sync {
     /// out would mean unpacking much of the archive.
     fn identify_packed(&self, _names: &[String], _read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Imported> {
         None
+    }
+
+    /// The id of the one game of this console's an archive holds, or why it
+    /// can't be taken, from the start of its one large file. `read` gives
+    /// that much of a file by its name in `names`, or `None` when it can't be
+    /// had without unpacking. `None` when the archive has to be unpacked to
+    /// tell.
+    fn packed_start(
+        &self,
+        _names: &[String],
+        _read: &dyn Fn(&str, usize) -> Option<Vec<u8>>,
+    ) -> Result<Option<String>, String> {
+        Ok(None)
     }
 
     /// Why a dump with these file names cannot be taken, when it is one of
@@ -76,6 +189,21 @@ pub trait EmulatorBackend: Sync {
     /// webview can't show and is turned into a PNG first, as a Wii U game's
     /// is.
     fn icon(&self, app: &AppHandle, game: &Game) -> Option<Vec<u8>>;
+
+    /// Why the game most likely won't start from the files it has now, worded
+    /// for the person about to play. Asked at every Play, so it looks at names
+    /// and lengths and never goes through the dump. `None` when nothing is
+    /// known to be missing, and for a file that can't be read just now.
+    fn missing_file(&self, _game: &Game) -> Option<String> {
+        None
+    }
+
+    /// The graphics it prepared for `game`, which it makes again when they
+    /// are gone. Never what it takes minutes to make again, what every game
+    /// shares, or a save.
+    fn prepared_graphics(&self, _app: &AppHandle, _game: &Game) -> Prepared {
+        Prepared::default()
+    }
 
     /// Gets anything the emulator needs ready before `game` starts, apart
     /// from the controller layout, which `write_layout` hands over. An error
@@ -103,14 +231,15 @@ pub trait EmulatorBackend: Sync {
     }
 
     /// Every character the emulator's own figure maker can make.
-    fn portal_characters(&self, _pid: u32) -> Result<Vec<Character>, String> {
+    fn portal_characters(&self, _pid: u32, _game: Option<crate::core::figures::Game>) -> Result<Listed<Character>, String> {
         Err(NO_PORTAL.to_string())
     }
 
     /// Whether the emulator's figure maker lists its characters with their
     /// numbers, for `portal_characters` to read. One that makes a figure
-    /// from any numbers but names them alone is offered the characters Omoio
-    /// read from the other emulators' makers instead.
+    /// from any numbers but names them alone gives `portal_characters` only
+    /// the figures Omoio could learn from it, and is offered the characters
+    /// Omoio read from the other emulators' makers beside them.
     fn lists_characters(&self) -> bool {
         true
     }
@@ -122,9 +251,75 @@ pub trait EmulatorBackend: Sync {
         Err(NO_PORTAL.to_string())
     }
 
+    /// Whether a figure can go on and come off with none of the emulator's
+    /// windows, so it may happen while the game is played (runs.rs).
+    fn portal_is_quiet(&self, _pid: u32) -> bool {
+        false
+    }
+
+    /// Makes a figure of `character` into `file` without putting it on the
+    /// portal. `false` for an emulator that can't, whose figures are made by
+    /// `portal_create` alone.
+    fn portal_make(&self, _pid: u32, _character: &Character, _file: &Path) -> Result<bool, String> {
+        Ok(false)
+    }
+
     /// Gets the emulator's own portal window open as the portal menu opens,
     /// before the game is hushed. An emulator that needs nothing leaves this.
     fn ready_portal(&self, _pid: u32) {}
+
+    /// What each place of the running game's toy holds, the name the
+    /// emulator shows, in place order, empty where nothing is: nine for
+    /// Disney Infinity's base, seven for LEGO Dimensions' Toy Pad. `toy` is
+    /// never Skylanders, whose portal has `portal_figures`.
+    fn toy_places(&self, _pid: u32, _toy: Toy) -> Result<Vec<String>, String> {
+        Err(NO_TOY.to_string())
+    }
+
+    /// Puts the figure in `figure` in `place` of the toy, counted from 0,
+    /// and returns what the places hold afterwards.
+    fn toy_load(&self, _pid: u32, _toy: Toy, _place: usize, _figure: &Path) -> Result<Vec<String>, String> {
+        Err(NO_TOY.to_string())
+    }
+
+    /// Takes the figure in `place` off the toy, and returns what is left.
+    fn toy_remove(&self, _pid: u32, _toy: Toy, _place: usize) -> Result<Vec<String>, String> {
+        Err(NO_TOY.to_string())
+    }
+
+    /// Every figure the emulator's own figure maker makes for the toy, with
+    /// its number and, for Disney Infinity, its series. For the Toy Pad, the
+    /// vehicles and gadgets too, which name a tag the game wrote one to; the
+    /// menu makes none of them.
+    fn toy_list(&self, _app: &AppHandle, _pid: u32, _toy: Toy) -> Result<Listed<ToyFigure>, String> {
+        Err(NO_TOY.to_string())
+    }
+
+    /// Has the emulator's figure maker make `figure` into `file` and put it
+    /// in `place` of the toy. Returns what the places hold afterwards.
+    fn toy_create(&self, _pid: u32, _toy: Toy, _place: usize, _figure: &ToyFigure, _file: &Path) -> Result<Vec<String>, String> {
+        Err(NO_TOY.to_string())
+    }
+
+    /// Gets the emulator's own window for the toy open as the toy's menu
+    /// opens, out of sight, as `ready_portal` does for the portal. An
+    /// emulator that needs nothing leaves this.
+    fn ready_toy(&self, _pid: u32, _toy: Toy) {}
+
+    /// Moves the figure in `from` of the running game's Toy Pad to `to`,
+    /// both counted from 0, as a player lifts a figure and puts it down on
+    /// another place, and returns what the places hold afterwards. `to` is
+    /// empty, or is `from` itself to lift the figure and put it back.
+    fn toypad_move(&self, _pid: u32, _from: usize, _to: usize) -> Result<Vec<String>, String> {
+        Err(NO_TOYPAD.to_string())
+    }
+
+    /// The light the game last asked of each of the Toy Pad's three pads,
+    /// centre, left and right. `None` where the emulator can't say. Asked
+    /// over and over while the menu is open, so it opens no window.
+    fn toypad_lights(&self, _pid: u32) -> Option<[PadLight; 3]> {
+        None
+    }
 
     /// Whether the game titled `title` takes the figures this emulator's
     /// figure maker makes for it, and the pack that lets it when it checks
@@ -169,9 +364,22 @@ pub trait EmulatorBackend: Sync {
     /// screen. A place the emulator cannot use is left out.
     fn button_names(&self) -> &'static [(&'static str, &'static str)];
 
+    /// `button_names` in one game, for an emulator that plays some games
+    /// with another controller. An empty `title_id` is every game.
+    fn game_button_names(&self, _app: &AppHandle, _title_id: &str) -> Vec<(&'static str, &'static str)> {
+        self.button_names().to_vec()
+    }
+
     /// Writes the players' layout into the emulator's own files. An empty
     /// `title_id` is the layout for every game.
     fn write_layout(&self, app: &AppHandle, title_id: &str, players: &[Player]) -> Result<(), String>;
+
+    /// `write_layout` as the game `title_id` is about to start, with `scope`
+    /// the id of its own layout, or empty when it is on the one for every
+    /// game.
+    fn write_layout_to_start(&self, app: &AppHandle, _title_id: &str, scope: &str, players: &[Player]) -> Result<(), String> {
+        self.write_layout(app, scope, players)
+    }
 
     /// Why player 1 would have no pad in the emulator if a game started with
     /// these `players`, with `connected` the pads plugged in, worded for the
@@ -219,8 +427,10 @@ pub trait EmulatorBackend: Sync {
         graphics_memory: u64,
     ) -> Result<Option<u32>, String>;
 
-    /// Starts the game and returns the emulator's process id.
-    fn launch(&self, app: &AppHandle, game: &Game) -> Result<u32, String>;
+    /// Starts the game and returns the emulator's process: its id, and a
+    /// handle to it opened while the spawned child still held its own
+    /// (`Launched::from_child`), so the session reads how it ended.
+    fn launch(&self, app: &AppHandle, game: &Game) -> Result<Launched, String>;
 
     /// Whether a game is stopped by asking the emulator to close the way its
     /// own Stop does (`ask_to_close`), rather than by ending its process at
@@ -238,6 +448,13 @@ pub trait EmulatorBackend: Sync {
 
     /// The installed version, or `None` when it is not installed.
     fn detect_version(&self, app: &AppHandle) -> Option<String>;
+
+    /// What a friend's place in this game plays with, as the host has it set
+    /// up, or why no friend can play along in it. Refused unless an emulator
+    /// says it is ready for what comes from another PC.
+    fn takes_a_friend(&self, _app: &AppHandle, _game: &Game, _way: Way) -> Result<Seat, String> {
+        Err(NO_FRIENDS_YET.to_string())
+    }
 
     /// Where the emulator writes the log of the session that just ran.
     fn log_file(&self, app: &AppHandle) -> Option<PathBuf>;
@@ -260,11 +477,74 @@ pub trait EmulatorBackend: Sync {
     /// game.
     fn tidy_window(&self, _pid: u32, _game: isize) {}
 
+    /// Called once the game's window has been gone for a while with no other
+    /// in its place, so the game is over, for an emulator that would carry on
+    /// out of sight after it. Says whether it was asked to close.
+    fn close_after_game(&self, _pid: u32) -> bool {
+        false
+    }
+
+    /// What to say while the emulator prepares a game it has never drawn
+    /// anything of, when that takes minutes. `None` once it has drawn, so it
+    /// is asked again to know when to stop saying it.
+    fn first_start(&self, _app: &AppHandle, _title_id: &str) -> Option<String> {
+        None
+    }
+
+    /// Why the emulator won't start the game it was started with `since`,
+    /// worded for the person playing, when it has said so somewhere Omoio can
+    /// read and will never open the game's window. Asked while waiting for
+    /// that window.
+    fn refused_start(&self, _app: &AppHandle, _since: std::time::SystemTime) -> Option<String> {
+        None
+    }
+
+    /// The name a game's own image gives it, for one imported under a name
+    /// that doesn't say which game it is, before Omoio read that from the
+    /// image: a Wii U disc's product code. Asked as the game starts. `None`
+    /// keeps the name it has.
+    fn title_from_image(&self, _game: &Game) -> Option<String> {
+        None
+    }
+
+    /// Has the emulator hold the mouse in `game`'s window itself, for one
+    /// whose mouse aiming needs more than the cursor kept inside the window
+    /// (cursor.rs), and says whether that was done or isn't needed. Called
+    /// with the game's window in front, until it says yes, once each time the
+    /// window has been shown.
+    fn hold_mouse(&self, _game: isize) -> bool {
+        true
+    }
+
+    /// Lines about what Omoio did in the emulator while the game started as
+    /// `pid` ran, added to the log kept of it once it has ended.
+    fn session_notes(&self, _pid: u32) -> Vec<String> {
+        Vec::new()
+    }
+
     /// Stops the running game hearing the pad while one of Omoio's menus is
     /// over it, or lets it hear again. An emulator that needs nothing done,
     /// or can't be told, leaves this alone.
     fn hush(&self, _pid: u32, _hushed: bool) -> Result<(), String> {
         Ok(())
+    }
+
+    /// How large it draws this game, and the sizes to choose from on this
+    /// screen. `None` where there is no choice to make.
+    fn picture(&self, _app: &AppHandle, _game: &Game, _screen: &Screen) -> Option<Picture> {
+        None
+    }
+
+    /// Draws a game at one of the sizes `picture` offers, by its value,
+    /// where the picture isn't one of the game's settings.
+    fn set_picture(&self, _app: &AppHandle, _game: &Game, _value: &str) -> Result<(), String> {
+        Err("This emulator's picture is one of the game's settings.".to_string())
+    }
+
+    /// Switches the pack for 60 frames a second on or off, where
+    /// `game_settings` offers one.
+    fn set_smooth(&self, _app: &AppHandle, _game: &Game, _on: bool) -> Result<(), String> {
+        Err("This game has no pack for 60 frames a second.".to_string())
     }
 
     /// The emulator's own settings for one game, for the settings sheet.
@@ -287,6 +567,12 @@ pub trait EmulatorBackend: Sync {
         Vec::new()
     }
 
+    /// Whether Omoio knows where this game would save, so one that has saved
+    /// is never told it hasn't.
+    fn knows_saves_of(&self, _game: &Game) -> bool {
+        true
+    }
+
     /// The folder a backup's part kept under `kept_as` goes back into.
     /// Asked even when the game has nothing there now, so a backup can be
     /// put back after the emulator's storage was cleared. `None` for a name
@@ -295,12 +581,39 @@ pub trait EmulatorBackend: Sync {
         None
     }
 
+    /// The id this game's saves are filed under, the same on every PC, which
+    /// a copy taken out of Omoio is marked with. `None` while the emulator
+    /// hasn't told it yet.
+    fn save_id(&self, _app: &AppHandle, game: &Game) -> Option<String> {
+        Some(game.title_id.clone())
+    }
+
+    /// Whether `save`, in the part `kept_as` of a copy brought into Omoio,
+    /// can be one of this game's. An emulator that keeps every game's saves
+    /// in one folder tells by the save itself, so no copy ever writes over
+    /// another game's.
+    fn is_save_of(&self, _game: &Game, _kept_as: &str, _save: &Path) -> bool {
+        true
+    }
+
     /// Whether `saved`, one of the game's saves in the emulator's storage
     /// now, is the save `kept`, from a backup, under another name, so that
     /// putting the backup back takes it out. A save of the same name is
     /// always replaced; most emulators know a save by its name alone.
     fn is_same_save(&self, _kept: &Path, _saved: &Path) -> bool {
         false
+    }
+
+    /// The game's trophies and which are unlocked. None at all for an
+    /// emulator whose games have none.
+    fn trophies(&self, _app: &AppHandle, _game: &Game) -> Trophies {
+        Trophies::default()
+    }
+
+    /// The picture of one trophy, as the bytes of a PNG file, by its set's
+    /// id and its own.
+    fn trophy_picture(&self, _app: &AppHandle, _game: &Game, _set: &str, _trophy: u32) -> Option<Vec<u8>> {
+        None
     }
 
     /// Every title this console's compatibility list knows, or `None` until
@@ -326,6 +639,15 @@ pub trait EmulatorBackend: Sync {
     /// for one.
     fn catalogue_source(&self) -> Option<(&'static str, &'static str)> {
         None
+    }
+
+    /// The version of the game the emulator runs, which its fixes, its
+    /// community packs and the Updates page are matched against. An emulator
+    /// that keeps updates of its own where Omoio can read them says what it
+    /// will run; for any other it is the update Omoio installed, or else the
+    /// dump's own version.
+    fn running_version(&self, _app: &AppHandle, game: &Game) -> Option<String> {
+        game.running_version().map(str::to_string)
     }
 
     /// Switches on the known fixes for this game that have not been applied
@@ -358,6 +680,57 @@ pub trait EmulatorBackend: Sync {
     }
 }
 
+/// A figure maker's list as read, and whether the read reached both ends
+/// of it (qt.rs, `step_through`). A maker read some other way is whole once
+/// read.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Listed<T> {
+    pub items: Vec<T>,
+    pub whole: bool,
+}
+
+impl<T> Listed<T> {
+    pub fn whole(items: Vec<T>) -> Self {
+        Self { items, whole: true }
+    }
+}
+
+/// What a menu offers of a maker's list, and what it keeps of it for next
+/// time, if that changed. `kept` is the list kept before, with the version
+/// of the emulator it came from. A whole list kept for this `version` is
+/// offered without asking the emulator. Otherwise the list is read: a whole
+/// read is offered and kept. A read cut short is offered joined with what
+/// was kept, which names the same figures if maybe not the newest, and kept
+/// as not whole, so the next time the menu opens reads it again. A read
+/// that fails leaves the kept list to offer: Cemu's maker took a minute to
+/// show while a game ran (28 October 2026), and the menu showed none.
+pub fn kept_or_read<T: Clone>(
+    kept: Option<(String, Listed<T>)>,
+    version: &str,
+    read: impl FnOnce() -> Result<Listed<T>, String>,
+    same: impl Fn(&T, &T) -> bool,
+) -> (Result<Vec<T>, String>, Option<Listed<T>>) {
+    let kept = kept.filter(|(_, kept)| !kept.items.is_empty());
+    if let Some((from, kept)) = &kept {
+        if from == version && kept.whole {
+            return (Ok(kept.items.clone()), None);
+        }
+    }
+    match read() {
+        Ok(read) if read.whole => (Ok(read.items.clone()), Some(read)),
+        Ok(read) => {
+            let mut items = read.items;
+            for item in kept.into_iter().flat_map(|(_, kept)| kept.items) {
+                if !items.iter().any(|known| same(known, &item)) {
+                    items.push(item);
+                }
+            }
+            (Ok(items.clone()), Some(Listed { items, whole: false }))
+        }
+        Err(why) => (kept.map(|(_, kept)| kept.items).ok_or(why), None),
+    }
+}
+
 /// One folder in an emulator's storage that holds a game's saves.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SaveFolder {
@@ -370,7 +743,31 @@ pub struct SaveFolder {
     pub saves: Vec<PathBuf>,
 }
 
+/// Whether a file is there with something in it. `None` when Windows won't
+/// say, as for one the player may not read.
+pub(crate) fn holds_bytes(file: &Path) -> Option<bool> {
+    match std::fs::metadata(file) {
+        Ok(held) => Some(held.len() > 0),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Some(false),
+        Err(_) => None,
+    }
+}
+
+/// What a game that is one file is told when that file has nothing in it.
+pub(crate) fn empty_image(file: &Path) -> Option<String> {
+    (file.is_file() && holds_bytes(file) == Some(false))
+        .then(|| "This game's file is empty. Copy it from your dump again.".to_string())
+}
+
+/// What a game whose own program is gone is told. It may start all the same:
+/// an update can bring a program of its own.
+pub(crate) fn no_program(name: &str) -> String {
+    format!("This game's {name} is missing or empty, so it most likely won't start. Copy the game from your dump again.")
+}
+
 const NO_PORTAL: &str = "Omoio can't reach this emulator's portal yet.";
+const NO_TOY: &str = "Omoio can't reach this emulator's base yet.";
+const NO_TOYPAD: &str = "Omoio can't reach this emulator's Toy Pad yet.";
 const NO_PACKS: &str = "There are no community packs for this emulator.";
 const NO_LIST: &str = "There is no compatibility list for this emulator.";
 
@@ -378,7 +775,8 @@ const NO_LIST: &str = "There is no compatibility list for this emulator.";
 /// and is listed once for each, so every list kept per console (the
 /// catalogue, the Controller screen's names, the layouts) has it in both.
 pub fn all() -> &'static [&'static dyn EmulatorBackend] {
-    static ALL: [&dyn EmulatorBackend; 4] = [&rpcs3::Rpcs3, &cemu::Cemu, &dolphin::WII, &dolphin::GAMECUBE];
+    static ALL: [&dyn EmulatorBackend; 5] =
+        [&rpcs3::Rpcs3, &cemu::Cemu, &dolphin::WII, &dolphin::GAMECUBE, &azahar::Azahar];
     &ALL
 }
 
@@ -463,11 +861,164 @@ impl Process {
 }
 
 /// Works out which console a dump is for and reads it with that emulator.
+/// When none takes it, says what Omoio saw where it can be sure (players got
+/// only "doesn't look like a game" with no idea why, October 2026).
 pub fn identify(path: &Path) -> Result<Game, String> {
+    let path = &unwrapped(path);
+    if several_consoles(path) {
+        return Err(SEVERAL_GAMES.to_string());
+    }
     match all().iter().find(|backend| backend.recognises(path)) {
         Some(backend) => backend.identify(path),
-        None => Err(unknown_dump(all().iter().map(|backend| backend.console().short()))),
+        None if games_inside(path) > 1 => Err(SEVERAL_GAMES.to_string()),
+        // Players picked a folder inside a PS3 game and got only "doesn't
+        // look like a game" (Discord, December 2026).
+        None if path.is_dir()
+            && path.file_name().is_some_and(|name| name.eq_ignore_ascii_case("USRDIR"))
+            && path.parent().and_then(Path::file_name).is_some_and(|name| name.eq_ignore_ascii_case("PS3_GAME")) =>
+        {
+            Err(INSIDE_A_PS3_GAME.to_string())
+        }
+        None => Err(seen(path).unwrap_or_else(|| unknown_dump(all().iter().map(|backend| backend.console().short())))),
     }
+}
+
+/// The game's folder inside folders that each hold one folder and no game, as
+/// an archive made of a folder that was already packed once unpacks to. The
+/// folder itself when that leads to no game.
+fn unwrapped(path: &Path) -> std::path::PathBuf {
+    let mut at = path.to_path_buf();
+    while !all().iter().any(|backend| backend.recognises(&at)) {
+        let mut folders =
+            std::fs::read_dir(&at).into_iter().flatten().flatten().map(|entry| entry.path()).filter(|inside| inside.is_dir());
+        match (folders.next(), folders.next()) {
+            (Some(only), None) => at = only,
+            _ => return path.to_path_buf(),
+        }
+    }
+    at
+}
+
+pub fn older_id(game: &Game) -> Option<String> {
+    for_console(game.console)?.older_id(game)
+}
+
+/// Gives a game being imported, or found again, the id it has in the library
+/// already, when it is there under its older one
+/// (`EmulatorBackend::older_id`), so everything kept for it stays its own.
+/// The older id may be another game's, so `EmulatorBackend::is_same_game`
+/// says whether it is this one, moved or not.
+pub fn keep_known_id(game: &mut Game, library: &[Game]) {
+    let (Some(older), Some(backend)) = (older_id(game), for_console(game.console)) else {
+        return;
+    };
+    if library.iter().any(|had| had.title_id == game.title_id) {
+        return;
+    }
+    if library.iter().any(|had| had.title_id == older && had.console == game.console && backend.is_same_game(had, game)) {
+        game.title_id = older;
+    }
+}
+
+const INSIDE_A_PS3_GAME: &str =
+    "This is the USRDIR folder inside a PS3 game. Import the folder that holds PS3_GAME.";
+
+/// What an archive Omoio doesn't open is told.
+pub const OTHER_ARCHIVE: &str = "Omoio opens .zip and .7z only. Unpack it first.";
+
+/// What a file no emulator takes is, when its own bytes or its name make it
+/// certain (core/picked.rs): an archive Omoio doesn't open, or a game for a
+/// console Omoio doesn't run. A folder's own files are looked at the same
+/// way. `None` when nothing is certain.
+fn seen(path: &Path) -> Option<String> {
+    let folder = path.is_dir();
+    let files: Vec<std::path::PathBuf> = if folder {
+        std::fs::read_dir(path).ok()?.flatten().map(|entry| entry.path()).filter(|file| file.is_file()).collect()
+    } else {
+        vec![path.to_path_buf()]
+    };
+    let takes = consoles(all().iter().map(|backend| backend.console().short()));
+    files.iter().find_map(|file| {
+        let name = file.file_name()?.to_string_lossy().into_owned();
+        let extension = file.extension().map(|extension| extension.to_string_lossy().to_ascii_lowercase()).unwrap_or_default();
+        // A key or licence file is never opened: Omoio reads no key. A disc
+        // image's own key picked or dropped alone is told what it is for.
+        if KEY_FILES.contains(&extension.as_str()) {
+            return (!folder && matches!(extension.as_str(), "dkey" | "key")).then(|| KEY_FILE.to_string());
+        }
+        let head = first_bytes(file, crate::core::picked::HEAD)?;
+        if crate::core::picked::other_archive(&name, &head) {
+            return Some(if folder {
+                format!("This folder holds an archive Omoio can't open. {OTHER_ARCHIVE}")
+            } else {
+                OTHER_ARCHIVE.to_string()
+            });
+        }
+        if extension == "iso" && crate::core::ps3_image::has_ps3_files(&mut std::fs::File::open(file).ok()?) {
+            return Some(NO_DISC_HEADER.to_string());
+        }
+        let console = crate::core::picked::other_console(&name, &head).or_else(|| {
+            if extension != "iso" {
+                return None;
+            }
+            crate::core::picked::console_in_image(&mut std::fs::File::open(file).ok()?)
+        })?;
+        let what = if folder { "This folder holds" } else { "This is" };
+        Some(format!("{what} a game for the {console}. Omoio plays {takes} games."))
+    })
+}
+
+/// Files that hold a key or a licence, which Omoio never opens.
+const KEY_FILES: [&str; 5] = ["dkey", "key", "rap", "ird", "edat"];
+
+const KEY_FILE: &str = "This is a disc image's key file, not a game. Keep it beside its image, named like it, \
+                        and import the image.";
+
+/// A PS3 disc image with the game's files and no PS3 disc header, as an ISO
+/// a PC tool makes of the game's folder has: RPCS3 starts a PS3 image only
+/// with that header (core/ps3_image.rs).
+const NO_DISC_HEADER: &str = "This PS3 disc image is missing the disc header RPCS3 needs, so RPCS3 can't start \
+                              it. Import the game's folder instead.";
+
+/// Up to `count` bytes from the start of a file.
+pub(crate) fn first_bytes(file: &Path, count: usize) -> Option<Vec<u8>> {
+    use std::io::Read;
+    let mut bytes = Vec::with_capacity(count);
+    std::fs::File::open(file).ok()?.take(count as u64).read_to_end(&mut bytes).ok()?;
+    Some(bytes)
+}
+
+/// What a folder of several games is told, for it to be imported game by game.
+/// An update's or add-on's folder counts too, as its emulator takes it far
+/// enough to refuse it, so a game beside its update is named as well.
+pub const SEVERAL_GAMES: &str = "This folder holds more than one game, or a game with its update or add-ons. \
+                                 Import the game's own folder, or use Scan a folder for games.";
+
+/// How many games a folder holds at its top, each a folder or a file some
+/// emulator takes, as a drive's folder of games does. A file isn't a folder
+/// of games.
+pub fn games_inside(folder: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .map(|entry| entry.path())
+        .filter(|inside| all().iter().any(|backend| backend.recognises(inside)))
+        .count()
+}
+
+/// Whether a folder holds games for more than one console at its top. Each
+/// emulator counts only its own, so the one with a single game there would
+/// otherwise be taken and the others left without a word. A 3DS file Azahar
+/// can't play isn't a game beside another.
+fn several_consoles(folder: &Path) -> bool {
+    let mut consoles = std::fs::read_dir(folder).into_iter().flatten().flatten().filter_map(|entry| {
+        let inside = entry.path();
+        let console = all().iter().find(|backend| backend.recognises(&inside))?.console();
+        (console != Console::N3ds || azahar::plays(&inside)).then_some(console)
+    });
+    consoles.next().is_some_and(|first| consoles.any(|other| other != first))
 }
 
 /// Whether any emulator takes this one file as a whole game.
@@ -475,10 +1026,29 @@ pub fn is_game_file(name: &str) -> bool {
     all().iter().any(|backend| backend.is_game_file(name))
 }
 
+/// Whether any emulator takes this very folder as a game.
+pub fn is_game_folder(folder: &Path) -> bool {
+    all().iter().any(|backend| backend.is_game_folder(folder))
+}
+
 /// Which game an archive holds, by whichever emulator can tell, before it is
 /// unpacked.
 pub fn identify_packed(names: &[String], read: &dyn Fn(&str) -> Option<Vec<u8>>) -> Option<Imported> {
     all().iter().find_map(|backend| backend.identify_packed(names, read))
+}
+
+/// Which game an archive holds, or why it can't be taken, from the start of
+/// its one large file.
+pub fn packed_start(
+    names: &[String],
+    read: &dyn Fn(&str, usize) -> Option<Vec<u8>>,
+) -> Result<Option<String>, String> {
+    for backend in all() {
+        if let Some(id) = backend.packed_start(names, read)? {
+            return Ok(Some(id));
+        }
+    }
+    Ok(None)
 }
 
 /// Why no emulator can take a dump with these file names, if one knows why.
@@ -490,6 +1060,7 @@ pub fn refuses(app: &AppHandle, names: &[String]) -> Option<String> {
 /// and one level below, which is where a dump sits inside the folder an
 /// archive unpacked into.
 pub fn names_in(path: &Path) -> Vec<String> {
+    let path = &unwrapped(path);
     let list = |dir: &Path| -> Vec<std::path::PathBuf> {
         std::fs::read_dir(dir)
             .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -512,19 +1083,248 @@ pub fn names_in(path: &Path) -> Vec<String> {
 
 /// Says which consoles Omoio takes, so an unknown folder gets an answer that
 /// helps rather than one that only says no.
-fn unknown_dump<'a>(consoles: impl Iterator<Item = &'a str>) -> String {
-    let names: Vec<&str> = consoles.collect();
-    let list = match names.as_slice() {
+fn unknown_dump<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    format!("This doesn't look like a game Omoio can play. It takes {} games.", consoles(names))
+}
+
+/// "PS3, Wii U, Wii, GameCube and 3DS".
+fn consoles<'a>(names: impl Iterator<Item = &'a str>) -> String {
+    let names: Vec<&str> = names.collect();
+    match names.as_slice() {
         [] => String::new(),
         [one] => one.to_string(),
         [rest @ .., last] => format!("{} and {last}", rest.join(", ")),
-    };
-    format!("This doesn't look like a game Omoio can play. It takes {list} games.")
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_drive_and_a_blocked_file_are_not_the_connections_fault() {
+        let windows = std::io::Error::from_raw_os_error;
+        assert!(not_written("Cemu", &windows(if cfg!(windows) { 112 } else { 28 })).contains("is full"));
+        assert!(not_unpacked_7z("RPCS3", sevenz_rust2::Error::Io(windows(if cfg!(windows) { 112 } else { 28 }), "".into())).contains("is full"));
+        assert!(not_unpacked_7z("RPCS3", sevenz_rust2::Error::FileOpen(windows(32), String::new())).contains("virus scanner"));
+        let short = std::io::Error::from(std::io::ErrorKind::UnexpectedEof);
+        assert_eq!(not_unpacked("Azahar", &short), "The Azahar download is damaged. Try again.");
+        assert!(not_unpacked_7z("Dolphin", sevenz_rust2::Error::ChecksumVerificationFailed).contains("damaged"));
+        // Only a whole sentence is shown as it is (emulatorInstall.ts).
+        for said in [not_written("Cemu", &windows(5)), not_unpacked("Cemu", &windows(225))] {
+            assert!(said.ends_with('.') && !said.contains("os error"), "{said}");
+        }
+    }
+
+    #[test]
+    fn the_usrdir_folder_of_a_ps3_game_is_told_what_to_import() {
+        let root = std::env::temp_dir().join(format!("omoio-usrdir-{}", std::process::id()));
+        let usrdir = root.join("PS3_GAME").join("USRDIR");
+        std::fs::create_dir_all(&usrdir).unwrap();
+        std::fs::write(usrdir.join("EBOOT.BIN"), b"SCE").unwrap();
+        assert_eq!(identify(&usrdir).unwrap_err(), INSIDE_A_PS3_GAME);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_game_missing_its_program_or_empty_is_said_so_before_it_starts() {
+        let root = std::env::temp_dir().join(format!("omoio-missing-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let write = |name: &str, bytes: &[u8]| {
+            let path = root.join(name);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, bytes).unwrap();
+            path
+        };
+        let says = |console: Console, path: &str| {
+            let game = Game { path: root.join(path), ..Game::not_set_up(console, "A".into(), "A".into()) };
+            for_console(console).unwrap().missing_file(&game)
+        };
+
+        // PS3: a disc's folder, an installed game's and a disc image.
+        write("disc/PS3_GAME/PARAM.SFO", b"sfo");
+        assert!(says(Console::Ps3, "disc").unwrap().contains("EBOOT.BIN"));
+        write("disc/PS3_GAME/USRDIR/EBOOT.BIN", b"");
+        assert!(says(Console::Ps3, "disc").is_some());
+        write("disc/PS3_GAME/USRDIR/EBOOT.BIN", b"SCE");
+        write("disc/PS3_GAME/USRDIR/empty.txt", b"");
+        assert_eq!(says(Console::Ps3, "disc"), None, "another empty file says nothing");
+        write("installed/USRDIR/EBOOT.BIN", b"");
+        assert!(says(Console::Ps3, "installed").is_some());
+        write("installed/USRDIR/EBOOT.BIN", b"SCE");
+        assert_eq!(says(Console::Ps3, "installed"), None);
+        write("empty.iso", b"");
+        write("whole.iso", b"disc");
+        assert!(says(Console::Ps3, "empty.iso").unwrap().contains("empty"));
+        assert_eq!(says(Console::Ps3, "whole.iso"), None);
+
+        // Wii U: a folder's program under any name, and an image.
+        write("wiiu/code/cos.xml", b"<app/>");
+        assert!(says(Console::WiiU, "wiiu").is_some());
+        write("wiiu/code/red-pro2.RPX", b"");
+        assert!(says(Console::WiiU, "wiiu").is_some());
+        write("wiiu/code/other.rpx", b"\x7fELF");
+        assert_eq!(says(Console::WiiU, "wiiu"), None);
+        write("empty.wua", b"");
+        assert!(says(Console::WiiU, "empty.wua").is_some());
+
+        // The rest are one file each.
+        for console in [Console::Wii, Console::GameCube, Console::N3ds] {
+            assert!(says(console, "empty.iso").is_some());
+            assert_eq!(says(console, "whole.iso"), None);
+        }
+
+        // One on a drive that isn't there has a message of its own.
+        for console in all().iter().map(|backend| backend.console()) {
+            assert_eq!(says(console, "not here"), None);
+        }
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_dolphin_image_that_was_cut_short_is_said_so() {
+        let root = std::env::temp_dir().join(format!("omoio-cut-short-{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("Game.rvz");
+        let says = || {
+            let game = Game { path: path.clone(), ..Game::not_set_up(Console::Wii, "A".into(), "A".into()) };
+            dolphin::WII.missing_file(&game)
+        };
+        let mut image = vec![0u8; 0x100];
+        image[..4].copy_from_slice(b"RVZ\x01");
+        image[0x2C..0x34].copy_from_slice(&0x100u64.to_be_bytes());
+        std::fs::write(&path, &image).unwrap();
+        assert_eq!(says(), None);
+        std::fs::write(&path, &image[..0xF0]).unwrap();
+        assert!(says().unwrap().contains("cut short"));
+        // Too short to say how long it should be.
+        std::fs::write(&path, &image[..0x20]).unwrap();
+        assert!(says().unwrap().contains("cut short"));
+        image[..4].copy_from_slice(b"WIA\x01");
+        std::fs::write(&path, &image[..0xF0]).unwrap();
+        assert!(says().is_some());
+        // A plain image may be trimmed, so its length says nothing.
+        image[..4].copy_from_slice(b"SUKE");
+        std::fs::write(&path, &image[..0xF0]).unwrap();
+        assert_eq!(says(), None);
+        // One that something holds is no reason to say anything.
+        image[..4].copy_from_slice(b"RVZ\x01");
+        std::fs::write(&path, &image[..0xF0]).unwrap();
+        let held = std::os::windows::fs::OpenOptionsExt::share_mode(std::fs::OpenOptions::new().read(true), 0).open(&path).unwrap();
+        assert_eq!(says(), None);
+        drop(held);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_friend_plays_only_on_a_cemu_that_checks_what_a_pad_sends() {
+        for refused in [None, Some("2.6"), Some("2.6-1"), Some("2.6-2"), Some("2.7"), Some("nightly")] {
+            assert!(cemu::checks_pads(refused).is_err(), "{refused:?}");
+        }
+        assert_eq!(cemu::checks_pads(Some("2.6-3")), Ok(()));
+        // The way out differs: another Cemu, or a newer one.
+        assert!(cemu::checks_pads(Some("2.6")).unwrap_err().contains("Omoio's own Cemu"));
+        assert!(cemu::checks_pads(Some("2.6-2")).unwrap_err().contains("Update"));
+    }
+
+    #[test]
+    fn only_a_whole_list_is_kept_without_reading_again() {
+        let same = |a: &&str, b: &&str| a == b;
+        let whole = |items: &[&'static str]| Listed::whole(items.to_vec());
+        let cut = |items: &[&'static str]| Listed { items: items.to_vec(), whole: false };
+        let unread = || -> Result<Listed<&str>, String> { panic!("read again") };
+        // A whole list kept for this version is offered as it is.
+        let kept = Some(("20564".to_string(), whole(&["Bash", "Zook"])));
+        assert_eq!(kept_or_read(kept, "20564", unread, same), (Ok(vec!["Bash", "Zook"]), None));
+        // One cut short, or kept before Omoio said whether it was whole, is
+        // read again, and a whole read takes its place.
+        let kept = Some(("20564".to_string(), cut(&["Series 2 Bash", "Zook"])));
+        let read = || Ok(whole(&["Bash", "Series 2 Bash", "Zook"]));
+        let fresh = whole(&["Bash", "Series 2 Bash", "Zook"]);
+        assert_eq!(kept_or_read(kept, "20564", read, same), (Ok(fresh.items.clone()), Some(fresh)));
+        // A read cut short is offered with what was kept, and kept as not
+        // whole, so it is read once more next time.
+        let kept = Some(("20500".to_string(), whole(&["Bash", "Zook"])));
+        let read = || Ok(cut(&["Whirlwind", "Zook"]));
+        let joined = cut(&["Whirlwind", "Zook", "Bash"]);
+        assert_eq!(kept_or_read(kept, "20564", read, same), (Ok(joined.items.clone()), Some(joined)));
+        // A read that fails leaves the kept list, from any version.
+        let kept = Some(("20500".to_string(), cut(&["Zook"])));
+        assert_eq!(kept_or_read(kept, "20564", || Err("busy".to_string()), same), (Ok(vec!["Zook"]), None));
+        assert_eq!(kept_or_read(None, "20564", || Err("busy".to_string()), same), (Err("busy".to_string()), None));
+    }
+
+    #[test]
+    fn a_folder_of_several_games_is_told_so() {
+        let root = std::env::temp_dir().join(format!("omoio-several-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        for game in ["Spyro", "Giants"] {
+            std::fs::create_dir_all(root.join(game).join("PS3_GAME")).unwrap();
+            std::fs::write(root.join(game).join("PS3_GAME").join("PARAM.SFO"), b"\0PSF").unwrap();
+        }
+        std::fs::write(root.join("notes.txt"), b"mine").unwrap();
+        assert_eq!(games_inside(&root), 2);
+        assert_eq!(identify(&root).unwrap_err(), SEVERAL_GAMES);
+        // One game in a folder is that game, and a folder of none is unknown.
+        std::fs::remove_dir_all(root.join("Giants")).unwrap();
+        assert_eq!(games_inside(&root), 1);
+        assert!(identify(&root).is_err_and(|why| why != SEVERAL_GAMES), "the one dump's own PARAM.SFO is fake");
+        std::fs::remove_dir_all(root.join("Spyro")).unwrap();
+        assert!(identify(&root).unwrap_err().starts_with("This doesn't look like a game Omoio can play."));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_game_is_found_inside_folders_that_hold_only_it() {
+        let root = std::env::temp_dir().join(format!("omoio-wrapped-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let game = root.join("Giants").join("Giants").join("BLES01689");
+        std::fs::create_dir_all(game.join("PS3_GAME")).unwrap();
+        std::fs::write(game.join("PS3_GAME").join("PARAM.SFO"), b"\0PSF").unwrap();
+        // The folder the game is in is enough: each emulator looks one down.
+        assert_eq!(unwrapped(&root), root.join("Giants").join("Giants"));
+        assert_eq!(unwrapped(&game), game);
+        assert!(names_in(&root).iter().any(|name| name.ends_with("PS3_GAME")));
+        // Two folders at a level is a choice Omoio doesn't make.
+        std::fs::create_dir_all(root.join("Other")).unwrap();
+        assert_eq!(unwrapped(&root), root);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn what_omoio_saw_is_said_where_it_is_certain() {
+        let root = std::env::temp_dir().join(format!("omoio-seen-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("Download")).unwrap();
+        let write = |name: &str, bytes: &[u8]| {
+            std::fs::write(root.join(name), bytes).unwrap();
+            root.join(name)
+        };
+        let rar = write("Spyro.rar", b"Rar!\x1A\x07\x01\x00and the rest");
+        assert_eq!(identify(&rar).unwrap_err(), OTHER_ARCHIVE);
+        let nes = write("Game.nes", b"NES\x1A\x02\x01\x01\x00");
+        assert_eq!(
+            identify(&nes).unwrap_err(),
+            "This is a game for the NES. Omoio plays PS3, Wii U, Wii, GameCube and 3DS games."
+        );
+        write("Download/Spyro.rar", b"Rar!\x1A\x07\x00and the rest");
+        assert_eq!(
+            identify(&root.join("Download")).unwrap_err(),
+            format!("This folder holds an archive Omoio can't open. {OTHER_ARCHIVE}")
+        );
+        // Anything else keeps the answer that names what Omoio takes.
+        let notes = write("notes.txt", b"hello");
+        assert!(identify(&notes).unwrap_err().starts_with("This doesn't look like a game Omoio can play."));
+        // A disc image's key file alone is told what it is for, and never read.
+        let key = write("Spyro.dkey", b"never read");
+        assert_eq!(identify(&key).unwrap_err(), KEY_FILE);
+        // A PS3 game's ISO without the disc's header, as a PC tool makes one.
+        let pc = crate::core::iso9660::tests::image(&[("PS3_DISC.SFB", b".SFB"), ("PS3_GAME/PARAM.SFO", b"\0PSF")]);
+        let pc = write("Spyro.iso", &pc);
+        assert_eq!(identify(&pc).unwrap_err(), NO_DISC_HEADER);
+        let _ = std::fs::remove_dir_all(&root);
+    }
 
     #[test]
     fn an_unknown_dump_is_told_which_consoles_are_taken() {
@@ -604,14 +1404,16 @@ mod tests {
         assert!(rpcs3::Rpcs3.sizes_picture());
         assert!(dolphin::WII.sizes_picture());
         assert!(dolphin::GAMECUBE.sizes_picture());
+        assert!(azahar::Azahar.sizes_picture());
     }
 
     #[test]
-    fn only_dolphin_is_asked_to_close() {
+    fn only_dolphin_and_azahar_are_asked_to_close() {
         assert!(!rpcs3::Rpcs3.closes_when_asked());
         assert!(!cemu::Cemu.closes_when_asked());
         assert!(dolphin::WII.closes_when_asked());
         assert!(dolphin::GAMECUBE.closes_when_asked());
+        assert!(azahar::Azahar.closes_when_asked());
     }
 
     #[test]
@@ -624,5 +1426,6 @@ mod tests {
         assert!(for_console(Console::WiiU).is_some());
         assert_eq!(for_console(Console::Wii).map(|b| b.name()), Some("Dolphin"));
         assert_eq!(for_console(Console::GameCube).map(|b| b.name()), Some("Dolphin"));
+        assert_eq!(for_console(Console::N3ds).map(|b| b.name()), Some("Azahar"));
     }
 }

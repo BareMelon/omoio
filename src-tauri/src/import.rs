@@ -1,11 +1,12 @@
-//! Turning a folder the user picked into a library entry.
+//! Turning a folder or a disc image the user picked into a library entry.
 //!
 //! Games are referenced where they already are. An 8 GB dump is not copied,
 //! so importing is immediate and a game on an external drive stays on it.
 
 use crate::core::console::Console;
 use crate::core::import_warning::Imported;
-use crate::core::library::Game;
+use crate::core::library::{is_plain_id, Game};
+use crate::core::ps3_image;
 use crate::core::sfo::{Category, Sfo};
 use std::path::{Path, PathBuf};
 
@@ -17,6 +18,22 @@ pub enum Error {
     UnreadableMetadata,
     IsAnUpdate,
     NoTitleId,
+    /// A disc image whose PARAM.SFO couldn't be read.
+    UnreadableImage,
+    /// A disc image whose game files are still encrypted, with no key file
+    /// beside it for RPCS3.
+    EncryptedImage,
+    /// A disc image a 3k3y drive wrote encrypted, with no key file beside it.
+    EncryptedBy3k3y,
+    /// The PS3_GAME folder of a disc game picked in place of the folder
+    /// that holds it. Its own PARAM.SFO made it pass for an installed game,
+    /// which RPCS3 then can't start without the disc's PS3_DISC.SFB beside
+    /// it (Emu/System.cpp, "Invalid disc directory", RPCS3/rpcs3 master,
+    /// read 9 December 2026).
+    InsideTheGame,
+    /// A disc game's folder without its program, PS3_GAME\USRDIR\EBOOT.BIN,
+    /// which up to 0.3.6 was imported and failed only at Play.
+    NoProgram,
 }
 
 impl std::fmt::Display for Error {
@@ -32,10 +49,42 @@ impl std::fmt::Display for Error {
                 write!(f, "This is a game update, not a game. Import the game itself first.")
             }
             Self::NoTitleId => {
-                write!(f, "This dump is missing its title ID, so it can't be identified.")
+                write!(f, "This dump has no title ID Omoio can read, so it can't be identified.")
+            }
+            Self::UnreadableImage => {
+                write!(f, "Couldn't read PARAM.SFO in this disc image. The image may be incomplete.")
+            }
+            Self::EncryptedImage => {
+                write!(
+                    f,
+                    "This disc image is encrypted. RPCS3 needs the key file that came with the dump, \
+                     named like the image and ending .dkey, in the same folder."
+                )
+            }
+            Self::EncryptedBy3k3y => {
+                write!(
+                    f,
+                    "This disc image is encrypted the way a 3k3y drive writes it, which Omoio doesn't take. \
+                     Import a decrypted image or the game's folder."
+                )
+            }
+            Self::InsideTheGame => {
+                write!(f, "This is the PS3_GAME folder inside a game. Import the folder that holds PS3_GAME.")
+            }
+            Self::NoProgram => {
+                write!(
+                    f,
+                    "This game's folder is missing its EBOOT.BIN, so part of the game isn't there. \
+                     Import the whole game folder."
+                )
             }
         }
     }
+}
+
+/// Whether a folder is itself a PS3 dump, not one a level above it.
+pub fn is_dump(folder: &Path) -> bool {
+    sfo_path(folder).is_some()
 }
 
 /// Where a dump keeps its PARAM.SFO. A disc dump puts it under PS3_GAME; an
@@ -59,12 +108,73 @@ fn sfo_path(root: &Path) -> Option<PathBuf> {
 
 /// The tile art shipped inside the dump itself. Using it costs nothing and
 /// needs no metadata service, which is why it is the default before one exists.
-pub fn icon_path(root: &Path) -> Option<PathBuf> {
+fn icon_path(root: &Path) -> Option<PathBuf> {
     let candidates = [
         root.join("PS3_GAME").join("ICON0.PNG"),
         root.join("ICON0.PNG"),
     ];
     candidates.into_iter().find(|p| p.is_file())
+}
+
+/// The tile art of a dump or a disc image, read out of the image where it
+/// lies.
+pub fn icon(game: &Path) -> Option<Vec<u8>> {
+    if is_image(game) {
+        return ps3_image::icon(&mut std::fs::File::open(game).ok()?);
+    }
+    std::fs::read(icon_path(game)?).ok()
+}
+
+/// Whether a game's path is a disc image, by its name, the way Cemu and
+/// Dolphin tell theirs, so one on a drive that isn't plugged in is still
+/// known for one.
+pub fn is_image_name(path: &Path) -> bool {
+    path.extension().is_some_and(|extension| extension.eq_ignore_ascii_case("iso"))
+}
+
+/// Whether a game's path is a disc image: named as one and not a folder, as
+/// a game's folder can be, say "Game.iso" unpacked from "Game.iso.7z". One on
+/// a drive that isn't plugged in is still told by its name.
+pub fn is_image(path: &Path) -> bool {
+    is_image_name(path) && !path.is_dir()
+}
+
+/// Whether a file is a PS3 disc image RPCS3 boots (core/ps3_image.rs). A
+/// Wii or GameCube .iso isn't, and is left to Dolphin.
+fn is_ps3_image(path: &Path) -> bool {
+    is_image_name(path) && path.is_file() && std::fs::File::open(path).is_ok_and(|mut file| ps3_image::is_ps3(&mut file))
+}
+
+/// The PS3 disc image picked, or the one in the folder picked, at the top or
+/// one level down, which is where an archive unpacks it. Two or more is not
+/// clear, so none, as Dolphin does with its images.
+fn find_image(picked: &Path) -> Option<PathBuf> {
+    if picked.is_file() {
+        return is_ps3_image(picked).then(|| picked.to_path_buf());
+    }
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(picked).ok()?.flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            if let Ok(inner) = std::fs::read_dir(&path) {
+                found.extend(inner.flatten().map(|inside| inside.path()).filter(|inside| is_ps3_image(inside)));
+            }
+        } else if is_ps3_image(&path) {
+            found.push(path);
+        }
+    }
+    (found.len() == 1).then(|| found.remove(0))
+}
+
+/// Whether the key file RPCS3 decrypts an image with is beside it: the
+/// image's own name ending .dkey, or .key, in its folder (Loader/ISO.cpp,
+/// `iso_file_decryption::check_type`, lines 458 to 493, RPCS3/rpcs3
+/// c365ea7, read 27 October 2026). RPCS3 also looks in a redump folder in
+/// its own data folder, which Omoio doesn't: the key file that came with a
+/// dump is kept beside it. Only its name is looked at. Omoio never opens
+/// it: RPCS3 does any decrypting.
+pub(crate) fn has_key_file(image: &Path) -> bool {
+    ["dkey", "key"].iter().any(|extension| image.with_extension(extension).is_file())
 }
 
 /// Archives usually extract into a folder of their own name, so the dump often
@@ -77,7 +187,7 @@ fn find_dump_root(picked: &Path) -> Option<PathBuf> {
     let mut candidate = None;
     for entry in std::fs::read_dir(picked).ok()?.flatten() {
         let path = entry.path();
-        if path.is_dir() && sfo_path(&path).is_some() {
+        if path.is_dir() && !crate::archive::is_partial(&path) && sfo_path(&path).is_some() {
             // Only unambiguous when there is exactly one dump inside.
             if candidate.is_some() {
                 return None;
@@ -88,10 +198,11 @@ fn find_dump_root(picked: &Path) -> Option<PathBuf> {
     candidate
 }
 
-/// Whether a folder is a PS3 dump, without reading or measuring it. Every
-/// emulator is asked about every import, so this has to be cheap.
+/// Whether a folder is a PS3 dump, or a PS3 disc image, without measuring
+/// it: an image is read only as far as a few sectors. Every emulator is
+/// asked about every import, so this has to be cheap.
 pub fn recognises(picked: &Path) -> bool {
-    find_dump_root(picked).is_some()
+    find_dump_root(picked).is_some() || find_image(picked).is_some()
 }
 
 /// The title id, name and version a PARAM.SFO gives.
@@ -104,7 +215,7 @@ fn read_sfo(bytes: &[u8]) -> Result<(String, String, Option<String>), Error> {
         return Err(Error::IsAnUpdate);
     }
 
-    let title_id = sfo.title_id().ok_or(Error::NoTitleId)?.to_string();
+    let title_id = sfo.title_id().map(str::trim).filter(|id| is_plain_id(id)).ok_or(Error::NoTitleId)?.to_string();
     let title = sfo
         .title()
         .map(str::to_string)
@@ -113,8 +224,17 @@ fn read_sfo(bytes: &[u8]) -> Result<(String, String, Option<String>), Error> {
 }
 
 pub fn identify(picked: &Path) -> Result<Game, Error> {
-    let root = find_dump_root(picked).ok_or(Error::NotAGameDump)?;
+    let Some(root) = find_dump_root(picked) else {
+        return identify_image(&find_image(picked).ok_or(Error::NotAGameDump)?);
+    };
     let sfo_file = sfo_path(&root).ok_or(Error::NotAGameDump)?;
+    if root.file_name().is_some_and(|name| name.eq_ignore_ascii_case("PS3_GAME")) {
+        return Err(Error::InsideTheGame);
+    }
+    let disc = root.join("PS3_GAME");
+    if sfo_file.starts_with(&disc) && !disc.join("USRDIR").join("EBOOT.BIN").is_file() {
+        return Err(Error::NoProgram);
+    }
 
     let bytes = std::fs::read(&sfo_file).map_err(|_| Error::UnreadableMetadata)?;
     let (title_id, title, version) = read_sfo(&bytes)?;
@@ -127,6 +247,39 @@ pub fn identify(picked: &Path) -> Result<Game, Error> {
         update_version: None,
         size_bytes: directory_size(&root),
         path: root,
+    })
+}
+
+/// A PS3 disc image, kept where it is, as Wii and Wii U images are. One
+/// whose game files are still encrypted is taken only with its key file
+/// beside it, since without one RPCS3 refuses to boot it (Emu/System.cpp,
+/// `check_disc_key`, lines 1179 to 1197, RPCS3/rpcs3 c365ea7, read 27
+/// October 2026). A 3k3y image RPCS3 boots without one, by a key inside the
+/// image, but what Bertram allowed is an image with its key file (27
+/// October 2026), so Omoio doesn't take it. Whether a key file is the right
+/// one only RPCS3 can say, by decrypting with it, which Omoio never does.
+fn identify_image(image: &Path) -> Result<Game, Error> {
+    let mut file = std::fs::File::open(image).map_err(|_| Error::UnreadableImage)?;
+    if ps3_image::encrypted(&mut file) && !has_key_file(image) {
+        // A 3k3y dump came with no key file, so it isn't asked for one.
+        if ps3_image::encrypted_by_3k3y(&mut file) {
+            return Err(Error::EncryptedBy3k3y);
+        }
+        return Err(Error::EncryptedImage);
+    }
+    let bytes = ps3_image::param_sfo(&mut file).ok_or(Error::UnreadableImage)?;
+    let (title_id, title, version) = read_sfo(&bytes).map_err(|error| match error {
+        Error::UnreadableMetadata => Error::UnreadableImage,
+        other => other,
+    })?;
+    Ok(Game {
+        console: Console::Ps3,
+        title_id,
+        title,
+        version,
+        update_version: None,
+        size_bytes: file.metadata().map(|meta| meta.len()).unwrap_or(0),
+        path: image.to_path_buf(),
     })
 }
 
@@ -197,7 +350,7 @@ pub(crate) fn directory_size(root: &Path) -> u64 {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     struct TempDir(PathBuf);
@@ -225,7 +378,7 @@ mod tests {
     }
 
     /// A PARAM.SFO with null-terminated text entries, matching real dumps.
-    fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
+    pub(crate) fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
         const HEADER: usize = 20;
         let (mut keys, mut data, mut index) = (Vec::new(), Vec::new(), Vec::new());
         for (key, value) in entries {
@@ -310,10 +463,23 @@ mod tests {
         let dir = TempDir::new("nested");
         dir.write("LittleBigPlanet (Europe)/PS3_DISC.SFB", &[0; 16]);
         dir.write("LittleBigPlanet (Europe)/PS3_GAME/PARAM.SFO", &sfo(&disc_game()));
+        dir.write("LittleBigPlanet (Europe)/PS3_GAME/USRDIR/EBOOT.BIN", b"SCE");
 
         let game = identify(&dir.0).unwrap();
         assert_eq!(game.title_id, "BCES00141");
         assert_eq!(game.path, dir.0.join("LittleBigPlanet (Europe)"));
+    }
+
+    #[test]
+    fn a_folder_inside_the_game_or_a_game_without_its_program_says_so() {
+        let dir = TempDir::new("inside");
+        dir.write("PS3_DISC.SFB", &[0; 16]);
+        dir.write("PS3_GAME/PARAM.SFO", &sfo(&disc_game()));
+        assert_eq!(identify(&dir.0).unwrap_err(), Error::NoProgram);
+        assert_eq!(identify(&dir.0.join("PS3_GAME")).unwrap_err(), Error::InsideTheGame);
+        dir.write("PS3_GAME/USRDIR/EBOOT.BIN", b"SCE");
+        assert_eq!(identify(&dir.0).unwrap().title_id, "BCES00141");
+        assert_eq!(identify(&dir.0.join("PS3_GAME")).unwrap_err(), Error::InsideTheGame);
     }
 
     #[test]
@@ -346,6 +512,7 @@ mod tests {
         let dir = TempDir::new("extras");
         dir.write("PS3_DISC.SFB", &[0; 16]);
         dir.write("PS3_GAME/PARAM.SFO", &sfo(&disc_game()));
+        dir.write("PS3_GAME/USRDIR/EBOOT.BIN", b"SCE");
         dir.write("PS3_EXTRA/PARAM.SFO", &sfo(&disc_game()));
         dir.write("notes.txt", b"whatever");
 
@@ -372,6 +539,15 @@ mod tests {
         let dir = TempDir::new("no-id");
         dir.write("PARAM.SFO", &sfo(&[("CATEGORY", "HG"), ("TITLE", "Save data")]));
         assert_eq!(identify(&dir.0).unwrap_err(), Error::NoTitleId);
+    }
+
+    #[test]
+    fn rejects_a_dump_whose_title_id_is_a_path_or_markup() {
+        for (n, id) in ["", "C:\\Users\\x", "\\\\host\\x", "..", "<img src=x>", "A\nB: \"C\""].into_iter().enumerate() {
+            let dir = TempDir::new(&format!("made-up-id-{n}"));
+            dir.write("PARAM.SFO", &sfo(&[("CATEGORY", "HG"), ("TITLE", "A game"), ("TITLE_ID", id)]));
+            assert_eq!(identify(&dir.0).unwrap_err(), Error::NoTitleId, "{id:?}");
+        }
     }
 
     #[test]
@@ -464,6 +640,102 @@ mod tests {
         assert!(!recognises(&dir.0));
         assert!(!recognises(&dir.0.join("sce_sys")));
     }
+
+    /// Spyro's Adventure as a decrypted disc image.
+    fn spyro_image(lic: &[u8]) -> Vec<u8> {
+        let sfo = sfo(&[
+            ("CATEGORY", "DG"),
+            ("TITLE", "Skylanders Spyro's Adventure"),
+            ("TITLE_ID", "BLUS30779"),
+            ("APP_VER", "01.00"),
+        ]);
+        let icon = b"\x89PNG\r\n\x1a\nthe tile".to_vec();
+        crate::core::ps3_image::tests::disc(&[
+            ("PS3_GAME/PARAM.SFO", &sfo),
+            ("PS3_GAME/ICON0.PNG", &icon),
+            ("PS3_GAME/LICDIR/LIC.DAT", lic),
+            ("PS3_GAME/USRDIR/EBOOT.BIN", b"SCE\0\0\0\x02"),
+        ])
+    }
+
+    #[test]
+    fn imports_a_disc_image_where_it_is() {
+        let dir = TempDir::new("image");
+        dir.write("Spyro.iso", &spyro_image(b"PS3LICDA"));
+        let image = dir.0.join("Spyro.iso");
+        assert!(recognises(&image));
+        let game = identify(&image).unwrap();
+        assert_eq!((game.title_id.as_str(), game.title.as_str()), ("BLUS30779", "Skylanders Spyro's Adventure"));
+        assert_eq!(game.version.as_deref(), Some("01.00"));
+        assert_eq!(game.path, image);
+        assert_eq!(game.size_bytes, std::fs::metadata(&image).unwrap().len());
+        assert_eq!(icon(&image).unwrap(), b"\x89PNG\r\n\x1a\nthe tile");
+    }
+
+    #[test]
+    fn finds_the_one_disc_image_an_archive_unpacked() {
+        let dir = TempDir::new("image-unpacked");
+        dir.write("Spyro (USA)/Spyro (USA).iso", &spyro_image(b"PS3LICDA"));
+        dir.write("Spyro (USA)/Spyro (USA).dkey", b"not read");
+        dir.write("Spyro (USA)/readme.txt", b"hello");
+        assert_eq!(identify(&dir.0).unwrap().path, dir.0.join("Spyro (USA)").join("Spyro (USA).iso"));
+        // Two images are not clear, so neither is taken.
+        dir.write("Another.iso", &spyro_image(b"PS3LICDA"));
+        assert!(!recognises(&dir.0));
+    }
+
+    #[test]
+    fn an_iso_that_isnt_a_ps3_disc_is_left_to_the_others() {
+        let dir = TempDir::new("image-other");
+        dir.write("wii.iso", &[0u8; 64 * 1024]);
+        dir.write("pc.iso", &crate::core::iso9660::tests::image(&[("SETUP.EXE", b"MZ")]));
+        assert!(!recognises(&dir.0.join("wii.iso")));
+        assert!(!recognises(&dir.0.join("pc.iso")));
+        assert!(!recognises(&dir.0));
+    }
+
+    #[test]
+    fn an_encrypted_image_is_taken_only_with_its_key_file_beside_it() {
+        let dir = TempDir::new("image-encrypted");
+        dir.write("Spyro.iso", &spyro_image(b"\x9a\x13 scrambled"));
+        let image = dir.0.join("Spyro.iso");
+        assert!(recognises(&image), "it is a PS3 disc all the same");
+        let refused = identify(&image).unwrap_err();
+        assert_eq!(refused, Error::EncryptedImage);
+        assert_eq!(
+            refused.to_string(),
+            "This disc image is encrypted. RPCS3 needs the key file that came with the dump, named like the image and ending .dkey, in the same folder."
+        );
+        dir.write("Spyro.dkey", b"never opened by Omoio");
+        assert_eq!(identify(&image).unwrap().title_id, "BLUS30779");
+        std::fs::remove_file(dir.0.join("Spyro.dkey")).unwrap();
+        dir.write("Spyro.key", b"never opened by Omoio");
+        assert!(identify(&image).is_ok(), "RPCS3 takes .key too");
+        std::fs::remove_file(dir.0.join("Spyro.key")).unwrap();
+        dir.write("Other.dkey", b"another disc's");
+        assert_eq!(identify(&image).unwrap_err(), Error::EncryptedImage, "named like another image");
+    }
+
+    #[test]
+    fn a_3k3y_image_is_refused_without_asking_for_a_key_file_it_never_had() {
+        let dir = TempDir::new("image-3k3y");
+        let mut bytes = spyro_image(b"\x9a\x13 scrambled");
+        bytes[0xF70..0xF80].copy_from_slice(b"Encrypted 3K BLD");
+        dir.write("Spyro.iso", &bytes);
+        let image = dir.0.join("Spyro.iso");
+        assert_eq!(identify(&image).unwrap_err(), Error::EncryptedBy3k3y);
+        // Its key file beside it serves as well, as RPCS3 tries that first.
+        dir.write("Spyro.dkey", b"never opened by Omoio");
+        assert!(identify(&image).is_ok());
+    }
+
+    #[test]
+    fn a_folder_named_like_an_image_is_still_a_folder() {
+        let dir = TempDir::new("image-folder");
+        assert!(is_image(Path::new("E:\\Unplugged\\Spyro.iso")), "told by its name when it isn't there");
+        std::fs::create_dir_all(dir.0.join("Game.iso")).unwrap();
+        assert!(!is_image(&dir.0.join("Game.iso")));
+    }
 }
 
 /// How deep to look for games under a chosen folder.
@@ -475,8 +747,9 @@ mod tests {
 const SCAN_DEPTH: usize = 4;
 
 /// Every dump under a folder, found by walking rather than by asking the user
-/// to point at each one: PS3 dumps, and files an emulator takes as a whole
-/// game, such as a Wii U .wua.
+/// to point at each one: folders an emulator takes as a game, and files one
+/// takes as a whole game, such as a Wii U .wua. Each is under the folder as
+/// it was picked.
 ///
 /// A folder that is itself a dump is not descended into: a game contains no
 /// other game, and `PS3_GAME` sitting inside would otherwise be offered twice.
@@ -486,14 +759,15 @@ pub fn find_dumps(
     found: &mut dyn FnMut(&Path),
 ) -> Vec<PathBuf> {
     let mut dumps = Vec::new();
+    let walked = crate::archive::extended_length(root);
     // Depth alongside each folder, so the walk stays iterative.
-    let mut stack = vec![(crate::archive::extended_length(root), 0usize)];
+    let mut stack = vec![(walked.clone(), 0usize)];
 
     while let Some((dir, depth)) = stack.pop() {
         if cancel.load(std::sync::atomic::Ordering::Relaxed) {
             break;
         }
-        if sfo_path(&dir).is_some() {
+        if crate::backends::is_game_folder(&dir) {
             found(&dir);
             dumps.push(dir);
             continue;
@@ -505,9 +779,15 @@ pub fn find_dumps(
             continue;
         };
         for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().into_owned();
             match entry.file_type() {
-                Ok(kind) if kind.is_dir() => stack.push((entry.path(), depth + 1)),
-                Ok(kind) if kind.is_file() && crate::backends::is_game_file(&entry.file_name().to_string_lossy()) => {
+                Ok(kind) if kind.is_dir() => {
+                    let path = entry.path();
+                    if !crate::archive::is_partial(&path) && name != crate::figure_pictures::COPY_BESIDE {
+                        stack.push((path, depth + 1));
+                    }
+                }
+                Ok(kind) if kind.is_file() && crate::backends::is_game_file(&name) => {
                     found(&entry.path());
                     dumps.push(entry.path());
                 }
@@ -519,18 +799,21 @@ pub fn find_dumps(
     // read_dir gives no order worth relying on, and a list that reshuffles
     // between scans reads as though something changed.
     dumps.sort();
-    dumps.into_iter().map(plain).collect()
+    dumps.into_iter().map(|dump| as_picked(root, &walked, dump)).collect()
 }
 
-/// Undoes the extended-length prefix.
+/// A path found under `walked`, put back under the folder as it was picked.
 ///
-/// The walk needs it to see past Windows' 260-character limit, but every path
-/// found underneath inherits it, and `\\?\C:\...` would then be what we store
-/// in the library, hand to the emulator, and show on screen.
-fn plain(path: PathBuf) -> PathBuf {
-    match path.to_str().and_then(|p| p.strip_prefix(r"\\?\")) {
-        Some(stripped) => PathBuf::from(stripped),
-        None => path,
+/// The walk needs the extended-length form to see past Windows' 260-character
+/// limit, but `\\?\C:\...`, or `\\?\UNC\nas\...` for a mapped drive, would
+/// then be what we store in the library, hand to the emulator, and show on
+/// screen.
+fn as_picked(root: &Path, walked: &Path, found: PathBuf) -> PathBuf {
+    match found.strip_prefix(walked) {
+        // Joined on, nothing would leave a slash at the end.
+        Ok(inside) if inside.as_os_str().is_empty() => root.to_path_buf(),
+        Ok(inside) => root.join(inside),
+        Err(_) => found,
     }
 }
 
@@ -621,6 +904,49 @@ mod scan_tests {
         assert_eq!(found.len(), 3, "{found:?}");
         assert!(found.iter().any(|path| path.ends_with("Game B.WUA")));
         assert!(found.iter().any(|path| path.ends_with("Game C.wua")));
+    }
+
+    #[test]
+    fn finds_unpacked_and_disc_image_games_for_the_other_consoles() {
+        let tree = Tree::new("others");
+        for part in ["code", "content", "meta"] {
+            tree.folder(&format!("Wii U/Game A/{part}"));
+        }
+        let discs: [(&str, usize, [u8; 4]); 2] = [
+            ("Wii/Game B/DATA/sys", 0x18, [0x5D, 0x1C, 0x9E, 0xA3]),
+            ("GameCube/Game C/sys", 0x1C, [0xC2, 0x33, 0x9F, 0x3D]),
+        ];
+        for (sys, at, console) in discs {
+            tree.folder(sys);
+            let mut boot = [0; 0x440];
+            boot[at..at + 4].copy_from_slice(&console);
+            std::fs::write(tree.0.join(sys).join("main.dol"), b"x").unwrap();
+            std::fs::write(tree.0.join(sys).join("boot.bin"), boot).unwrap();
+        }
+        std::fs::write(tree.0.join("Wii U").join("Game D.wux"), b"x").unwrap();
+        let found = scan(&tree.0);
+        let expected = ["GameCube/Game C", "Wii/Game B", "Wii U/Game A", "Wii U/Game D.wux"];
+        assert_eq!(found.len(), 4, "{found:?}");
+        assert!(expected.iter().all(|game| found.contains(&tree.0.join(Path::new(game)))), "{found:?}");
+    }
+
+    #[test]
+    fn passes_over_a_game_that_was_never_unpacked_whole() {
+        let tree = Tree::new("part");
+        tree.disc_dump("Game A.omoio-part");
+        tree.disc_dump(".omoio-picture-copy/Game B");
+        tree.disc_dump("Game C");
+        assert_eq!(scan(&tree.0), [tree.0.join("Game C")]);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn games_on_a_network_drive_keep_the_path_they_were_picked_by() {
+        let walked = Path::new(r"\\?\UNC\nas\games");
+        let found = || walked.join("PS3").join("Game A");
+        assert_eq!(as_picked(Path::new(r"\\nas\games"), walked, found()), Path::new(r"\\nas\games\PS3\Game A"));
+        assert_eq!(as_picked(Path::new("Z:\\"), walked, found()), Path::new("Z:\\PS3\\Game A"));
+        assert_eq!(as_picked(Path::new("Z:\\"), walked, walked.to_path_buf()), Path::new("Z:\\"));
     }
 
     #[test]

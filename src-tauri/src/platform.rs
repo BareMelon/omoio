@@ -156,3 +156,24 @@ mod tests {
         assert!(!crate::session::still_running(pid));
     }
 }
+
+// Windows share modes are mandatory, Unix locks are advisory. Emulators
+// running outside Omoio do not necessarily participate in advisory locking.
+#[cfg(unix)]
+pub trait ExclusiveOpen {
+    fn share_mode(&mut self, sharing: u32) -> Exclusive<'_>;
+}
+#[cfg(unix)]
+pub struct Exclusive<'a>(&'a mut std::fs::OpenOptions, u32);
+#[cfg(unix)]
+impl ExclusiveOpen for std::fs::OpenOptions {
+    fn share_mode(&mut self, sharing: u32) -> Exclusive<'_> { Exclusive(self, sharing) }
+}
+#[cfg(unix)]
+impl Exclusive<'_> {
+    pub fn open(&self, path: impl AsRef<Path>) -> std::io::Result<std::fs::File> {
+        let file = self.0.open(path)?;
+        if self.1 == 0 { file.try_lock()?; } else { file.try_lock_shared()?; }
+        Ok(file)
+    }
+}

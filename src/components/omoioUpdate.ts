@@ -4,12 +4,13 @@ import { openUrl } from "@tauri-apps/plugin-opener";
 import { platform } from "../platform";
 export function readyUpdate(): { version: string } | null { return null; }
 export function onUpdateChange(_listener: () => void): () => void { return () => {}; }
-export async function restartToUpdate(): Promise<boolean> { return false; }
+export async function restartToUpdate(): Promise<string | null> { return null; }
 export function startUpdateChecks(): void {}
 
 export function updateControls(): HTMLElement[] {
   const link = document.createElement("a");
   link.href = `https://github.com/BareMelon/omoio/actions/workflows/${platform.os === "linux" ? "linux" : platform.os === "macos" ? "macos" : "build"}.yml`;
+  link.className = "small-btn";
   link.target = "_blank";
   link.rel = "noopener noreferrer";
   link.textContent = "Download fork builds";
