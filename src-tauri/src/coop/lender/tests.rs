@@ -109,8 +109,10 @@ impl Try {
     fn off(&self, over: bool) {
         self.ask.send(Lend::Off { over }).unwrap();
         let until = Instant::now() + Duration::from_secs(20);
-        while self.fake.1.exists() {
-            assert!(Instant::now() < until, "the files are still there");
+        // A failed On can already have deleted the files via off(false).
+        // Wait for this Off to release the portal too when the duel is over.
+        while self.fake.1.exists() || (over && is_lent()) {
+            assert!(Instant::now() < until, "the files or the loan are still there");
             std::thread::sleep(Duration::from_millis(20));
         }
         assert_eq!(self.on(), ["", "", "", ""], "off before they are deleted");
@@ -180,7 +182,8 @@ fn one_that_went_on_without_a_word_comes_off_too() {
     assert!(one.put_on().is_err());
     one.ask.send(Lend::Off { over: true }).unwrap();
     while one.on() != ["", "", "", ""] {
-        assert!(is_lent());
+        // The worker can clear the last slot and release the loan between reads.
+        assert!(is_lent() || one.on() == ["", "", "", ""]);
         std::thread::sleep(Duration::from_millis(20));
     }
     one.off(true);
