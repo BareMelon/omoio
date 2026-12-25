@@ -56,7 +56,7 @@ use std::path::Path;
 ///   December 2026). Dolphin ships with it off (`MAIN_LOCK_CURSOR`,
 ///   Core/Config/MainSettings.cpp line 440, Dolphin 2609a), and Omoio keeps
 ///   the cursor inside the game itself (cursor.rs).
-pub const EVERY_GAME: [(&str, &str, &str); 11] = [
+pub const EVERY_GAME: &[(&str, &str, &str)] = &[
     ("Analytics", "PermissionAsked", "True"),
     ("AutoUpdate", "UpdateTrack", ""),
     ("Interface", "ConfirmStop", "False"),
@@ -64,6 +64,7 @@ pub const EVERY_GAME: [(&str, &str, &str); 11] = [
     ("Display", "RenderToMain", "False"),
     ("Display", "Fullscreen", "False"),
     ("Interface", "OnScreenDisplayMessages", "False"),
+    #[cfg(windows)]
     ("Interface", "LanguageCode", "en"),
     ("Interface", "SkipNKitWarning", "True"),
     ("Interface", "UsePanicHandlers", "False"),
@@ -128,7 +129,15 @@ pub fn prepare(config: &Path, toy: Option<Toy>, figures: &Path) -> std::io::Resu
     if super::achievements::on(config) {
         values.push(("Interface", "OnScreenDisplayMessages", "True"));
     }
-    ini::update(&config.join("Dolphin.ini"), &values)?;
+    let path = config.join("Dolphin.ini");
+    // Only Windows portal automation needs English menu labels. The Mac
+    // bundle has no "en" translation file, so forcing it blocks startup
+    // with a dialog. Migrate the old override and keep other languages.
+    #[cfg(unix)]
+    if ini::get(&ini::read(&path)?, "Interface", "LanguageCode").as_deref() == Some("en") {
+        values.push(("Interface", "LanguageCode", ""));
+    }
+    ini::update(&path, &values)?;
     // The game starts without it, so a GFX.ini that can't be written is left
     // as it was rather than keeping the game from starting.
     let _ = ini::update(&config.join("GFX.ini"), &EVERY_GAME_GRAPHICS);
@@ -347,6 +356,21 @@ mod tests {
         assert_eq!(size_picture(&dir, 1920, 1080, 16 * GB).unwrap(), Some(3));
         let text = std::fs::read_to_string(dir.join("GFX.ini")).unwrap();
         assert_eq!(ini::get(&text, "Settings", "InternalResolution").as_deref(), Some("3"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn native_dolphin_keeps_the_users_language_and_clears_the_old_override() {
+        let dir = std::env::temp_dir().join(format!("omoio-dolphin-lang-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("Dolphin.ini");
+        for (before, expected) in [("", None), ("LanguageCode = en", Some("")), ("LanguageCode = da", Some("da"))] {
+            std::fs::write(&path, format!("[Interface]\n{before}\n")).unwrap();
+            prepare(&dir, Some(Toy::Skylanders), &dir).unwrap();
+            let text = ini::read(&path).unwrap();
+            assert_eq!(ini::get(&text, "Interface", "LanguageCode").as_deref(), expected);
+        }
         let _ = std::fs::remove_dir_all(&dir);
     }
 
