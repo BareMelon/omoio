@@ -161,6 +161,17 @@ impl Drop for Installing {
 
 pub fn detect_version(app: &AppHandle) -> Option<String> {
     let exe = exe_path(app).ok()?;
+    #[cfg(target_os = "linux")]
+    // The AppRun script can stay identical across upgrades and rollbacks.
+    // Key the version cache to the actual emulator inside the AppImage.
+    let meta = {
+        let launcher = std::fs::metadata(&exe).ok()?;
+        let root = exe.parent()?;
+        std::fs::metadata(root.join("usr/bin/rpcs3"))
+            .or_else(|_| std::fs::metadata(root.join("AppRun.wrapped")))
+            .unwrap_or(launcher)
+    };
+    #[cfg(not(target_os = "linux"))]
     let meta = std::fs::metadata(&exe).ok()?;
     let stamp = (meta.len(), meta.modified().ok()?);
     // Held while RPCS3 answers, so screens asking at once start it once.
@@ -337,8 +348,7 @@ fn read_version_checked(exe: &Path) -> Result<String, String> {
     let text = String::from_utf8_lossy(&output.stdout);
     // "RPCS3 0.0.42-19884-3ef20ebb Alpha" -> "0.0.42-19884-3ef20ebb"
     if output.status.success() {
-        if let Some(version) = text.lines().find_map(|line| line.strip_prefix("RPCS3 ")
-            .and_then(|rest| rest.split_whitespace().next())) {
+        if let Some(version) = version_line(&text) {
             return Ok(version.to_string());
         }
     }
@@ -379,10 +389,16 @@ fn read_version(exe: &Path, limit: Duration) -> Option<String> {
     { version_said(said_within(command(exe).args(["--headless", "--version"]), limit)) }
 }
 
+// AppRun may print diagnostic lines before RPCS3 prints its version.
+fn version_line(text: &str) -> Option<&str> {
+    text.lines().find_map(|line| line.trim_start().strip_prefix("RPCS3 ")?
+        .split_whitespace().next().filter(|v| v.starts_with(|c: char| c.is_ascii_digit())))
+}
+
 fn version_said(said: std::io::Result<String>) -> Option<String> {
     match said {
         // "RPCS3 0.0.42-19884-3ef20ebb Alpha" -> "0.0.42-19884-3ef20ebb"
-        Ok(text) => text.split_whitespace().nth(1).map(str::to_string),
+        Ok(text) => version_line(&text).map(str::to_string),
         Err(why) => (why.kind() == std::io::ErrorKind::TimedOut).then(|| UNKNOWN_VERSION.to_string()),
     }
 }
@@ -1352,6 +1368,13 @@ mod tests {
         assert_eq!(version_said(Ok(String::new())), None, "it doesn't start");
         let missing = said_within(&mut command(Path::new("omoio-no-such-program")), Duration::from_secs(20));
         assert_eq!(version_said(missing), None);
+    }
+
+    #[test]
+    fn version_checks_ignore_launcher_diagnostics() {
+        let said = "Running AppImage\nRPCS3 logging initialized\nRPCS3 0.0.42-19884-3ef20ebb Alpha\n";
+        assert_eq!(version_said(Ok(said.to_owned())).as_deref(), Some("0.0.42-19884-3ef20ebb"));
+        assert_eq!(version_said(Ok("Running AppImage".into())), None);
     }
 
     #[test]

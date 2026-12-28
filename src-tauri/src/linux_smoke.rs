@@ -11,8 +11,9 @@ async fn check(app: &tauri::AppHandle) -> Result<(), String> {
     let cancel = Arc::new(AtomicBool::new(false));
     crate::backends::azahar::install::smoke(app, cancel.clone()).await?;
     let rpc_version = rpcs3::install(app.clone(), cancel.clone()).await?;
-    if rpcs3::detect_version(app).as_deref() != Some(&rpc_version) {
-        return Err("RPCS3 version detection disagrees with the installed binary".into());
+    let detected = rpcs3::detect_version(app);
+    if detected.as_deref() != Some(&rpc_version) {
+        return Err(format!("RPCS3 reported {rpc_version}, but version detection returned {detected:?}"));
     }
     let cemu_version = cemu::install(app.clone(), None, cancel).await?;
     let output = cemu::command(&cemu::exe_path(app)?)
