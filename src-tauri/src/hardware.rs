@@ -1,6 +1,10 @@
 use crate::core::picture::Screen;
 use crate::core::types::{CpuInfo, DisplayInfo, GpuInfo, HardwareInfo, MemoryInfo};
 use sysinfo::System;
+#[cfg(target_os = "linux")]
+mod linux;
+#[cfg(target_os = "linux")]
+pub use linux::{detect_gpu, power, shares_memory};
 #[cfg(windows)]
 use windows::core::PCWSTR;
 #[cfg(windows)]
@@ -28,7 +32,7 @@ pub fn detect() -> HardwareInfo {
 
 /// The screen Omoio's window is on, which a game opens on too, and the
 /// graphics card's memory. The main screen when the window's isn't known.
-/// `None` when Windows names no screen or no graphics card.
+/// `None` when the system names no screen or no graphics card.
 pub fn screen(app: &tauri::AppHandle) -> Option<Screen> {
     use tauri::Manager;
     let graphics_memory = detect_gpu()?.dedicated_memory_bytes;
@@ -226,11 +230,17 @@ mod tests {
     }
 }
 
-#[cfg(unix)]
-pub fn detect_gpu() -> Option<GpuInfo> { None }
-#[cfg(unix)]
-pub fn shares_memory() -> Option<bool> { None }
+/// Linux and macOS have no device that answers with the screen as Windows'
+/// does. Linux reads the screen a game opens on from the window manager, in
+/// `screen`.
 #[cfg(unix)]
 fn detect_display(_: Option<&str>) -> Option<DisplayInfo> { None }
-#[cfg(unix)]
+
+/// The platform pieces macOS doesn't have yet. Linux answers from sysfs, in
+/// hardware/linux.rs.
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn detect_gpu() -> Option<GpuInfo> { None }
+#[cfg(all(unix, not(target_os = "linux")))]
+pub fn shares_memory() -> Option<bool> { None }
+#[cfg(all(unix, not(target_os = "linux")))]
 pub fn power() -> Power { Power::default() }

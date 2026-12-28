@@ -89,9 +89,15 @@ Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only
   permissions, USB/Bluetooth connections and emulator SDL versions can differ.
 - The upstream Skylanders picture extractor has a Windows executable only.
   This fork reports that limitation instead of downloading and running it on Linux.
-- CPU and RAM information works on Linux. GPU memory and display autodetection
-  currently remain Windows-only, so Linux does not automatically tune RPCS3's
-  render scale.
+- CPU, RAM and the graphics card work on Linux. The card, its maker and its
+  memory come from `/sys/class/drm`; NVIDIA's memory comes from `nvidia-smi`
+  when its driver keeps it out of sysfs, so that tool is started only for an
+  NVIDIA card. The card's name comes from the PCI ID list in `hwdata`, and the
+  maker and ids when that list isn't installed. Per-game picture sizes and the
+  first-launch RPCS3 render scale now work as they do on Windows, and so does
+  the battery and power-saving line in a report. The screen's refresh rate and
+  the display on the System page still rely on Windows; Cemu uses 60 Hz where
+  the rate is unknown.
 - Launcher self-updates are disabled in this fork. Install new fork packages
   manually; emulator updates still work. No upstream signing key is used.
 - ARM Linux is not supported. For Apple Silicon and Intel Macs, see the

@@ -2900,11 +2900,10 @@ fn tune_picture(app: &AppHandle, backend: &dyn crate::backends::EmulatorBackend)
     if settings.unopened || (rpcs3 && settings.tuned) || settings.tuned_for.contains(&name) {
         return;
     }
-    let hw = hardware::detect();
-    let (Some(display), Some(gpu)) = (hw.display, hw.gpu) else {
+    let Some(screen) = hardware::screen(app) else {
         return;
     };
-    if let Ok(scale) = backend.tune_picture(app, display.width, display.height, gpu.dedicated_memory_bytes) {
+    if let Ok(scale) = backend.tune_picture(app, screen.width, screen.height, screen.graphics_memory) {
         let _ = Settings::edit(&file, |settings| {
             if rpcs3 {
                 settings.tuned = true;
