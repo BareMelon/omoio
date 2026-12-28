@@ -4,6 +4,7 @@
 //! profile the kernel lists.
 
 use super::{GpuInfo, Power};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
@@ -19,12 +20,14 @@ const PLATFORM_PROFILE: &str = "/sys/firmware/acpi/platform_profile";
 const NVIDIA: u32 = 0x10de;
 
 /// The card with the most memory of its own, as `best_adapter` picks it on
-/// Windows. `None` when there is no card, or none whose memory is known: a
-/// size the card can't hold would only be wrong.
+/// Windows. A card with no memory of its own listed counts as 0, as an
+/// integrated card does. `None` when there is no card it can name: no card,
+/// a card whose vendor id can't be read, or an NVIDIA card nvidia-smi
+/// doesn't list.
 pub fn detect_gpu() -> Option<GpuInfo> {
     let mut best: Option<GpuInfo> = None;
     for card in cards(Path::new(DRM)) {
-        let Some(gpu) = card_gpu(&card) else {
+        let Some(gpu) = card_gpu(&card.join("device"), pci_ids()) else {
             continue;
         };
         if best
@@ -54,7 +57,6 @@ pub fn power() -> Power {
 /// The same, from the two places the kernel keeps it, so a test can give it
 /// its own.
 fn power_from(supplies: &Path, profile: &Path) -> Power {
-    let mut any_mains = false;
     let mut mains_online = false;
     let mut discharging = false;
     if let Ok(entries) = std::fs::read_dir(supplies) {
@@ -63,7 +65,6 @@ fn power_from(supplies: &Path, profile: &Path) -> Power {
             let kind = std::fs::read_to_string(dir.join("type")).unwrap_or_default();
             match kind.trim() {
                 "Mains" | "USB" | "Wireless" => {
-                    any_mains = true;
                     // `online` is 1 while the supply feeds the PC.
                     let online = std::fs::read_to_string(dir.join("online"))
                         .is_ok_and(|value| value.trim() == "1");
@@ -78,15 +79,11 @@ fn power_from(supplies: &Path, profile: &Path) -> Power {
         }
     }
     let saving = std::fs::read_to_string(profile).is_ok_and(|value| value.trim() == "low-power");
-    Power {
-        on_battery: discharging && !(any_mains && mains_online),
-        saving,
-    }
+    Power { on_battery: discharging && !mains_online, saving }
 }
 
-/// The DRM cards, each with `device` joined on it for what the kernel says of
-/// the card itself. Connectors sit beside them as `card0-HDMI-A-1` and
-/// `version` is a file, neither of them a card.
+/// The DRM cards, as `card0` and `card1`. Connectors sit beside them as
+/// `card0-HDMI-A-1` and `version` is a file, neither of them a card.
 fn cards(drm: &Path) -> Vec<PathBuf> {
     let Ok(entries) = std::fs::read_dir(drm) else {
         return Vec::new();
@@ -99,7 +96,7 @@ fn cards(drm: &Path) -> Vec<PathBuf> {
             name.strip_prefix("card")
                 .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
         })
-        .map(|entry| entry.path().join("device"))
+        .map(|entry| entry.path())
         .collect();
     cards.sort();
     cards
@@ -107,13 +104,13 @@ fn cards(drm: &Path) -> Vec<PathBuf> {
 
 /// One card: its maker's and device's PCI ids, its name and the memory of its
 /// own. `None` when its maker's id can't be read.
-fn card_gpu(device: &Path) -> Option<GpuInfo> {
+fn card_gpu(device: &Path, ids: &PciIds) -> Option<GpuInfo> {
     let vendor_id = read_hex(&device.join("vendor"))?;
     let device_id = read_hex(&device.join("device")).unwrap_or(0);
     let (name, dedicated_memory_bytes) = match read_bytes(&device.join("mem_info_vram_total")) {
         // amdgpu and nouveau list the card's own memory here, and so does
         // Intel's driver on a card that has some.
-        Some(bytes) => (card_name(vendor_id, device_id), bytes),
+        Some(bytes) => (card_name(ids, vendor_id, device_id), bytes),
         // NVIDIA's driver keeps the card's memory out of sysfs; nvidia-smi
         // knows it, and only this path starts it.
         None if vendor_id == NVIDIA => {
@@ -122,7 +119,7 @@ fn card_gpu(device: &Path) -> Option<GpuInfo> {
             (card.name, card.memory_bytes)
         }
         // No memory listed: an integrated card, which shares the processor's.
-        None => (card_name(vendor_id, device_id), 0),
+        None => (card_name(ids, vendor_id, device_id), 0),
     };
     Some(GpuInfo { name, vendor_id, dedicated_memory_bytes })
 }
@@ -137,8 +134,8 @@ fn bus_of(device: &Path) -> Option<String> {
 
 /// The card's name, from its ids: the maker's name and the list's name for
 /// the device, or the ids themselves when the list isn't installed.
-fn card_name(vendor_id: u32, device_id: u32) -> String {
-    match pci_ids().device(vendor_id, device_id) {
+fn card_name(ids: &PciIds, vendor_id: u32, device_id: u32) -> String {
+    match ids.device(vendor_id, device_id) {
         Some(name) => format!("{} {name}", maker(vendor_id)),
         None => format!("{} GPU ({vendor_id:04x}:{device_id:04x})", maker(vendor_id)),
     }
@@ -148,7 +145,7 @@ fn card_name(vendor_id: u32, device_id: u32) -> String {
 fn maker(vendor_id: u32) -> &'static str {
     match vendor_id {
         0x1002 => "AMD",
-        0x10de => "NVIDIA",
+        NVIDIA => "NVIDIA",
         0x8086 => "Intel",
         _ => "Unknown",
     }
@@ -177,9 +174,11 @@ fn nvidia_cards() -> &'static [NvidiaCard] {
             ])
             .output()
         else {
+            crate::omoio_log::line("Graphics card: nvidia-smi could not be started");
             return Vec::new();
         };
         if !output.status.success() {
+            crate::omoio_log::line("Graphics card: nvidia-smi failed");
             return Vec::new();
         }
         String::from_utf8_lossy(&output.stdout).lines().filter_map(nvidia_card).collect()
@@ -225,8 +224,8 @@ fn same_bus(a: &str, b: &str) -> bool {
 }
 
 /// The PCI ID list from hwdata, which names each card by its maker's and
-/// device's ids.
-struct PciIds(Option<String>);
+/// device's ids, read once into a map.
+struct PciIds(Option<HashMap<(u32, u32), String>>);
 
 impl PciIds {
     /// The places distributions install the list. Some keep it gzipped.
@@ -237,24 +236,18 @@ impl PciIds {
             "/usr/share/misc/pci.ids.gz",
         ];
         for place in PLACES {
-            let path = Path::new(place);
-            if !path.is_file() {
-                continue;
-            }
-            if let Ok(text) = read_pci_ids(path) {
-                return PciIds(Some(text));
+            if let Ok(text) = read_pci_ids(Path::new(place)) {
+                return PciIds::parse(&text);
             }
         }
         PciIds(None)
     }
 
-    /// The card's name: its line under its maker's in the list, "Navi 31
-    /// [Radeon RX 7900 XT/XTX]" under "1002  Advanced Micro Devices".
-    fn device(&self, vendor_id: u32, device_id: u32) -> Option<String> {
-        let text = self.0.as_deref()?;
-        let vendor = format!("{vendor_id:04x}");
-        let device = format!("{device_id:04x}");
-        let mut under_vendor = false;
+    /// The list's device names by their maker's and device's ids, taking the
+    /// first line of each device under its maker.
+    fn parse(text: &str) -> Self {
+        let mut names = HashMap::new();
+        let mut vendor: Option<u32> = None;
         for line in text.lines() {
             if !line.starts_with('\t') {
                 // A comment, which the list puts inside a maker's lines too
@@ -265,21 +258,38 @@ impl PciIds {
                 // A maker's line at the left edge, a class's ("C 00  ...") or
                 // a blank one. Only a maker's line has four hex digits and two
                 // spaces after them.
-                under_vendor = line.split_once("  ").is_some_and(|(id, _)| {
-                    id.len() == 4 && id.eq_ignore_ascii_case(&vendor) && id.chars().all(|c| c.is_ascii_hexdigit())
+                vendor = line.split_once("  ").and_then(|(id, _)| {
+                    if id.len() == 4 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+                        u32::from_str_radix(id, 16).ok()
+                    } else {
+                        None
+                    }
                 });
                 continue;
             }
-            if !under_vendor || line.starts_with("\t\t") {
+            let Some(vendor_id) = vendor else {
+                continue;
+            };
+            if line.starts_with("\t\t") {
                 continue;
             }
             if let Some((id, name)) = line.trim_start().split_once("  ") {
-                if id.len() == 4 && id.eq_ignore_ascii_case(&device) {
-                    return Some(name.trim().to_string());
+                if id.len() == 4 && id.chars().all(|c| c.is_ascii_hexdigit()) {
+                    if let Ok(device_id) = u32::from_str_radix(id, 16) {
+                        names
+                            .entry((vendor_id, device_id))
+                            .or_insert_with(|| name.trim().to_string());
+                    }
                 }
             }
         }
-        None
+        PciIds(Some(names))
+    }
+
+    /// The card's name: its line under its maker's in the list, "Navi 31
+    /// [Radeon RX 7900 XT/XTX]" under "1002  Advanced Micro Devices".
+    fn device(&self, vendor_id: u32, device_id: u32) -> Option<String> {
+        self.0.as_ref()?.get(&(vendor_id, device_id)).cloned()
     }
 }
 
@@ -319,7 +329,7 @@ mod tests {
         std::fs::write(dir.join("version"), "drm 1.1.0\n").unwrap();
         let found: Vec<String> = cards(&dir)
             .iter()
-            .map(|path| path.parent().unwrap().file_name().unwrap().to_string_lossy().to_string())
+            .map(|path| path.file_name().unwrap().to_string_lossy().to_string())
             .collect();
         assert_eq!(found, ["card0", "card1"]);
         std::fs::remove_dir_all(&dir).ok();
@@ -329,9 +339,9 @@ mod tests {
     fn a_card_is_named_by_its_makers_and_device_ids() {
         // The shape of pci.ids: a maker's line at the left edge, its devices
         // indented once, their subsystems indented twice, then the classes.
-        let ids = PciIds(Some(
-            "#\n# List of PCI ID's\n#\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n# nee ATI Technologies, Inc.\n\t744c  Navi 31 [Radeon RX 7900 XT/XTX]\n\t\t1002 744c  Subsystem\n\t731f  Navi 10 [Radeon RX 5600 OEM/5600 XT/5700/5700 XT]\n\n8086  Intel Corporation\n\t9a49  Alder Lake-P GT2 [Iris Xe Graphics]\nC 00  Unclassified device\n\t00  Non-VGA unclassified device\n".to_string(),
-        ));
+        let ids = PciIds::parse(
+            "#\n# List of PCI ID's\n#\n1002  Advanced Micro Devices, Inc. [AMD/ATI]\n# nee ATI Technologies, Inc.\n\t744c  Navi 31 [Radeon RX 7900 XT/XTX]\n\t\t1002 744c  Subsystem\n\t731f  Navi 10 [Radeon RX 5600 OEM/5600 XT/5700/5700 XT]\n\n8086  Intel Corporation\n\t9a49  Alder Lake-P GT2 [Iris Xe Graphics]\nC 00  Unclassified device\n\t00  Non-VGA unclassified device\n",
+        );
         assert_eq!(ids.device(0x1002, 0x744c).as_deref(), Some("Navi 31 [Radeon RX 7900 XT/XTX]"));
         assert_eq!(
             ids.device(0x1002, 0x731f).as_deref(),
@@ -351,14 +361,16 @@ mod tests {
         std::fs::write(device.join("vendor"), "0x1002\n").unwrap();
         std::fs::write(device.join("device"), "0x744c\n").unwrap();
         std::fs::write(device.join("mem_info_vram_total"), "17163091968\n").unwrap();
-        let gpu = card_gpu(&device).unwrap();
+        let ids = PciIds::parse("1002  Advanced Micro Devices\n\t744c  Navi 31 [Radeon RX 7900 XT/XTX]\n");
+        let gpu = card_gpu(&device, &ids).unwrap();
         assert_eq!(gpu.vendor_id, 0x1002);
         assert_eq!(gpu.dedicated_memory_bytes, 17163091968);
-        assert!(gpu.name.starts_with("AMD "), "named from pci.ids where it is installed: {}", gpu.name);
+        assert_eq!(gpu.name, "AMD Navi 31 [Radeon RX 7900 XT/XTX]");
 
         // An integrated card lists no memory of its own.
         std::fs::remove_file(device.join("mem_info_vram_total")).unwrap();
-        assert_eq!(card_gpu(&device).unwrap().dedicated_memory_bytes, 0);
+        assert_eq!(card_gpu(&device, &ids).unwrap().dedicated_memory_bytes, 0);
+        assert_eq!(card_gpu(&device, &PciIds(None)).unwrap().name, "AMD GPU (1002:744c)");
         std::fs::remove_dir_all(device.parent().unwrap()).ok();
     }
 
