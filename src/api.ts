@@ -1,6 +1,19 @@
-import { Channel, invoke } from "@tauri-apps/api/core";
+import { Channel, invoke as ask, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { said, saidAs, type LanguageId } from "./language";
 import type { CoopState, Driver, DuelPress, Place, Seat, ToPage, Turn, Way, WithFriend } from "./coop/types";
+
+/// What Omoio refuses comes as a finished English sentence, for the player.
+const invoke = <T>(command: string, given?: InvokeArgs): Promise<T> =>
+  ask<T>(command, given).catch((err: unknown) => {
+    throw typeof err === "string" ? said(err) : err;
+  });
+
+/// The same for what it answers with, null when there is nothing to say.
+const inWords = async (command: string): Promise<string | null> => {
+  const text = await invoke<string | null>(command);
+  return text && said(text);
+};
 
 export interface CpuInfo {
   brand: string;
@@ -37,7 +50,7 @@ export function getHardwareInfo(): Promise<HardwareInfo> {
 export interface InstallProgress {
   /// "runtime" while Microsoft's Visual C++ runtime, which the emulators
   /// need, is installed first.
-  stage: "checking" | "runtime" | "downloading" | "verifying" | "extracting" | "done";
+  stage: "checking" | "runtime" | "downloading" | "verifying" | "extracting" | "copying" | "done";
   bytes: number;
   total: number;
 }
@@ -69,7 +82,7 @@ export interface Game {
   /// The version the emulator runs, read from its own files, so an update
   /// put in outside Omoio counts. The one patches are matched against.
   running_version: string | null;
-  /// How long it has been played in Omoio, and when it was last, in Unix
+  /// How long it has been played, and when it was last in Omoio, in Unix
   /// seconds. 0 for never.
   played_seconds: number;
   last_played: number;
@@ -143,6 +156,23 @@ export interface Game {
   /// For a game played in Omoio, what its pages say beside the list's
   /// rating. Null for any other game.
   tested: Played | null;
+  /// What this version of a toy game is known to do wrong, and the version to
+  /// play instead. Null where there is nothing to tell.
+  advice: Advice | null;
+}
+
+/// What Omoio says of one console's version of a toy game. The same list is
+/// behind set-up, the catalogue, the pages and the import warning.
+export interface Advice {
+  /// The version to play.
+  pick: boolean;
+  /// For its tile in the catalogue, or empty.
+  badge: string;
+  tone: string;
+  /// What it is known to do wrong, or empty.
+  problem: string;
+  /// Why it is the one to play, or which one is. May be empty.
+  says: string;
 }
 
 /// "Played in Omoio" and what was seen, for a game on Omoio's own short
@@ -152,13 +182,22 @@ export interface Played {
   reason: string;
 }
 
-export function listGames(): Promise<Game[]> {
-  return invoke("list_games");
+let newestList: Promise<Game[]>;
+
+/// A list asked for before the newest one can be answered after it, so an
+/// older ask gets the newest answer too, and never puts an old list back.
+export async function listGames(): Promise<Game[]> {
+  let asked = (newestList = invoke<Game[]>("list_games"));
+  for (;;) {
+    const games = await asked;
+    if (asked === newestList) return games;
+    asked = newestList;
+  }
 }
 
 /// Set once when reading the library had to keep a copy of it, otherwise null.
 export function libraryNotice(): Promise<string | null> {
-  return invoke("library_notice");
+  return inWords("library_notice");
 }
 
 /// A game Omoio had unpacked before it was closed is in the library now.
@@ -166,7 +205,11 @@ export function onLibraryChanged(handler: () => void): Promise<UnlistenFn> {
   return listen("library-changed", () => handler());
 }
 
-export function importGame(path: string): Promise<Game> {
+/// The game that came in, or the one that got the update or add-ons picked,
+/// which `added` then says.
+export type Imported = Game & { added: { heading: string; said: string[] } | null };
+
+export function importGame(path: string): Promise<Imported> {
   return invoke("import_game", { path });
 }
 
@@ -183,19 +226,20 @@ export interface ImportWarning {
   console: Console;
   console_name: string;
   /// "Omoio's portal menu doesn't work in Skylanders SuperChargers on the
-  /// PS3, so you can't put figures on the portal." Said first. Empty when
-  /// the menu works or the game has no portal.
+  /// PS3, so you can only play it with a portal of your own, which hasn't
+  /// been tried yet." Said first. Empty when the menu works or the game has
+  /// no portal.
   portal: string;
   /// "RPCS3 rates it Ingame: it starts, but you may hit problems before the
   /// end." Empty when only the portal is warned about.
   rating: string;
   /// A problem the game is known to have on this console: "In RPCS3 the
-  /// picture can freeze at random while the sound plays on. The Wii version
-  /// runs better." Empty for a game with none.
+  /// picture can freeze at random while the sound plays on." Empty for a game with none.
   problem: string;
   /// "The Wii U version is rated Playable in Cemu.", or with a portal
-  /// warning "The portal menu works in the Wii U version." Empty when there
-  /// is no such version.
+  /// warning "The portal menu works in the Wii U version." For a toy game,
+  /// the version Omoio recommends, or that this is it. Empty when there is no
+  /// such version.
   better: string;
   /// For Imaginators, what works of the Senseis and Creation Crystals an
   /// emulator makes. Empty for any other game.
@@ -215,6 +259,12 @@ export function importCheck(path: string): Promise<ImportCheck> {
   return invoke("import_check", { path });
 }
 
+/// The console something that couldn't be imported is for. Null when nothing
+/// says.
+export function importConsole(path: string): Promise<Console | null> {
+  return invoke("import_console", { path });
+}
+
 /// The same warning for a game already in the library.
 export function gameWarning(titleId: string): Promise<ImportWarning | null> {
   return invoke("game_warning", { titleId });
@@ -228,8 +278,8 @@ export function launchGame(titleId: string): Promise<void> {
   return invoke("launch_game", { titleId });
 }
 
-/// Why the game would start with part of it gone, or with nobody answering
-/// player 1, asked before Play. The text says it all on its own. Null when
+/// Why the game would end another one left open, start with part of it gone,
+/// or with nobody answering player 1, asked before Play. The text says it all on its own. Null when
 /// all is well.
 export function launchWarning(titleId: string): Promise<{ title: string; text: string } | null> {
   return invoke("launch_warning", { titleId });
@@ -268,6 +318,21 @@ export function restartBlocked(): Promise<string | null> {
   return invoke("restart_blocked");
 }
 
+/// Writes a step of Omoio's own update in its log.
+export function noteUpdate(what: string): Promise<void> {
+  return invoke("note_update", { what });
+}
+
+/// The version whose installer is about to start, or null when it didn't.
+export function updateStarts(version: string | null): Promise<void> {
+  return invoke("update_starts", { version });
+}
+
+/// The version an installer was started for that didn't go in, told once.
+export function updateMissed(): Promise<string | null> {
+  return invoke("update_missed");
+}
+
 export function playingGame(): Promise<Playing | null> {
   return invoke("playing_game");
 }
@@ -275,7 +340,7 @@ export function playingGame(): Promise<Playing | null> {
 /// What to say while the running game is prepared for its first start, and
 /// null once it has been.
 export function firstStart(): Promise<string | null> {
-  return invoke("first_start");
+  return inWords("first_start");
 }
 
 export function setGameFullscreen(fullscreen: boolean): Promise<void> {
@@ -303,9 +368,10 @@ export function onGameFullscreen(handler: (on: boolean) => void): Promise<Unlist
 }
 
 /// Once a game has started, when its emulator couldn't find a player's
-/// controller. The message is worded for the person playing.
+/// controller, or a run's figure couldn't be saved. The message is worded for
+/// the person playing.
 export function onPadNotFound(handler: (message: string) => void): Promise<UnlistenFn> {
-  return listen<string>("pad-not-found", (event) => handler(event.payload));
+  return listen<string>("pad-not-found", (event) => handler(said(event.payload)));
 }
 
 /// When the emulator wouldn't start the game and said why, right before
@@ -321,7 +387,21 @@ export interface Refused {
 }
 
 export function onGameRefused(handler: (refused: Refused) => void): Promise<UnlistenFn> {
-  return listen<Refused>("game-refused", (event) => handler(event.payload));
+  return listen<Refused>("game-refused", ({ payload }) => handler({ ...payload, message: said(payload.message) }));
+}
+
+/// A game whose window is long in coming, with its emulator stuck before it.
+/// Nothing is stopped until the player says so, with `stopGame`. Sent again
+/// after as long a wait. The message is worded for the person playing.
+export interface HeldUp {
+  title_id: string;
+  title: string;
+  emulator: string;
+  message: string;
+}
+
+export function onGameHeldUp(handler: (heldUp: HeldUp) => void): Promise<UnlistenFn> {
+  return listen<HeldUp>("game-held-up", ({ payload }) => handler({ ...payload, message: said(payload.message) }));
 }
 
 /// Puts one Wii U game on OpenGL. Its settings can put it back.
@@ -415,14 +495,26 @@ export interface GameSettings {
   chosen: ChosenSettings;
   /// Why Omoio set any of them itself, by key.
   reasons: Record<string, string>;
+  /// The ones among them that are Omoio's while nothing is chosen, rather than
+  /// the emulator's own default.
+  omoio_defaults: string[];
   /// The groups the Common tab shows, in order.
   common_groups: string[];
   /// How large the game is drawn, as one choice above the settings.
   picture: Picture | null;
-  /// The switch for 60 frames a second, where a community pack offers it.
-  /// "own" is on with choices only Community packs changes. `about` is its
-  /// makers' own words, which say what goes wrong with it.
-  smooth: { now: "off" | "on" | "own"; about: string } | null;
+  /// How many frames a second it runs at, where a community pack offers more.
+  smooth: Smooth | null;
+}
+
+export interface Smooth {
+  /// Null at the game's own rate.
+  now: number | null;
+  /// Those to choose from above that, lowest first.
+  rates: number[];
+  /// The most this screen shows. Null when Windows doesn't say.
+  screen: number | null;
+  /// What goes wrong in the game with it.
+  about: string;
 }
 
 export interface Picture {
@@ -439,7 +531,69 @@ export interface Picture {
 }
 
 /// The one setting that is Omoio's own rather than the emulator's.
-const OWN_PORTAL = "Controls\nPortal";
+export const OWN_PORTAL = "Controls\nPortal";
+
+/// The player's own Portal of Power (real_portal.rs).
+export interface RealPortal {
+  state: "not-plugged-in" | "needs-getting-ready" | "ready" | "not-all-ready" | "replug" | "wrong-kind" | "game-runs";
+  /// The state in a few words, and what to know about it.
+  short: string;
+  text: string;
+  /// What else to know, for the pages. The card leaves it out.
+  more: string;
+  /// What the button beside it does.
+  can: "get-ready" | "put-back" | null;
+}
+
+const portalSaid = (portal: RealPortal): RealPortal => ({ ...portal, short: said(portal.short), text: said(portal.text), more: said(portal.more) });
+
+export async function realPortal(): Promise<RealPortal> {
+  return portalSaid(await invoke("real_portal"));
+}
+
+/// Switches it to the driver games need. Windows asks for permission first,
+/// and why nothing was changed comes back in words for the player.
+export async function getPortalReady(): Promise<RealPortal> {
+  return portalSaid(await invoke("get_portal_ready"));
+}
+
+/// Gives it Windows' usual driver back, asked for in the same way.
+export async function putPortalBack(): Promise<RealPortal> {
+  return portalSaid(await invoke("put_portal_back"));
+}
+
+/// Windows got its yes, and the driver is being switched.
+export function onPortalSwitching(handler: () => void): Promise<UnlistenFn> {
+  return listen("portal-switching", () => handler());
+}
+
+/// A portal was plugged in (true) or pulled out (false).
+export function onPortalPlugged(handler: (pluggedIn: boolean) => void): Promise<UnlistenFn> {
+  return listen<boolean>("portal-plugged", ({ payload }) => handler(payload));
+}
+
+export function setAskAboutPortal(ask: boolean): Promise<void> {
+  return invoke("ask_about_portal", { ask });
+}
+
+/// The Skylanders games in the library, and how many of them are set to the
+/// player's own portal (own_portal.rs).
+export interface OwnPortalGames {
+  all: number;
+  own: number;
+  /// Which of them turn older portals away, or empty.
+  takes: string;
+}
+
+const gamesSaid = (games: OwnPortalGames): OwnPortalGames => ({ ...games, takes: said(games.takes) });
+
+export async function ownPortalGames(): Promise<OwnPortalGames> {
+  return gamesSaid(await invoke("own_portal_games"));
+}
+
+export async function setOwnPortalGames(own: boolean): Promise<OwnPortalGames> {
+  return gamesSaid(await invoke("set_own_portal_games", { own }));
+}
 
 /// Whether the emulator's own settings are still to come. RPCS3 has none to
 /// offer until it has run once.
@@ -456,8 +610,60 @@ export function setPicture(titleId: string, value: string): Promise<void> {
   return invoke("set_picture", { titleId, value });
 }
 
-export function setSmooth(titleId: string, on: boolean): Promise<void> {
-  return invoke("set_smooth", { titleId, on });
+/// Null puts it back to the game's own rate.
+export function setSmooth(titleId: string, rate: number | null): Promise<void> {
+  return invoke("set_smooth", { titleId, rate });
+}
+
+/// The setting for texture files of the player's own, where a game has one.
+export const OWN_TEXTURES = "Video_Settings\nHiresTextures";
+
+/// How many of them a game has.
+export function ownTextures(titleId: string): Promise<number> {
+  return invoke("own_textures", { titleId });
+}
+
+export function openOwnTextures(titleId: string): Promise<void> {
+  return invoke("open_own_textures", { titleId });
+}
+
+/// One row of "Runs slowly?" (src-tauri/src/slow.rs).
+export interface SlowRow {
+  id: string;
+  name: string;
+  /// What it is set to now, or empty.
+  now: string;
+  text: string;
+  /// Empty for a row that only tells.
+  button: string;
+  /// What the button opens in place of changing something: "settings", or
+  /// another game by its title id.
+  opens: string;
+}
+
+export interface Slow {
+  about: string;
+  rows: SlowRow[];
+  /// Said below the rows, or empty.
+  note: string;
+  /// How the change just made went.
+  said: string;
+}
+
+const slowSaid = ({ about, rows, note, said: went }: Slow): Slow => ({
+  about: said(about),
+  rows: rows.map((row) => ({ ...row, name: said(row.name), now: saidAs(row.now, "slow"), text: said(row.text), button: said(row.button) })),
+  note: said(note),
+  said: said(went),
+});
+
+export async function slowSteps(titleId: string): Promise<Slow> {
+  return slowSaid(await invoke("slow_steps", { titleId }));
+}
+
+/// Does what the button of that row says.
+export async function slowChange(titleId: string, id: string): Promise<Slow> {
+  return slowSaid(await invoke("slow_change", { titleId, id }));
 }
 
 /// How many bytes of the graphics made ready for a game can be cleared.
@@ -491,8 +697,14 @@ export interface Settings {
   hold_rpcs3: boolean;
   /// Leave the toy menus out of streams, recordings and screenshots.
   hide_menu_from_capture: boolean;
+  /// Keep the portal menu's tabs to the figures of the game being played.
+  own_figures_only: boolean;
+  /// Leave the special editions out of the portal menu, but for saved ones.
+  hide_special_editions: boolean;
   /// The toys whose first-time guide has been shown.
   toy_guides_seen: Toy[];
+  /// Whether Omoio asks to get a real portal ready when it finds one.
+  ask_about_portal: boolean;
   /// Skylanders among the places at the top, once one has been played.
   show_skylanders: boolean;
   keep_sessions: number;
@@ -505,6 +717,9 @@ export interface Settings {
   /// The language games start in, by LanguageChoice id. Absent while each
   /// emulator keeps its own.
   game_language?: string;
+  /// The language Omoio is in. Absent for someone who had Omoio before it had
+  /// languages, whose Omoio is in English.
+  omoio_language?: LanguageId | "windows";
   /// The kind of pad every pad's buttons are named as. Absent while they go
   /// by the pad.
   buttons_shown_as?: string;
@@ -512,6 +727,24 @@ export interface Settings {
 
 export function getSettings(): Promise<Settings> {
   return invoke("get_settings");
+}
+
+/// The language Omoio is in, or "windows" to go by Windows. The page has
+/// to load again after.
+export function setLanguage(id: string): Promise<void> {
+  return invoke("set_language", { id });
+}
+
+/// Windows' language, for someone whose Omoio is in English only because it
+/// had no other. Given out once, so it is asked for when it can be shown.
+export function languageOffer(): Promise<{ id: LanguageId; words: string } | null> {
+  return invoke("language_offer");
+}
+
+/// Whether to ask the player to support Omoio, after some hours of play.
+/// True once, so it is asked for when it can be shown.
+export function supportOffer(): Promise<boolean> {
+  return invoke("support_offer");
 }
 
 /// Whether this version of Omoio has news its player hasn't been shown.
@@ -552,6 +785,14 @@ export function setToyGuideSeen(toy: Toy): Promise<void> {
 
 export function setHideMenuFromCapture(on: boolean): Promise<void> {
   return invoke("set_hide_menu_from_capture", { on });
+}
+
+export function setOwnFiguresOnly(on: boolean): Promise<void> {
+  return invoke("set_own_figures_only", { on });
+}
+
+export function setHideSpecialEditions(on: boolean): Promise<void> {
+  return invoke("set_hide_special_editions", { on });
 }
 
 export function setAutoUpdate(on: boolean): Promise<void> {
@@ -636,7 +877,7 @@ export function setGamesFolder(path: string): Promise<void> {
   return invoke("set_games_folder", { path });
 }
 
-export function importArchive(path: string): Promise<Game> {
+export function importArchive(path: string): Promise<Imported> {
   return invoke("import_archive", { path });
 }
 
@@ -652,6 +893,27 @@ export function importRoom(paths: string[]): Promise<ImportRoom | null> {
   return invoke("import_room", { paths });
 }
 
+/// The same paths with updates and add-ons last, so each comes after its game.
+export function extrasLast(paths: string[]): Promise<string[]> {
+  return invoke("extras_last", { paths });
+}
+
+/// The updates and add-ons in a game's emulator, in bytes. `elsewhere` says
+/// why they can't be removed from here, when they can't.
+export interface ExtrasThere {
+  bytes: number;
+  elsewhere: string | null;
+}
+
+/// Null with none.
+export function extrasThere(titleId: string): Promise<ExtrasThere | null> {
+  return invoke("extras_there", { titleId });
+}
+
+export function removeExtras(titleId: string): Promise<void> {
+  return invoke("remove_extras", { titleId });
+}
+
 /// Before the first of a new import's calls: a Cancel from then on counts.
 export function beginImport(): Promise<void> {
   return invoke("begin_import");
@@ -662,7 +924,8 @@ export function cancelImport(): Promise<void> {
 }
 
 export interface ImportProgress {
-  stage: "unpacking" | "identifying";
+  /// "checking" reads a copy unpacked before, to see that it is the same.
+  stage: "checking" | "unpacking" | "identifying" | "copying";
   bytes: number;
   total: number;
 }
@@ -673,6 +936,18 @@ export function onImportProgress(handler: (progress: ImportProgress) => void): P
 
 export function getFirmwareVersion(): Promise<string | null> {
   return invoke("get_firmware_version");
+}
+
+/// What is in the Downloads folder of the firmware the player gets from Sony.
+export type FoundFirmware =
+  | { state: "nothing" | "coming" }
+  | { state: "ready"; path: string; version: string }
+  | { state: "unfit"; says: string };
+
+/// Looks once, after a moment unless it is the first look.
+export async function lookForFirmware(begin: boolean): Promise<FoundFirmware> {
+  const found = await invoke<FoundFirmware>("look_for_firmware", { begin });
+  return found.state === "unfit" ? { ...found, says: said(found.says) } : found;
 }
 
 export function installFirmware(path: string): Promise<string> {
@@ -731,6 +1006,10 @@ export interface Pack {
   needs: string | null;
   /// Why it is on without being asked, when it is.
   on_because: string | null;
+  /// What it can do that switching it off doesn't undo.
+  warning: string | null;
+  /// The player added it, and can remove it again.
+  added: boolean;
   choices: PackChoice[];
 }
 
@@ -751,6 +1030,11 @@ export interface Packs {
   /// They come with the emulator, as Dolphin's do, so there is nothing to
   /// download or check for.
   with_emulator: boolean;
+  /// Whether the player can add a pack of their own.
+  can_add: boolean;
+  /// An update kept the player's old packs in a folder of their own, and they
+  /// haven't been told yet.
+  kept_aside: boolean;
   packs: Pack[];
 }
 
@@ -767,6 +1051,55 @@ export function communityPacks(titleId: string, console?: Console): Promise<Pack
 
 export function setCommunityPack(titleId: string, change: PackChange): Promise<void> {
   return invoke("set_community_pack", { titleId, change });
+}
+
+/// A pack among what was dropped on the window.
+export interface DroppedPack {
+  /// Empty when it can't be told before it is unpacked.
+  name: string;
+  /// The games in the library it is for.
+  games: string[];
+  /// Which game it is for shows only once it is unpacked.
+  game_unknown: boolean;
+  /// Why it can't be added, when it can't.
+  why: string | null;
+}
+
+/// Null for anything that is no pack.
+export async function droppedPack(path: string): Promise<DroppedPack | null> {
+  const pack = await invoke<DroppedPack | null>("dropped_pack", { path });
+  return pack && { ...pack, why: pack.why && said(pack.why) };
+}
+
+/// A pack that was added, and one of the games it is for.
+export interface AddedPack {
+  name: string;
+  title_id: string;
+  title: string;
+  console: Console;
+}
+
+/// Adds a pack of the player's own, from a .zip, a .7z or a folder, to a game
+/// or, without one, to whichever game in the library it is for. Its progress
+/// comes as the download's does, and `cancelCommunity` stops it.
+export function addCommunityPack(path: string, titleId: string | null): Promise<AddedPack> {
+  return invoke("add_community_pack", { path, titleId });
+}
+
+export function openKeptPacks(console: Console): Promise<void> {
+  return invoke("open_kept_packs", { console });
+}
+
+export function keptPacksTold(console: Console): Promise<void> {
+  return invoke("kept_packs_told", { console });
+}
+
+/// The heading over packs the community's download didn't bring, as Rust says
+/// it in `kind`.
+export const ADDED_BY_YOU = "Added by you";
+
+export function removeCommunityPack(titleId: string, id: string): Promise<void> {
+  return invoke("remove_community_pack", { titleId, id });
 }
 
 /// Downloads the newest packs for a console's emulator. Returns how many
@@ -795,6 +1128,7 @@ export interface ScanResult {
   /// Games the library had without their files, which play again now.
   found_again: number;
   already_there: number;
+  /// What was left out for a reason not counted below.
   not_games: number;
   /// PS3 disc images left out because their key file isn't beside them.
   encrypted: number;
@@ -808,6 +1142,8 @@ export interface ScanResult {
   encrypted_3ds: number;
   packages: number;
   compressed_3ds: number;
+  /// .zip, .7z and .rar files a scan met and didn't open.
+  archives: number;
   cancelled: boolean;
   /// The games added that may not run well.
   warnings: ImportWarning[];
@@ -815,6 +1151,129 @@ export interface ScanResult {
 
 export function scanFolder(path: string): Promise<ScanResult> {
   return invoke("scan_folder", { path });
+}
+
+/// A copy of an emulator the player had before Omoio.
+export interface OldEmulator {
+  copy: number;
+  name: string;
+  console: Console;
+  folder: string;
+}
+
+/// Those Windows knows of, and any picked since Omoio started. Reads nothing
+/// in them.
+export function oldEmulators(): Promise<OldEmulator[]> {
+  return invoke("old_emulators");
+}
+
+export function chooseOldEmulator(path: string): Promise<OldEmulator> {
+  return invoke("choose_old_emulator", { path });
+}
+
+/// One thing that can come over, by the number `bringOver` takes. That number
+/// is another after the next look, and `key` stays: the same game's saves in
+/// two old copies have the same.
+export interface OldRow {
+  id: number;
+  key: string;
+  name: string;
+  /// Where in the old copy a save is, such as "slot B", when that has to be
+  /// told.
+  place: string | null;
+  bytes: number;
+  /// When a save was last changed, and Omoio's own for the same game.
+  changed: number;
+  ours: number | null;
+  /// How many trophies are unlocked in the old set and in Omoio's, where
+  /// both have some.
+  unlocked: [number, number] | null;
+  /// How much longer a game was played than what came over before.
+  seconds: number;
+  /// Brought over once already, and Omoio's is another now.
+  before: boolean;
+  /// A pack for a game Omoio has, where it may have been switched off.
+  unsure: boolean;
+}
+
+export interface OldCard extends OldEmulator {
+  installed: boolean;
+  users: [string, string][];
+  user: string | null;
+  keys: OldRow[];
+  games: OldRow[];
+  saves: OldRow[];
+  trophies: OldRow[];
+  both_trophies: OldRow[];
+  figures: OldRow[];
+  time: OldRow[];
+  packs: OldRow[];
+  /// Whether figures are played with in this emulator at all.
+  portal: boolean;
+  /// Whether the emulator remembers where figures are.
+  knows_figures: boolean;
+  /// The folder picked last for them has none.
+  no_figures: boolean;
+  /// Games that can't be added, each with why.
+  refused: [string, string][];
+  /// Saves and games of the player's that stay, and what else does.
+  left: string[];
+  stays: string[];
+  problems: string[];
+}
+
+/// `open` is an old emulator that has to be closed first.
+export interface OldLook {
+  open: string | null;
+  cards: OldCard[];
+  drive: string;
+  free: number | null;
+}
+
+/// Whose saves to look at and which folders to look for figures in, where
+/// that was chosen.
+export interface OldChoice {
+  copy: number;
+  user: string | null;
+  figures: string[];
+}
+
+export function lookOver(choices: OldChoice[]): Promise<OldLook> {
+  return invoke("look_over", { choices });
+}
+
+export interface Brought {
+  open: string | null;
+  keys: number;
+  games: number;
+  saves: number;
+  kept: number;
+  trophies: number;
+  figures: number;
+  /// Games whose play time came over, and packs that are now on.
+  time: number;
+  packs: number;
+  ps3_saves: boolean;
+  failed: [string, string][];
+  stopped: boolean;
+  why: string | null;
+  inside: [string, number][];
+}
+
+/// Brings what was picked over, with the old save in use for the games in
+/// `useTheirs`. `cancelImport` stops it after the thing it is on.
+export function bringOver(picked: number[], useTheirs: number[]): Promise<Brought> {
+  return invoke("bring_over", { picked, useTheirs });
+}
+
+export interface BringOverProgress {
+  stage: "reading" | "games" | "saves" | "trophies" | "figures" | "rest";
+  done: number;
+  total: number;
+}
+
+export function onBringOverProgress(handler: (progress: BringOverProgress) => void): Promise<UnlistenFn> {
+  return listen<BringOverProgress>("bring-over-progress", (event) => handler(event.payload));
 }
 
 export function onScanProgress(handler: (progress: ScanProgress) => void): Promise<UnlistenFn> {
@@ -876,12 +1335,15 @@ export interface SaveBackup {
   automatic: boolean;
   /// What the game had before another copy was put back.
   replaced: boolean;
+  /// From the emulator the player had before Omoio.
+  brought: boolean;
 }
 
 /// Whether the game has saved anything, the copies kept, and why Omoio took
-/// none after it was last played, if it couldn't.
-export function gameSaves(titleId: string): Promise<[boolean, SaveBackup[], string | null]> {
-  return invoke("game_saves", { titleId });
+/// none after it was last played or couldn't look the game up, if so.
+export async function gameSaves(titleId: string): Promise<[boolean, SaveBackup[], string | null]> {
+  const [any, copies, why] = await invoke<[boolean, SaveBackup[], string | null]>("game_saves", { titleId });
+  return [any, copies, why && said(why)];
 }
 
 /// Omoio copied a game's saves after it was played.
@@ -925,6 +1387,12 @@ export function backUpSaves(titleId: string): Promise<SaveBackup | null> {
 
 export function restoreSaves(titleId: string, made: number): Promise<void> {
   return invoke("restore_saves", { titleId, made });
+}
+
+/// Clears the game's saves once they are copied, so it begins as new. Resolves
+/// to the copy, or null when nothing was saved.
+export function startSavesOver(titleId: string): Promise<SaveBackup | null> {
+  return invoke("start_saves_over", { titleId });
 }
 
 /// Copies a backup into a folder made in `folder`, and says what it is called.
@@ -994,6 +1462,18 @@ export function finishSetup(): Promise<void> {
   return invoke("finish_setup");
 }
 
+/// A toy game set-up can be answered with, and the version to play.
+export interface ToyVersion {
+  name: string;
+  console: Console;
+  console_name: string;
+  why: string;
+}
+
+export function toyVersions(): Promise<ToyVersion[]> {
+  return invoke("toy_versions");
+}
+
 export interface PendingUpdate {
   title_id: string;
   title: string;
@@ -1056,6 +1536,9 @@ export interface Listing {
   /// For a game played in Omoio, what its card and page say beside `status`,
   /// which stays the list's own. Null for any other game.
   tested: Played | null;
+  /// Whether this is the version of a toy game to play. Null for any other
+  /// game.
+  advice: Advice | null;
 }
 
 export interface CatalogueFilter {
@@ -1170,12 +1653,21 @@ export interface ControllerView {
   /// pressing Play will set up.
   saved: boolean;
   own: boolean;
+  /// Every game with a layout of its own, by title id.
+  own_layouts: string[];
+  /// The emulator this game plays on a layout made in, in place of these
+  /// players.
+  made_in: string | null;
   /// Every place a layout covers.
   inputs: string[];
   consoles: ConsoleButtons[];
   keyboard: KeyboardChoices;
   /// Game controllers Windows lists while Omoio shows none.
   unread: number;
+  /// A Switch 2 controller is plugged in, which Omoio can't read.
+  switch_2: boolean;
+  /// The pads plugged in whose buttons Omoio may read as others.
+  in_doubt: { name: string; eight_bit_do: boolean }[];
 }
 
 export function controllerView(titleId: string): Promise<ControllerView> {
@@ -1203,6 +1695,11 @@ export function saveController(
   return invoke("save_controller", { titleId, number, pad, buttons, mouse: mouse ?? null });
 }
 
+/// Gives every game's players back what `controllerView` had for them.
+export function undoControllers(players: PlayerSetup[]): Promise<void> {
+  return invoke("undo_controllers", { players });
+}
+
 export function forgetController(titleId: string): Promise<void> {
   return invoke("forget_controller", { titleId });
 }
@@ -1228,6 +1725,12 @@ export function padBatteries(): Promise<{ low: string[]; news: string[] }> {
 /// The pads plugged in right now.
 export function padsConnected(): Promise<Pad[]> {
   return invoke("pads_connected");
+}
+
+/// Those of them the player can be asked to press a button on. Big Picture
+/// doesn't open by its two buttons for a moment after each asking.
+export function padsToPress(): Promise<Pad[]> {
+  return invoke("pads_to_press");
 }
 
 /// One of the user's figure files, kept in Omoio's figures folder.
@@ -1267,6 +1770,8 @@ export interface Figure {
   /// Null for a file that isn't a figure Omoio knows.
   id: number | null;
   variant: number | null;
+  /// The Skylanders game it was made for.
+  game: SkylandersGame | null;
   /// A file the user brought, rather than one the emulator made.
   brought: boolean;
   /// The character's plain figure, whichever number its emulator gave it.
@@ -1288,6 +1793,8 @@ export interface Figure {
   casing: Casing | null;
   /// The villain a Trap Team trap holds, read from the trap's own data.
   holds: Trapped | null;
+  /// A trap known to hold no villain. One that can't be read now isn't.
+  empty: boolean;
   favourite: boolean;
   /// On the running game's portal at some time since the game started.
   been_on: boolean;
@@ -1313,6 +1820,9 @@ export interface Villain {
   name: string;
   /// null for Kaos, who only fits his own trap.
   element: FigureElement | null;
+  /// Where the quest that evolves it is. `chapter` is null for the Academy and
+  /// the levels sold apart from the story, `giver` where it isn't sure.
+  quest: { chapter: number | null; place: string; giver: string | null };
   caught: boolean;
   trap: {
     name: string;
@@ -1322,12 +1832,24 @@ export interface Villain {
     /// The trap's own element, null for the Kaos trap.
     element: FigureElement | null;
     variant_form: boolean;
+    /// Its quest is done. The game keeps that in the trap, so the same villain
+    /// caught in another is not evolved there.
     evolved: boolean;
+    /// A trap of the game mode that is on, not one of the saved ones.
+    of_run: boolean;
+    /// The game has since put the villain in another saved trap, and this one
+    /// says it still holds it until it is on the portal again.
+    older: boolean;
   } | null;
 }
 
 export function villains(): Promise<Villain[]> {
   return invoke("villains");
+}
+
+/// The traps of the game mode that is on, each with its emulator's name.
+export function runTraps(): Promise<Figure[]> {
+  return invoke("run_traps");
 }
 
 /// Resolves to how many were added.
@@ -1380,9 +1902,15 @@ export function startFigureOver(
   return invoke("start_figure_over", { path, slot, character });
 }
 
-/// The Skylanders to offer to bring back, the best first: the file of each,
-/// or a swapper's two.
-export function lastFigure(): Promise<string[][]> {
+/// A Skylander to offer to bring back: its file or a swapper's two, and the
+/// files of those that were on when it came off.
+export interface LastFigure {
+  files: string[];
+  beside: string[];
+}
+
+/// The Skylanders to offer to bring back, the best first.
+export function lastFigure(): Promise<LastFigure[]> {
   return invoke("last_figure");
 }
 
@@ -1455,6 +1983,8 @@ export interface Character {
 /// A character as the portal menu lists it: what the game reads, with the
 /// element and kind that decide its tab.
 export interface Offer extends Character {
+  /// The Skylanders game it was made for.
+  game: SkylandersGame;
   /// The character's plain figure, whichever number its emulator gives it.
   plain: boolean;
   element: FigureElement | null;
@@ -1481,6 +2011,8 @@ export interface Offer extends Character {
   edition: Edition | null;
   /// A special edition that looks like the ordinary figure in the game.
   same_look: boolean;
+  /// The name on a trap's box, which Dolphin's list calls something else.
+  box_name: string | null;
 }
 
 /// The special editions: made for a day of the year, Legendary, with a look
@@ -1510,18 +2042,18 @@ export function portalGame(): Promise<SkylandersGame | null> {
 /// in the PS3 version." `null` where it works.
 /// Said when a pad was plugged in after the running game started.
 export function latePadNote(): Promise<string | null> {
-  return invoke("late_pad_note");
+  return inWords("late_pad_note");
 }
 
 export function portalMenuNote(): Promise<string | null> {
-  return invoke("portal_menu_note");
+  return inWords("portal_menu_note");
 }
 
 /// Whether the running game takes the figures its emulator makes. Imaginators
 /// checks a factory signature on its own figures, which a made one can't
 /// carry, and a community pack, named in `pack`, takes that check away.
 export interface MadeFigures {
-  check: "none" | "passed" | "next_start" | "off" | "not_downloaded" | "missing";
+  check: "none" | "passed" | "next_start" | "off" | "not_downloaded" | "missing" | "never";
   pack: string;
 }
 
@@ -1588,10 +2120,12 @@ export interface ToyOffer extends ToyFigure {
   places: number[];
 }
 
-/// A new figure on its toy: its file, and what each place holds now.
+/// A figure put on its toy: its file, what each place holds now, and whether
+/// the figure that came off for it, if any, was saved.
 export interface ToyMade {
   path: string;
   places: string[];
+  saved: boolean;
 }
 
 /// One of the player's figure files for the running game's toy.
@@ -1608,6 +2142,8 @@ export interface ToyFile {
   recent: boolean;
   /// Named by the player in the menu, so its name is the one to show.
   named: boolean;
+  /// A Blank Tag the game has built on, with what not known yet.
+  built: boolean;
 }
 
 /// The running game's toy, and for Disney Infinity which game it is. Null
@@ -1622,8 +2158,8 @@ export function toyPlaces(): Promise<string[]> {
   return invoke("toy_places");
 }
 
-/// `place` counts from 0. Resolves to what the places hold afterwards.
-export function toyLoad(place: number, path: string): Promise<string[]> {
+/// `place` counts from 0.
+export function toyLoad(place: number, path: string): Promise<ToyMade> {
   return invoke("toy_load", { place, path });
 }
 
@@ -1862,16 +2398,23 @@ export interface EmulatorVersion {
   chosen: boolean;
   /// It is the emulator's own release, where Omoio has its own build too.
   official: boolean;
+  /// It is a faster build of Omoio's own that is still being tested. Null
+  /// when it isn't and there is none to switch to.
+  faster: boolean | null;
 }
 
 export function emulatorVersions(): Promise<EmulatorVersion[]> {
   return invoke("emulator_versions");
 }
 
-/// `official` switches to the official Cemu or back to Omoio's own build.
-/// Left out, it installs whichever was chosen last.
-export function installCemu(official?: boolean): Promise<string> {
-  return invoke("install_cemu", { official });
+/// Omoio's usual build of Cemu, the official one, and Omoio's faster one that
+/// is still being tested.
+export type CemuBuild = "omoio" | "official" | "faster";
+
+/// `build` switches to another Cemu. Left out, it installs whichever was
+/// chosen last.
+export function installCemu(build?: CemuBuild): Promise<string> {
+  return invoke("install_cemu", { build });
 }
 
 export function cancelCemuInstall(): Promise<void> {
@@ -1886,41 +2429,6 @@ export function cemuKeys(): Promise<number> {
 /// Resolves to how many of the file's keys were new.
 export function addCemuKeys(path: string): Promise<number> {
   return invoke("add_cemu_keys", { path });
-}
-
-/// A game's save in the user's own Cemu, and whether Omoio's Cemu has one:
-/// none yet, the same files, or a save of its own.
-export interface OwnCemuSave {
-  title_id: string;
-  name: string | null;
-  state: "new" | "same" | "differs";
-}
-
-/// What the user's own Cemu has to bring over to Omoio's.
-export interface OwnCemu {
-  /// The folder its keys and saves were found in.
-  folder: string;
-  /// Keys Omoio's Cemu doesn't have yet.
-  keys: number;
-  keys_problem: string | null;
-  saves: OwnCemuSave[];
-}
-
-/// Only reads the folder picked.
-export function lookAtOwnCemu(path: string): Promise<OwnCemu> {
-  return invoke("look_at_own_cemu", { path });
-}
-
-/// Copies the keys, and the saves of games Omoio's Cemu has none for.
-/// Overwrites nothing. Resolves to how many of each were copied.
-export function bringOwnCemu(path: string): Promise<{ keys: number; saves: number }> {
-  return invoke("bring_own_cemu", { path });
-}
-
-/// Puts the user's save for one game in place of Omoio's, which is moved
-/// aside first.
-export function replaceWithOwnSave(path: string, titleId: string): Promise<void> {
-  return invoke("replace_with_own_save", { path, titleId });
 }
 
 export function onCemuInstallProgress(handler: (progress: InstallProgress) => void): Promise<UnlistenFn> {
@@ -2076,12 +2584,16 @@ export interface Here {
   others: Run[];
   /// How many runs there are whose file can't be read.
   unread: number;
+  /// Whether two play now, as far as Omoio can tell: a friend is player 2, or
+  /// a second controller is.
+  two: boolean;
 }
 
 export type RunAction =
   | "chapter"
   | "undo"
   | "pause"
+  | "for_two"
   | { again: { id: number } }
   | { pick: { id: number } }
   | { fell: { id: number } }
@@ -2093,26 +2605,44 @@ export type RunAction =
 export interface ModesSetup {
   game: SkylandersGame;
   without_senseis: boolean;
+  /// Because this version of Imaginators turns away every made one.
+  never_senseis: boolean;
   elements: FigureElement[];
   /// How many Skylanders can be drawn from the player's saved figures.
   saved: number;
   timed: boolean;
+  /// `Here.two`.
+  two: boolean;
   daily: { day: number; rule: DailyRule; next_at: number; tried: boolean };
 }
 
-/// What a game's page shows of its game modes.
-export function gameModes(titleId: string): Promise<{ offered: boolean; on: Run | null }> {
+/// What a game's page shows of its game modes: the one the game starts in,
+/// or with none on, the one left last in it.
+export interface GameModes {
+  offered: boolean;
+  on: Run | null;
+  paused: Run | null;
+}
+
+export function gameModes(titleId: string): Promise<GameModes> {
   return invoke("game_modes", { titleId });
 }
 
+/// Leaves the mode a game would start in, which then waits, or goes back to
+/// the one left last. Only while the game isn't running.
+export function setModeOn(titleId: string, on: boolean): Promise<void> {
+  return invoke("set_mode_on", { titleId, on });
+}
+
 /// Opens the menu at `mode`, or at the run that is on. Resolves to false
-/// when the game isn't running: it opens by itself once the game is up.
-export function startModes(titleId: string, mode: Mode | null): Promise<boolean> {
-  return invoke("start_modes", { titleId, mode });
+/// when the game isn't running: it opens by itself once the game is up. With
+/// `leave` it opens on the question about leaving that run.
+export function startModes(titleId: string, mode: Mode | null, leave = false): Promise<boolean> {
+  return invoke("start_modes", { titleId, mode, leave });
 }
 
 /// What the menu was opened for from a game's page, told once.
-export function modesOpening(): Promise<{ mode: Mode | null } | null> {
+export function modesOpening(): Promise<{ mode: Mode | null; leave: boolean } | null> {
   return invoke("modes_opening");
 }
 
@@ -2136,9 +2666,10 @@ export function runDo(run: string, action: RunAction): Promise<Here> {
   return invoke("run_do", { run, action });
 }
 
-/// Puts a run's Skylander on in `slots`, a swapper's halves in two.
-export function runPutOn(run: string, id: number, seat: number, slots: number[]): Promise<{ names: string[]; here: Here; note: string | null }> {
-  return invoke("run_put_on", { run, id, seat, slots });
+/// Puts a run's Skylander on in `slots`, a swapper's halves in two, in the
+/// version `picked`, or the one it was last on in.
+export function runPutOn(run: string, id: number, seat: number, slots: number[], picked: Character[]): Promise<{ names: string[]; here: Here; note: string | null }> {
+  return invoke("run_put_on", { run, id, seat, slots, picked });
 }
 
 /// Puts anything but a Skylander on for a run with new figures, such as a
@@ -2213,7 +2744,7 @@ export function onCoop(handler: (state: CoopState) => void): Promise<UnlistenFn>
 /// What of a friend's figures, or of this player's own, hasn't come home from
 /// an earlier session, in words. Null while a session is on.
 export function coopWaits(): Promise<string | null> {
-  return invoke("coop_waits");
+  return inWords("coop_waits");
 }
 
 /// `coopWaits` may say something else now.
@@ -2290,6 +2821,40 @@ export function coopJoining(): Promise<boolean> {
 /// send back comes in the state.
 export function coopJoin(code: string): Promise<void> {
   return invoke("coop_join", { code });
+}
+
+/// Asks to come back into the game this player left, without a code.
+export function coopAgain(): Promise<void> {
+  return invoke("coop_again");
+}
+
+/// Whether the running game has to start again before a friend can join it.
+export function coopRestarts(titleId: string, way: Way): Promise<boolean> {
+  return invoke("coop_restarts", { titleId, way });
+}
+
+/// Keeps a place for a friend in the next start of this game.
+export function coopMakeRoom(titleId: string, way: Way): Promise<void> {
+  return invoke("coop_make_room", { titleId, way });
+}
+
+/// Whether a friend can play in the running game.
+export function coopForFriends(): Promise<boolean> {
+  return invoke("coop_for_friends");
+}
+
+/// From a menu over the game: Omoio's window opens what invites a friend.
+export function coopOpenInvite(): Promise<void> {
+  return invoke("coop_open_invite");
+}
+
+export function onCoopOpenInvite(handler: () => void): Promise<UnlistenFn> {
+  return listen("coop-open-invite", () => handler());
+}
+
+/// Stops asking to come back into a game.
+export function coopNotNow(): Promise<void> {
+  return invoke("coop_not_now");
 }
 
 export function coopLeave(): Promise<void> {

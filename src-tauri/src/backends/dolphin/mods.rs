@@ -318,6 +318,8 @@ pub fn list(found: &Found, mods_on: bool) -> Vec<Pack> {
                 applies: true,
                 needs: None,
                 on_because: None,
+                warning: None,
+                added: false,
                 choices: Vec::new(),
             }
         })

@@ -5,6 +5,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
   coopStartGame,
+  onCoopOpenInvite,
   figurePictures,
   gameCompatibility,
   gameTrophies,
@@ -13,7 +14,9 @@ import {
   gameModes,
   launchGame,
   launchWarning,
+  onGameHeldUp,
   onGameRefused,
+  onGameStarted,
   onGameStopped,
   onPadNotFound,
   padsConnected,
@@ -22,6 +25,7 @@ import {
   portalButton,
   resumeGame,
   setBigPicture,
+  setModeOn,
   setStartInBigPicture,
   startModes,
   stopFigurePictures,
@@ -31,6 +35,8 @@ import {
   type Compatibility,
   type Console,
   type Game,
+  type GameModes,
+  type HeldUp,
   type Mode,
   type Pad,
   type PadFamily,
@@ -40,18 +46,19 @@ import {
 import { toyGuide, toyGuideDue, toyGuideRead } from "../components/toyGuide";
 import { fitCovers, placeholderArt, tint } from "../components/art";
 import { copyOffered, figureRead, followRead, gigabytes, picturesAnswered, picturesToOffer, readFigures } from "../components/figureRead";
+import { firmwareIs, firmwareSays, followFirmware, getFirmware, getFirmwareSays, stopLooking } from "../components/firmware";
 import { icon, type IconName, MARK } from "../components/icons";
 import { hasTrophies, trophyProgress } from "../trophies";
 import { onePressAtATime } from "../components/settingRow";
-import { onUpdateChange, readyUpdate, restartToUpdate } from "../components/omoioUpdate";
+import { missedUpdate, onUpdateChange, readyUpdate, restartToUpdate } from "../components/omoioUpdate";
 import * as friend from "../coop/session";
 import { rawgCredit } from "../components/rawgCredit";
-import { INVITE_AGAIN, JOIN, PLAY_WITH, friendName, joinLeft, sessionLine } from "../coop/words";
+import { INVITE, JOIN, JOIN_AGAIN, restartAsk, PLAY_WITH, friendName, joinLeft, sessionLine } from "../coop/words";
 import { friendScreen, type FriendAround } from "./friend";
-import { byPlay, LIBRARY_SORTS, playedText, playTimeText, whenLabel, whenText, type LibrarySort } from "../playTime";
-import { whileStarting } from "../starts";
-import { PAUSES_THE_RUN } from "../components/modesSheet";
-import { MODES } from "../modes/names";
+import { byPlay, LIBRARY_SORTS, playedText, playTimeText, lastLabel, whenText, type LibrarySort } from "../playTime";
+import { isStarting, whileStarting } from "../starts";
+import { PAUSES_THE_OTHER } from "../components/modesSheet";
+import { MODE_KEEPS, MODES } from "../modes/names";
 import { store } from "../state";
 import { focusables, nearest, remember, revealInColumn, revealInRow } from "./focus";
 import { listen, untilLetGo, type Action, type Source } from "./input";
@@ -61,6 +68,8 @@ import { showButtonsAs } from "../components/padNames";
 import { h, navButton, type Choice, type Kit, type Question, type Screen, type Section } from "./kit";
 import { skylandersScreen } from "./skylanders";
 import { gameOptionsScreen, packsScreen, savesScreen, settingsScreen, trophiesScreen, type Category } from "./settings";
+import { slowScreen } from "./slow";
+import { locale, parts, plural, said, saidAs, t } from "../language";
 
 /// Big Picture: Omoio for the sofa. The whole screen, big type, and every
 /// part of it reachable with the d-pad or left stick: the bottom face button
@@ -103,9 +112,11 @@ function playable(game: Game): boolean {
   return game.set_up && game.available;
 }
 
-/// A PS3 game won't start without the firmware. Choosing the file takes a
-/// file picker, which belongs on the desktop, so here it is only said. Not
-/// before RPCS3 is there, and not while the version is still being read.
+const FIRMWARE_FIRST =
+  t("Add PS3 firmware first, then you can play. It's free from Sony. Omoio installs it from your Downloads folder, and opens Sony's page if it isn't there yet. You need a mouse on Sony's page.");
+
+/// A PS3 game won't start without the firmware. Not asked for before RPCS3
+/// is there, and not while the version is still being read.
 function needsFirmware(game: Game): boolean {
   const { rpcs3Version, firmwareVersion } = store.get();
   return game.console === "ps3" && Boolean(rpcs3Version) && firmwareVersion === null;
@@ -114,7 +125,7 @@ function needsFirmware(game: Game): boolean {
 // ---- state ----
 
 const root = h("div", "bp");
-root.setAttribute("aria-label", "Big Picture");
+root.setAttribute("aria-label", t("Big Picture"));
 
 const backdrop = h("div", "bp-backdrop");
 const layers = [h("div", "bp-backdrop-layer"), h("div", "bp-backdrop-layer")];
@@ -144,6 +155,8 @@ let starting: Game | null = null;
 /// Why the start takes minutes, when it does.
 let startingWhy = "";
 let stopping = false;
+/// The question whether to wait for the game being started, while it is asked.
+let heldUp: HeldUp | null = null;
 /// Why the emulator wouldn't start the game, kept until the game stops.
 let refused: Refused | null = null;
 let quitting = false;
@@ -215,12 +228,17 @@ function showBackdrop(titleId: string): void {
 
 async function swapBackdrop(titleId: string): Promise<void> {
   const game = gameById(titleId);
-  const incoming = layers[1 - backdropAt];
-  if (game?.cover) {
-    const img = h("img");
+  const img = game?.cover ? h("img") : null;
+  if (game?.cover && img) {
     img.alt = "";
     img.src = convertFileSrc(game.cover);
     await img.decode().catch(() => {});
+    // Another game's picture may be up by now, on the layer that was free
+    // when this one was asked for.
+    if (backdropGame !== titleId) return;
+  }
+  const incoming = layers[1 - backdropAt];
+  if (game?.cover && img) {
     // RAWG's pictures and a Wii U game's boot picture are large enough to
     // show sharp across a TV. A PS3 icon, 320 pixels wide, or a Wii U icon,
     // 128, is only ever shown blurred.
@@ -232,7 +250,6 @@ async function swapBackdrop(titleId: string): Promise<void> {
     incoming.replaceChildren();
     incoming.style.background = `radial-gradient(ellipse at 70% 20%, ${front}, ${back} 70%)`;
   }
-  if (backdropGame !== titleId) return;
   layers[backdropAt].classList.remove("on");
   incoming.classList.add("on");
   backdropAt = 1 - backdropAt;
@@ -312,7 +329,8 @@ function act(action: Action, from: Source): void {
       else focus(focusables(layer())[0]);
       return;
     case "back":
-      if (starting) void cancelStart();
+      if (heldUp) keepWaiting();
+      else if (starting) void cancelStart();
       else if (modal) modal.cancel();
       else if (menuOpen) closeMenu();
       else back();
@@ -388,20 +406,21 @@ export function sayOverBigPicture(text: string): void {
   void Promise.resolve(arriving).then(() => say(text));
 }
 
-async function play(game: Game): Promise<void> {
+/// `launch` starts it another way than Play does.
+async function play(game: Game, launch?: () => Promise<void>): Promise<void> {
   const { playing } = store.get();
   if (playing?.title_id === game.title_id) return resume();
   if (!playable(game)) return;
   if (playing) {
     ask({
-      title: `Quit ${playing.title}?`,
-      text: `${game.title} starts in its place. Anything not saved in ${playing.title} is lost.`,
-      confirm: "Quit and play",
-      run: () => void start(game),
+      title: t("Quit {title}?", { title: playing.title }),
+      text: t("{title} starts in its place. Anything not saved in {playing} is lost.", { title: game.title, playing: playing.title }),
+      confirm: t("Quit and play"),
+      run: () => void start(game, launch),
     });
     return;
   }
-  await start(game);
+  await start(game, launch);
 }
 
 /// How a toy game is played without its toys: before the first one of each
@@ -412,7 +431,7 @@ async function showToyGuide(game: Game, run: () => void): Promise<void> {
   ask({
     title,
     text: steps.join("\n"),
-    confirm: "Play",
+    confirm: t("Play"),
     starts: true,
     goesOn: true,
     run: () => {
@@ -435,11 +454,11 @@ async function askThenBegin(game: Game, launch?: () => Promise<void>): Promise<v
   }
   if (await picturesToOffer(game)) {
     return ask({
-      title: "Get the figures' pictures first?",
-      text: "Omoio reads them from your copy of the game. Without them the menu shows Omoio's own drawings.",
-      confirm: "Get pictures",
+      title: t("Get the figures' pictures first?"),
+      text: t("Omoio reads them from your copy of the game. Without them the menu shows Omoio's own drawings."),
+      confirm: t("Get pictures"),
       other: {
-        label: "Start without them",
+        label: t("Start without them"),
         run: () => {
           picturesAnswered(game.title_id);
           void start(game, launch);
@@ -455,9 +474,9 @@ async function askThenBegin(game: Game, launch?: () => Promise<void>): Promise<v
   const warning = await launchWarning(game.title_id).catch(() => null);
   if (!warning) return begin(game, launch);
   ask({
-    title: warning.title,
-    text: warning.text,
-    confirm: "Start anyway",
+    title: said(warning.title),
+    text: said(warning.text),
+    confirm: t("Start anyway"),
     starts: true,
     run: () => void begin(game, launch),
   });
@@ -468,16 +487,16 @@ async function askThenBegin(game: Game, launch?: () => Promise<void>): Promise<v
 async function readPictures(game: Game): Promise<void> {
   await readFigures(game.title_id);
   const read = figureRead(game.title_id);
-  if (!read.copy) return say(read.said || (read.got === 1 ? "1 picture" : `${read.got} pictures`));
+  if (!read.copy) return say(said(read.said) || plural(read.got ?? 0, "1 picture", "{n} pictures"));
   const [need, free] = [gigabytes(read.copy.need), gigabytes(read.copy.free)];
-  if (!copyOffered(read)) return say(`Reading the pictures needs ${need} free for a few minutes, and ${free} is free. Free some room first.`);
+  if (!copyOffered(read)) return say(t("Reading the pictures needs {need} free for a few minutes, and {free} is free. Free some room first.", { need, free }));
   // Another question or the game may have come up during the wait. The next
   // press on Get pictures asks this again.
   if (modal || starting || !showing) return;
   ask({
-    title: "Make a temporary copy?",
-    text: `The pictures are packed inside the disc image, so what holds them is copied out first. The copy needs ${need} for a few minutes, and ${free} is free. Omoio deletes it afterwards, and your game stays as it is.`,
-    confirm: "Make a copy",
+    title: t("Make a temporary copy?"),
+    text: t("The pictures are packed inside the disc image, so what holds them is copied out first. The copy needs {need} for a few minutes, and {free} is free. Omoio deletes it afterwards, and your game stays as it is.", { need, free }),
+    confirm: t("Make a copy"),
     run: () => void readPictures(game),
   });
 }
@@ -505,8 +524,10 @@ async function begin(game: Game, launch = () => launchGame(game.title_id)): Prom
     starting = null;
     stopping = false;
     drawStarting();
+    // Its game mode can have been left or gone back to on the way.
+    render(false);
     if (err === "cancelled") return;
-    say(typeof err === "string" ? err : "Couldn't start this game.");
+    say(typeof err === "string" ? err : t("Couldn't start this game."));
   }
 }
 
@@ -515,11 +536,11 @@ async function begin(game: Game, launch = () => launchGame(game.title_id)): Prom
 function sayRefused({ title_id, message, opengl }: Refused): void {
   const game = store.get().games?.find((g) => g.title_id === title_id);
   if (!game) return say(message);
-  if (!opengl) return ask({ title: `${game.title} didn't start`, text: message, confirm: "OK" });
+  if (!opengl) return ask({ title: t("{title} didn't start", { title: game.title }), text: message, confirm: t("OK") });
   ask({
-    title: `Try OpenGL for ${game.title}?`,
-    text: `${message} OpenGL is Cemu's other way to draw. The game keeps it until you change it in its settings.`,
-    confirm: "Try OpenGL",
+    title: t("Try OpenGL for {title}?", { title: game.title }),
+    text: t("{message} OpenGL is Cemu's other way to draw. The game keeps it until you change it in its settings.", { message }),
+    confirm: t("Try OpenGL"),
     run: () => void tryOpenGl(game),
   });
 }
@@ -528,7 +549,7 @@ async function tryOpenGl(game: Game): Promise<void> {
   try {
     await useOpenGl(game.title_id);
   } catch (err) {
-    say(typeof err === "string" ? err : "Couldn't save this game's settings.");
+    say(typeof err === "string" ? err : t("Couldn't save this game's settings."));
     return;
   }
   await begin(game);
@@ -537,8 +558,35 @@ async function tryOpenGl(game: Game): Promise<void> {
 async function cancelStart(): Promise<void> {
   if (!starting || stopping) return;
   stopping = true;
+  heldUp = null;
   drawStarting();
   await stopGame();
+}
+
+/// Asks whether to wait for a game whose emulator is stuck before it: in
+/// place of the wait on the screen, or over Big Picture when the game was
+/// started from the desktop.
+function askToWait(asked: HeldUp): void {
+  if (!store.get().bigPicture || stopping) return;
+  if (starting) {
+    if (starting.title_id !== asked.title_id || heldUp) return;
+    heldUp = asked;
+    drawStarting();
+    return;
+  }
+  askOverBigPicture({
+    title: t("{title} hasn't started yet", { title: asked.title }),
+    text: asked.message,
+    confirm: t("Close {emulator}", { emulator: asked.emulator }),
+    other: { label: t("Keep waiting"), run: () => {} },
+    about: asked.title_id,
+    run: () => void stopGame(),
+  });
+}
+
+function keepWaiting(): void {
+  heldUp = null;
+  drawStarting();
 }
 
 async function resume(): Promise<void> {
@@ -559,9 +607,39 @@ async function readMenuFace(): Promise<void> {
 
 const aroundFriend: FriendAround = {
   menuFace: () => menuFace,
-  start: (game) => void start(game, coopStartGame),
+  start: (game) => void askWhichWay(game, coopStartGame, (launch) => void start(game, launch)),
   resume: () => void resume(),
+  restart: (game) =>
+    ask({
+      ...restartAsk(game.title),
+      about: game.title_id,
+      starts: true,
+      run: () => void restart(game),
+    }),
 };
+
+/// Stops the game and starts it again, now with a place for a friend.
+async function restart(game: Game): Promise<void> {
+  if (!(await friend.makeRoom())) return render(false);
+  quitting = true;
+  render(false);
+  await stopGame();
+  await new Promise<void>((done) => {
+    if (!store.get().playing) return done();
+    const stop = store.subscribe(({ playing }) => {
+      if (playing) return;
+      done();
+      queueMicrotask(() => stop());
+    });
+  });
+  await start(game);
+}
+
+void onCoopOpenInvite(() => {
+  const { playing, games } = store.get();
+  const game = games?.find((each) => each.title_id === playing?.title_id);
+  if (game) void friendAsked(game);
+});
 
 /// The friend screen while it is open.
 let friendPage: Screen | null = null;
@@ -587,13 +665,13 @@ export async function friendAsked(game: Game): Promise<void> {
 async function openModes(game: Game): Promise<void> {
   const { on } = await gameModes(game.title_id).catch(() => ({ on: null }));
   const picked = await pick(
-    "Game modes",
+    t("Game modes"),
     [
-      ...(on ? [{ value: "", label: `Continue ${on.title}`, about: on.count }] : []),
+      ...(on ? [{ value: "", label: t("Continue {title}", { title: said(on.title) }), about: saidAs(on.count, "run") }] : []),
       ...MODES.map(({ mode, name, line }) => ({ value: mode, label: name, about: line })),
     ],
     "none",
-    on ? PAUSES_THE_RUN : undefined
+    on ? PAUSES_THE_OTHER : undefined
   );
   if (picked === null) return;
   const running = store.get().playing?.title_id === game.title_id;
@@ -601,18 +679,51 @@ async function openModes(game: Game): Promise<void> {
   try {
     if (!(await startModes(game.title_id, (picked || null) as Mode | null))) await play(game);
   } catch (err) {
-    say(typeof err === "string" ? err : "Couldn't open the game modes.");
+    say(typeof err === "string" ? err : t("Couldn't open the game modes."));
   }
+}
+
+/// Goes back to the game over the portal menu, which asks how to leave the
+/// mode and takes its figures off.
+async function leaveMode(game: Game): Promise<void> {
+  await resume();
+  await startModes(game.title_id, null, true).catch((err: unknown) => say(typeof err === "string" ? err : t("Couldn't open the portal menu.")));
+}
+
+/// `launch` without the game mode that is on, or with the one left last. It
+/// is switched only as the game starts, so a question answered with Cancel
+/// changes nothing.
+function switching(game: Game, on: boolean, launch = () => launchGame(game.title_id)): () => Promise<void> {
+  return async () => {
+    await setModeOn(game.title_id, on);
+    await launch();
+  };
+}
+
+/// Begins a start from somewhere the game's page doesn't show, once the
+/// player has said whether the game mode that is on goes with it.
+async function askWhichWay(game: Game, launch: (() => Promise<void>) | undefined, run: (launch?: () => Promise<void>) => void): Promise<void> {
+  const { on } = playable(game) ? await gameModes(game.title_id).catch(() => ({ on: null })) : { on: null };
+  if (!on || store.get().playing?.title_id === game.title_id) return run(launch);
+  ask({
+    title: t("Go on with {title}?", { title: said(on.title) }),
+    text: `${t("{title} starts in the game mode {mode}.", { title: game.title, mode: said(on.title) })} ${MODE_KEEPS}`,
+    confirm: t("Play {title}", { title: said(on.title) }),
+    other: { label: t("Play normally"), run: () => run(switching(game, false, launch)) },
+    starts: true,
+    goesOn: true,
+    run: () => run(launch),
+  });
 }
 
 function quitGame(): void {
   const { playing } = store.get();
   if (!playing) return;
   ask({
-    title: `Quit ${playing.title}?`,
+    title: t("Quit {title}?", { title: playing.title }),
     about: playing.title_id,
-    text: "Anything not saved in the game is lost.",
-    confirm: "Quit game",
+    text: t("Anything not saved in the game is lost."),
+    confirm: t("Quit game"),
     run: () => {
       quitting = true;
       render(false);
@@ -624,13 +735,9 @@ function quitGame(): void {
 /// Never while a game runs, so the item is only in the menu when none is.
 async function updateOmoio(): Promise<void> {
   closeMenu();
-  say("Restarting to update…");
-  try {
-    const blocked = await restartToUpdate();
-    if (blocked) say(blocked);
-  } catch {
-    say("Couldn't start the update. Try again, or download it from omoio.app.");
-  }
+  say(t("Restarting to update…"));
+  const blocked = await restartToUpdate();
+  if (blocked) say(blocked);
 }
 
 function quitOmoio(): void {
@@ -638,10 +745,10 @@ function quitOmoio(): void {
   const close = () => void getCurrentWindow().close();
   if (!playing) return close();
   ask({
-    title: "Quit Omoio?",
+    title: t("Quit Omoio?"),
     about: playing.title_id,
-    text: `${playing.title} is closed too. Anything not saved in it is lost.`,
-    confirm: "Quit Omoio",
+    text: t("{title} is closed too. Anything not saved in it is lost.", { title: playing.title }),
+    confirm: t("Quit Omoio"),
     run: close,
   });
 }
@@ -657,7 +764,7 @@ function menuItem(key: string, label: string, run: () => void, value?: string): 
 
 function drawMenu(): void {
   const panel = h("nav", "bp-menu-panel");
-  panel.setAttribute("aria-label", "Menu");
+  panel.setAttribute("aria-label", t("Menu"));
   const head = h("div", "bp-menu-head");
   head.innerHTML = MARK;
   head.append(h("span", "", "Omoio"));
@@ -668,24 +775,24 @@ function drawMenu(): void {
   const update = store.get().playing ? null : readyUpdate();
   panel.append(
     head,
-    menuItem("menu:home", "Home", goTo("home")),
-    menuItem("menu:library", "Library", goTo("library")),
-    menuItem("menu:settings", "Settings", goTo("settings")),
+    menuItem("menu:home", t("Home ## Big Picture's first page"), goTo("home")),
+    menuItem("menu:library", t("Library"), goTo("library")),
+    menuItem("menu:settings", t("Settings"), goTo("settings")),
     h("div", "bp-menu-rule"),
     menuItem(
       "menu:start",
-      "Open Omoio in Big Picture",
+      t("Open Omoio in Big Picture"),
       async () => {
         startInBigPicture = !startInBigPicture;
         await setStartInBigPicture(startInBigPicture);
         drawMenu();
         focus(byKey("menu:start", menu));
       },
-      startInBigPicture ? "On" : "Off"
+      startInBigPicture ? t("On") : t("Off")
     ),
-    menuItem("menu:exit", "Exit Big Picture", () => void setBigPicture(false)),
-    ...(update ? [menuItem("menu:update", "Restart to update", () => void updateOmoio(), update.version)] : []),
-    menuItem("menu:quit", "Quit Omoio", quitOmoio)
+    menuItem("menu:exit", t("Exit Big Picture"), () => void setBigPicture(false)),
+    ...(update ? [menuItem("menu:update", t("Restart to update"), () => void updateOmoio(), update.version)] : []),
+    menuItem("menu:quit", t("Quit Omoio"), quitOmoio)
   );
   const scrim = h("div", "bp-menu-scrim");
   scrim.onclick = closeMenu;
@@ -745,7 +852,7 @@ function ask(next: Question): void {
   const actions = h("div", "bp-dialog-actions");
   const yes = navButton("bp-btn primary", "question:yes", () => {
     closeModal();
-    next.run?.();
+    (next.run ?? next.back)?.();
   });
   yes.textContent = next.confirm;
   onePressAtATime(yes);
@@ -755,14 +862,53 @@ function ask(next: Question): void {
       closeModal();
       next.other?.run();
     });
-    no.textContent = next.other?.label ?? "Cancel";
+    no.textContent = next.other?.label ?? t("Cancel");
     onePressAtATime(no);
     actions.append(no);
   }
+  const { third } = next;
+  if (third) {
+    const never = navButton("bp-btn", "question:third", () => {
+      closeModal();
+      third.run();
+    });
+    never.textContent = third.label;
+    onePressAtATime(never);
+    actions.append(never);
+  }
   actions.append(yes);
-  card.append(h("div", "bp-dialog-title", next.title), h("div", "bp-dialog-text", next.text), actions);
+  card.append(h("div", "bp-dialog-title", next.title), dialogText(next.text), actions);
   // On Cancel, so a press meant for the screen before answers nothing.
-  openModal(card, { cancel: closeModal, about: next.about }, next.goesOn ? yes : (no ?? yes));
+  const cancel = () => {
+    closeModal();
+    next.back?.();
+  };
+  openModal(card, { cancel, about: next.about }, next.goesOn ? yes : (no ?? yes));
+}
+
+/// A question that didn't come from a press here, until there is room for it.
+let waiting: Question | null = null;
+/// The one of those on the screen.
+let outside: HTMLElement | null = null;
+
+/// Asks this over whatever Big Picture shows, once nothing else is up and no
+/// game runs. It takes the place of the one asked before, and null takes that
+/// one back.
+export function askOverBigPicture(next: Question | null): void {
+  waiting = next;
+  if (outside?.isConnected && modal) closeModal();
+  outside = null;
+  askWaiting();
+}
+
+function askWaiting(): void {
+  if (!waiting || !showing || starting || modal || menuOpen || store.get().playing || !store.get().bigPicture) return;
+  const next = waiting;
+  waiting = null;
+  // What was said on the way here is over.
+  toast.classList.remove("on");
+  ask(next);
+  outside = dialogLayer.firstElementChild as HTMLElement;
 }
 
 function pick(title: string, choices: Choice[], chosen: string, note?: string): Promise<string | null> {
@@ -778,7 +924,7 @@ function pick(title: string, choices: Choice[], chosen: string, note?: string): 
         closeModal();
         resolve(choice.value);
       });
-      button.dataset.hint = "Choose";
+      button.dataset.hint = t("Choose");
       const words = h("span", "", choice.label);
       if (choice.about) words.append(h("span", "bp-pick-about", choice.about));
       button.append(words);
@@ -802,6 +948,13 @@ function pick(title: string, choices: Choice[], chosen: string, note?: string): 
       ticked
     );
   });
+}
+
+/// Each line of `text` as a paragraph of its own.
+function dialogText(text: string): HTMLElement {
+  const box = h("div", "bp-dialog-text");
+  box.append(...text.split("\n").filter((line) => line).map((line) => h("p", "", line)));
+  return box;
 }
 
 /// Waits a few seconds for a press on `device`, or on any pad. A stick
@@ -861,6 +1014,7 @@ const kit: Kit = {
 function drawStarting(): void {
   startingLayer.classList.toggle("open", Boolean(starting));
   if (!starting) {
+    heldUp = null;
     startingLayer.replaceChildren();
     focus(byKey(top()?.left) ?? focusables(layer())[0], false);
     return;
@@ -868,44 +1022,73 @@ function drawStarting(): void {
   const card = h("div", "bp-starting-card");
   const art = h("div", "bp-starting-art");
   fillArt(art, starting);
+  if (heldUp) {
+    const title = t("{title} hasn't started yet", { title: starting.title });
+    card.setAttribute("role", "alertdialog");
+    card.setAttribute("aria-label", title);
+    const wait = navButton("bp-btn primary", "starting:wait", keepWaiting);
+    wait.textContent = t("Keep waiting");
+    const close = navButton("bp-btn", "starting:close", () => void cancelStart());
+    close.textContent = t("Close {emulator}", { emulator: heldUp.emulator });
+    const actions = h("div", "bp-dialog-actions");
+    actions.append(close, wait);
+    card.append(art, h("div", "bp-starting-title", title), h("div", "bp-starting-note", heldUp.message), actions);
+    startingLayer.replaceChildren(card);
+    focus(wait);
+    drawHints();
+    return;
+  }
   const cancel = navButton("bp-btn", "starting:cancel", () => void cancelStart());
-  cancel.textContent = stopping ? "Stopping…" : "Cancel";
+  cancel.textContent = stopping ? t("Stopping…") : t("Cancel");
   cancel.setAttribute("aria-disabled", String(stopping));
   card.append(
     art,
     h("div", "bp-starting-title", starting.title),
     h("div", "bp-spinner"),
-    h("div", "bp-starting-note", stopping ? "Stopping the game." : startingWhy || "Starting the game."),
-    chordNote("while you play brings you back here."),
+    h("div", "bp-starting-note", stopping ? t("Stopping the game.") : startingWhy || t("Starting the game.")),
+    chordNote(),
     cancel
   );
   startingLayer.replaceChildren(card);
   focus(cancel);
+  drawHints();
 }
 
 /// "View + Menu while you play…", with the buttons of the pad in hand.
-function chordNote(rest: string): HTMLElement {
+function chordNote(): HTMLElement {
+  const [view, menu] = [keycap("Back", family, "pad"), keycap("Start", family, "pad")];
+  return view && menu ? capsNote(parts("{view} + {menu} while you play brings you back here.", { view: capped(view), menu: capped(menu) })) : h("div", "bp-chord");
+}
+
+/// The same two buttons, for the game waiting behind Big Picture.
+function backNote(): HTMLElement {
+  const [view, menu] = [keycap("Back", family, "pad"), keycap("Start", family, "pad")];
+  return capsNote([...(view && menu ? [capped(view), "+", capped(menu)] : []), t("Back to game")]);
+}
+
+function capped(markup: string): Element {
+  const holder = h("span");
+  holder.innerHTML = markup;
+  return holder.firstElementChild!;
+}
+
+/// Words with buttons drawn among them.
+function capsNote(pieces: (string | Node)[]): HTMLElement {
   const note = h("div", "bp-chord");
-  const back = keycap("Back", family, "pad");
-  const menuKey = keycap("Start", family, "pad");
-  if (back && menuKey) note.innerHTML = `${back}<span>+</span>${menuKey}`;
-  note.append(h("span", "", rest));
+  note.append(...pieces.map((piece) => (typeof piece === "string" ? h("span", "", piece.trim()) : piece)));
   return note;
 }
 
 /// The remote's moves a Wii game asks for, on the buttons Omoio gives them
 /// (backends/dolphin/controllers.rs, `WII`), drawn as on the pad in hand.
 function wiiMovesNote(): HTMLElement {
-  const note = h("div", "bp-chord");
-  note.innerHTML = `${cap("RB")}<span>shakes the Wii Remote,</span>${cap("RT")}`;
-  note.append(h("span", "", "pushes it forward"));
-  return note;
+  return capsNote(parts("{shake} shakes the Wii Remote, {push} pushes it forward", { shake: capped(cap("RB")), push: capped(cap("RT")) }));
 }
 
 // ---- the top bar and the hints ----
 
 const clock = h("span", "bp-clock");
-const timeFormat = new Intl.DateTimeFormat(undefined, { hour: "numeric", minute: "2-digit" });
+const timeFormat = new Intl.DateTimeFormat(locale, { hour: "numeric", minute: "2-digit" });
 
 function tick(): void {
   clock.textContent = timeFormat.format(new Date());
@@ -918,22 +1101,22 @@ function drawPadBadge(): void {
   const low = lowPads.length > 0;
   padBadge.classList.toggle("low", low);
   padBadge.innerHTML = icon(low ? "battery-low" : "gamepad-2");
-  if (low) return padBadge.append(h("span", "", "Low battery"));
+  if (low) return padBadge.append(h("span", "", t("Low battery")));
   padBadge.append(
-    h("span", "", pads.length === 0 ? "No controller" : pads.length === 1 ? pads[0].name : `${pads.length} controllers`)
+    h("span", "", pads.length === 0 ? t("No controller") : pads.length === 1 ? pads[0].name : plural(pads.length, "1 controller", "{n} controllers"))
   );
 }
 
 function drawTop(): void {
   const brand = navButton("bp-brand", "top:menu", () => void openMenu());
-  brand.setAttribute("aria-label", "Menu");
+  brand.setAttribute("aria-label", t("Menu"));
   brand.innerHTML = `${MARK}<span>Omoio</span>`;
 
   const sections = h("nav", "bp-sections");
   for (const [section, label] of [
-    ["home", "Home"],
-    ["library", "Library"],
-    ["settings", "Settings"],
+    ["home", t("Home ## Big Picture's first page")],
+    ["library", t("Library")],
+    ["settings", t("Settings")],
   ] as const) {
     const tab = navButton(`bp-section${top().section === section ? " on" : ""}`, `top:${section}`, () => go(section));
     tab.textContent = label;
@@ -965,20 +1148,22 @@ function hint(input: string, words: string): HTMLElement | null {
 
 function drawHints(): void {
   const shown: (HTMLElement | null)[] = [];
-  if (starting) {
-    shown.push(hint("East", "Cancel"));
+  if (heldUp) {
+    shown.push(hint("South", t("Select")), hint("East", t("Keep waiting")));
+  } else if (starting) {
+    shown.push(hint("East", t("Cancel")));
   } else if (modal?.capture) {
-    shown.push(hint("East", "Cancel"));
+    shown.push(hint("East", t("Cancel")));
   } else if (modal) {
-    shown.push(hint("South", current?.dataset.hint ?? "Select"), hint("East", "Cancel"));
+    shown.push(hint("South", current?.dataset.hint ?? t("Select")), hint("East", t("Cancel")));
   } else if (menuOpen) {
-    shown.push(hint("South", "Select"), hint("East", "Close"));
+    shown.push(hint("South", t("Select")), hint("East", t("Close")));
   } else {
     const deeper = stack.length > 1 || top()?.section !== "home";
     const off = current?.getAttribute("aria-disabled") === "true";
-    shown.push(hint("South", off ? "" : (current?.dataset.hint ?? "Select")));
-    if (deeper) shown.push(hint("East", "Back"));
-    else if (source === "keyboard") shown.push(hint("East", "Menu"));
+    shown.push(hint("South", off ? "" : (current?.dataset.hint ?? t("Select"))));
+    if (deeper) shown.push(hint("East", t("Back")));
+    else if (source === "keyboard") shown.push(hint("East", t("Menu")));
     const tabName = top()?.tab ? top().tabName?.() : null;
     if (tabName) {
       const bumpers = h("span", "bp-hint");
@@ -986,10 +1171,10 @@ function drawHints(): void {
       bumpers.append(h("span", "", tabName));
       shown.push(bumpers);
     }
-    shown.push(hint("Start", "Menu"));
+    shown.push(hint("Start", t("Menu")));
   }
   const left = h("div", "bp-hints-left");
-  if (store.get().suspended && source === "pad" && family && !starting) left.append(chordNote("Back to game"));
+  if (store.get().suspended && source === "pad" && family && !starting) left.append(backNote());
   if (store.get().games?.some((game) => game.cover_source === "rawg")) left.append(rawgCredit());
   hintsBar.replaceChildren(left, ...shown.filter((el): el is HTMLElement => el !== null));
 }
@@ -1001,17 +1186,17 @@ function tile(game: Game, group: string, withMeta: boolean): HTMLButtonElement {
   const open = () => openGame(game.title_id);
   const card = navButton(`bp-tile${playable(game) ? "" : " ghost"}`, `${group}:${game.title_id}`, open, group);
   card.dataset.game = game.title_id;
-  card.dataset.hint = "Open";
+  card.dataset.hint = t("Open");
   card.title = game.title;
   const art = h("span", "bp-art");
   fillArt(art, game);
   const badge =
     playing?.title_id === game.title_id
-      ? ["Playing", "go"]
+      ? [t("Playing ## badge on the game that is running"), "go"]
       : !game.set_up
-        ? ["Not set up", ""]
+        ? [t("Not set up"), ""]
         : !game.available
-          ? ["Offline", "warn"]
+          ? [t("Offline"), "warn"]
           : null;
   if (badge) art.append(h("span", `bp-badge ${badge[1]}`, badge[0]));
   // The same tag as the desktop library's, so a game owned on two consoles
@@ -1020,9 +1205,8 @@ function tile(game: Game, group: string, withMeta: boolean): HTMLButtonElement {
   if (mixed) art.append(h("span", `console-tag ${game.console}`, CONSOLE_SHORT[game.console]));
   card.append(art, h("span", "bp-tile-name", game.title));
   if (withMeta) {
-    const played = game.last_played
-      ? [whenLabel(game.last_played), playTimeText(game.played_seconds)]
-      : [game.set_up ? "Not played yet" : ""];
+    const played = [lastLabel(game, game.set_up ? t("Not played yet") : "")];
+    if (game.last_played || game.played_seconds >= 60) played.push(playTimeText(game.played_seconds));
     const meta = [mixed ? "" : CONSOLE_SHORT[game.console], ...played].filter(Boolean).join(" · ");
     card.append(h("span", "bp-tile-meta", meta));
   }
@@ -1076,8 +1260,8 @@ function spotlight(titleId: string): void {
   }
   const meta = h("div", "bp-spot-meta");
   meta.append(h("span", "", CONSOLE_SHORT[game.console]));
-  if (game.last_played) meta.append(h("span", "", `Played ${whenText(new Date(game.last_played * 1000))}`));
-  if (game.played_seconds >= 60) meta.append(h("span", "", `${playTimeText(game.played_seconds)} in all`));
+  if (game.last_played) meta.append(h("span", "", t("Played {when}", { when: whenText(new Date(game.last_played * 1000)) })));
+  if (game.played_seconds >= 60) meta.append(h("span", "", t("{when} in all", { when: playTimeText(game.played_seconds) })));
   // Room for a word or two here, so a game played in Omoio says only that;
   // its page gives the reason.
   const played = game.tested ? h("span", "bp-status go", game.tested.label) : null;
@@ -1086,7 +1270,7 @@ function spotlight(titleId: string): void {
   void compatibility(game)?.then((result) => {
     if (spot.dataset.game !== titleId || !result.known) return;
     // The list's rating first, wherever it is shown.
-    meta.insertBefore(h("span", `bp-status ${result.tone}`, result.label), played);
+    meta.insertBefore(h("span", `bp-status ${result.tone}`, said(result.label)), played);
   });
 }
 
@@ -1098,14 +1282,14 @@ function nowPlaying(): HTMLElement | null {
   const art = h("div", "bp-now-art");
   if (game) fillArt(art, game);
   const words = h("div", "bp-now-words");
-  words.append(h("div", "bp-now-label", "Now playing"), h("div", "bp-now-title", playing.title));
+  words.append(h("div", "bp-now-label", t("Now playing")), h("div", "bp-now-title", playing.title));
   if (friend.inGame()) words.append(h("div", "bp-now-friend", sessionLine(friend.session())));
   const actions = h("div", "bp-now-actions");
   const resumeButton = navButton("bp-btn primary", "now:resume", () => void resume(), "now");
-  resumeButton.innerHTML = `${icon("play")}<span>Resume</span>`;
-  resumeButton.dataset.hint = "Resume";
+  resumeButton.innerHTML = `${icon("play")}<span>${t("Resume")}</span>`;
+  resumeButton.dataset.hint = t("Resume");
   const quit = navButton("bp-btn", "now:quit", quitGame, "now");
-  quit.textContent = quitting ? "Quitting…" : "Quit game";
+  quit.textContent = quitting ? t("Quitting…") : t("Quit game");
   if (quitting) {
     resumeButton.setAttribute("aria-disabled", "true");
     quit.setAttribute("aria-disabled", "true");
@@ -1122,18 +1306,18 @@ function moreRow(): HTMLElement {
   const cards: [string, string, string, IconName, () => void][] = [
     [
       "controllers",
-      "Controllers",
-      pads.length === 0 ? "None plugged in" : pads.length === 1 ? pads[0].name : `${pads.length} plugged in`,
+      t("Controllers"),
+      pads.length === 0 ? t("None plugged in") : pads.length === 1 ? pads[0].name : plural(pads.length, "1 plugged in", "{n} plugged in"),
       "gamepad-2",
       () => openSettings("controllers"),
     ],
-    ["system", "System", "Computer and emulators", "cpu", () => openSettings("system")],
+    ["system", t("System"), t("Computer and emulators"), "cpu", () => openSettings("system")],
   ];
   if (store.get().joining && (friend.side() !== "host" || !friend.isOn())) {
-    cards.unshift(["join", JOIN, friend.isOn() ? "Joining a friend" : "Type their code", "user-round", () => openFriend(null)]);
+    cards.unshift(["join", JOIN, friend.isOn() ? t("Joining a friend") : friend.isAway() && friend.session().side === "friend" ? JOIN_AGAIN : t("Type their code"), "user-round", () => openFriend(null)]);
   }
   if (store.get().showsSkylanders) {
-    cards.unshift(["skylanders", "Skylanders", "Levels and time played", "person-standing", () => open(skylandersScreen(kit, cap))]);
+    cards.unshift(["skylanders", "Skylanders", t("Levels and time played"), "person-standing", () => open(skylandersScreen(kit, cap))]);
   }
   const items = cards.map(([id, title, sub, mark, run]) => {
     const card = navButton("bp-card", `more:${id}`, run, "more");
@@ -1143,19 +1327,19 @@ function moreRow(): HTMLElement {
     card.append(words);
     return card;
   });
-  return shelf("More", items, "bp-more");
+  return shelf(t("More"), items, "bp-more");
 }
 
 function emptyLibrary(): HTMLElement {
   const empty = h("div", "bp-empty");
   const exit = navButton("bp-btn", "empty:exit", () => void setBigPicture(false));
-  exit.textContent = "Exit Big Picture";
+  exit.textContent = t("Exit Big Picture");
   empty.append(
-    h("div", "bp-empty-title", "No games yet"),
+    h("div", "bp-empty-title", t("No games yet")),
     h(
       "div",
       "bp-empty-text",
-      "Games are added from the desktop: drop a game onto Omoio's window, or use Import game."
+      t("Games are added from the desktop: drop a game onto Omoio's window, or use Import game. Played with RPCS3, Dolphin, Cemu, Azahar or Citra before? Use Bring over there, in Settings, under Emulators.")
     ),
     exit
   );
@@ -1177,7 +1361,7 @@ function home(): Screen {
       if (banner) screen.append(banner);
       const list = homeGames();
       if (list.length === 0) screen.append(emptyLibrary());
-      else screen.append(shelf("Your games", list.map((game) => tile(game, "home", false))), h("div", "bp-spot"));
+      else screen.append(shelf(t("Your games"), list.map((game) => tile(game, "home", false))), h("div", "bp-spot"));
       screen.append(moreRow());
       return screen;
     },
@@ -1206,17 +1390,17 @@ function library(): Screen {
       const all = games();
       const shown = libraryGames();
       head.append(
-        h("h1", "bp-page-title", "Library"),
-        h("span", "bp-count", `${shown.length} ${shown.length === 1 ? "game" : "games"}`)
+        h("h1", "bp-page-title", t("Library")),
+        h("span", "bp-count", plural(shown.length, "1 game", "{n} games"))
       );
       if (all.length > 1) {
         const { librarySort } = store.get();
         const sort = navButton("bp-btn", "library:sort", async () => {
-          const picked = await pick("Sort by", LIBRARY_SORTS, librarySort);
+          const picked = await pick(t("Sort by"), LIBRARY_SORTS, librarySort);
           if (picked) store.setLibrarySort(picked as LibrarySort);
           render(false);
         });
-        sort.textContent = `Sort: ${LIBRARY_SORTS.find(({ value }) => value === librarySort)!.label}`;
+        sort.textContent = t("Sort: {order}", { order: LIBRARY_SORTS.find(({ value }) => value === librarySort)!.label });
         head.append(sort);
       }
       const kinds = consoles();
@@ -1226,7 +1410,7 @@ function library(): Screen {
         const tabs = h("div", "bp-tabs");
         tabs.innerHTML = keycap("LB", family, source) ?? "";
         for (const kind of ["", ...kinds] as (Console | "")[]) {
-          const tab = h("button", `bp-tab${kind === onlyConsole() ? " on" : ""}`, kind ? CONSOLE_SHORT[kind] : "All");
+          const tab = h("button", `bp-tab${kind === onlyConsole() ? " on" : ""}`, kind ? CONSOLE_SHORT[kind] : t("All"));
           tab.tabIndex = -1;
           tab.onclick = () => {
             libraryConsole = kind;
@@ -1256,7 +1440,7 @@ function library(): Screen {
       screen.left = undefined;
       render(false);
     },
-    tabName: () => (consoles().length > 1 ? "Console" : null),
+    tabName: () => (consoles().length > 1 ? t("Console") : null),
   };
   return screen;
 }
@@ -1273,6 +1457,7 @@ function libraryGames(): Game[] {
 
 function gamePage(titleId: string, section: Section): Screen {
   let trophies: Trophies = { sets: [], waiting: false, missing: false };
+  let modes: GameModes = { offered: false, on: null, paused: null };
   /// Play, or the first thing on the page that can be pressed when it can't.
   let landing = "game:primary";
   const screen: Screen = {
@@ -1283,7 +1468,7 @@ function gamePage(titleId: string, section: Section): Screen {
       const page = h("div", "bp-screen bp-scroll bp-page");
       const game = gameById(titleId);
       if (!game) {
-        page.append(h("div", "bp-empty-title", "This game isn't in your library any more."));
+        page.append(h("div", "bp-empty-title", t("This game isn't in your library any more.")));
         return page;
       }
       const { playing } = store.get();
@@ -1300,23 +1485,50 @@ function gamePage(titleId: string, section: Section): Screen {
       if (game.set_up && game.size_bytes > 0) meta.append(h("span", "bp-mono", sizeText(game.size_bytes)));
 
       const actions = h("div", "bp-page-actions");
-      const primary = navButton("bp-btn primary big", "game:primary", () =>
-        running ? void resume() : void play(game)
-      );
+      // Another press while the first one gets the game going is nothing.
+      const starts = (launch?: () => Promise<void>) => void (isStarting() || play(game, launch));
+      const primary = navButton("bp-btn primary big", "game:primary", () => (running ? void resume() : starts()));
       primary.dataset.game = titleId;
-      primary.innerHTML = `${icon("play")}<span>${running ? "Resume" : "Play"}</span>`;
-      primary.dataset.hint = running ? "Resume" : "Play";
+      const { on } = modes;
+      const goes = running ? t("Resume") : on ? t("Play {title}", { title: said(on.title) }) : t("Play");
+      primary.innerHTML = `${icon("play")}<span>${goes}</span>`;
+      primary.dataset.hint = goes;
       if (!running && !playable(game)) primary.setAttribute("aria-disabled", "true");
       actions.append(primary);
       if (running) {
         const quit = navButton("bp-btn big", "game:quit", quitGame);
         quit.dataset.game = titleId;
-        quit.textContent = quitting ? "Quitting…" : "Quit game";
+        quit.textContent = quitting ? t("Quitting…") : t("Quit game");
         if (quitting) {
           quit.setAttribute("aria-disabled", "true");
           primary.setAttribute("aria-disabled", "true");
         }
         actions.append(quit);
+        if (on) {
+          const leave = navButton("bp-btn big", "game:leave", () => void leaveMode(game));
+          leave.dataset.game = titleId;
+          leave.textContent = t("Leave {title}", { title: said(on.title) });
+          actions.append(leave);
+        }
+      }
+
+      // The game mode it starts in, and the way round it. Read again each time
+      // the page is drawn, since one can have been started or left in the game.
+      if (game.portal_menu && playable(game)) {
+        void gameModes(titleId)
+          .then((found) => {
+            if (JSON.stringify(found) === JSON.stringify(modes)) return;
+            modes = found;
+            kit.redraw(screen);
+          })
+          .catch(() => {});
+      }
+      const mode = on ?? (running ? null : modes.paused);
+      if (mode && !running) {
+        const other = navButton("bp-btn big", on ? "game:normally" : "game:mode", () => starts(switching(game, !on)));
+        other.dataset.game = titleId;
+        other.textContent = on ? t("Play normally") : t("Play {title}", { title: said(mode.title) });
+        actions.append(other);
       }
 
       const now = friend.session();
@@ -1324,22 +1536,23 @@ function gamePage(titleId: string, section: Section): Screen {
       if (theirs || (game.friend && playable(game) && !running)) {
         const button = navButton("bp-btn big", "game:friend", () => openFriend(game));
         button.dataset.game = titleId;
-        button.dataset.hint = "Open";
-        button.textContent = theirs ? (friend.inGame() ? `Playing with ${friendName(now)}` : sessionLine(now)) : PLAY_WITH;
+        button.dataset.hint = t("Open");
+        button.textContent = theirs ? (friend.inGame() ? t("Playing with {name}", { name: friendName(now) }) : sessionLine(now)) : PLAY_WITH;
         actions.append(button);
-      } else if (running && game.friend && friend.canComeBack()) {
+      } else if (running && friend.canInvite()) {
         const button = navButton("bp-btn big", "game:friend", () => openFriend(game));
         button.dataset.game = titleId;
-        button.textContent = INVITE_AGAIN;
+        button.textContent = INVITE;
         actions.append(button);
       }
 
       // Only what this game's emulator offers, as on the desktop.
       const extras = h("div", "bp-page-actions bp-page-extras");
       const offers: [boolean, string, string, () => Screen][] = [
-        [game.features.settings, "settings", "Settings", () => gameOptionsScreen(kit, game, section)],
-        [game.features.packs, "packs", "Community packs", () => packsScreen(kit, game, section)],
-        [game.features.saves, "saves", "Saved games", () => savesScreen(kit, game, section)],
+        [game.features.settings, "settings", t("Settings"), () => gameOptionsScreen(kit, game, section)],
+        [game.features.settings, "slow", t("Runs slowly?"), () => slowScreen(kit, game, section, openGame)],
+        [game.features.packs, "packs", t("Community packs"), () => packsScreen(kit, game, section)],
+        [game.features.saves, "saves", t("Saved games"), () => savesScreen(kit, game, section)],
       ];
       for (const [offered, id, label, make] of offers) {
         if (!offered || !game.set_up) continue;
@@ -1351,7 +1564,7 @@ function gamePage(titleId: string, section: Section): Screen {
       if (platform.os === "windows" && game.toy_menu && playable(game) && !running) {
         const guide = navButton("bp-btn", "game:toy-guide", () => void showToyGuide(game, () => void play(game)));
         guide.dataset.game = titleId;
-        guide.textContent = "How to play without the toys";
+        guide.textContent = t("How to play without the toys");
         extras.append(guide);
       }
       // Read again each time the page is drawn, since coming back from the
@@ -1367,7 +1580,7 @@ function gamePage(titleId: string, section: Section): Screen {
         const shown = trophies;
         const button = navButton("bp-btn", "game:trophies", () => open(trophiesScreen(kit, game, section, shown)));
         button.dataset.game = titleId;
-        button.append("Trophies");
+        button.append(t("Trophies"));
         if (shown.sets.length > 0) button.append(h("span", "bp-btn-count", trophyProgress(shown).text));
         extras.append(button);
       }
@@ -1375,26 +1588,51 @@ function gamePage(titleId: string, section: Section): Screen {
       if (platform.os === "windows" && game.portal_menu && playable(game)) {
         const button = navButton("bp-btn", "game:modes", () => void openModes(game));
         button.dataset.game = titleId;
-        button.textContent = "Game modes";
+        button.textContent = t("Game modes");
         extras.append(button);
       }
 
       const notes = h("div", "bp-page-notes");
       const note = !game.set_up
-        ? "Import this game's files from the desktop to play it."
+        ? t("Import this game's files from the desktop to play it.")
         : !game.available
           ? game.drive_away
-            ? "Connect the drive this game is on to play it."
-            : "This game's files aren't where they were. Show Omoio where they are now with Find game on the desktop."
+            ? t("Connect the drive this game is on to play it.")
+            : t("This game's files aren't where they were. Show Omoio where they are now with Find game on the desktop.")
           : needsFirmware(game)
-            ? "Add PS3 firmware from the desktop to play it. It goes in Settings, under Emulators."
+            ? FIRMWARE_FIRST
             : running && !game.features.quiet_behind
-            ? "The game still hears the controller while Big Picture is open."
+            ? t("The game still hears the controller while Big Picture is open.")
             : "";
       if (note) notes.append(h("p", "bp-page-note", note));
-      const menuNote = game.portal_note ?? game.toy_note;
+      // Choosing the file takes a file picker, which belongs on the desktop.
+      if (needsFirmware(game) && playable(game)) {
+        const sony = navButton("bp-btn", "game:firmware", getFirmware);
+        const stop = navButton("bp-btn", "game:firmware-stop", stopLooking);
+        stop.textContent = t("Stop looking");
+        for (const button of [sony, stop]) button.dataset.game = titleId;
+        extras.prepend(sony, stop);
+        const says = h("p", "bp-page-note");
+        says.setAttribute("role", "status");
+        notes.append(says);
+        followFirmware(says, () => {
+          const now = firmwareIs();
+          sony.textContent = getFirmwareSays();
+          sony.classList.toggle("gone", now === "installing");
+          stop.classList.toggle("gone", now !== "looking");
+          const { text } = firmwareSays();
+          if (says.textContent !== text) says.textContent = text;
+          says.classList.toggle("gone", !text);
+          if ((current === sony || current === stop) && current.classList.contains("gone")) {
+            focus(sony.classList.contains("gone") ? primary : sony);
+          }
+        });
+      }
+      const menuNote = said(game.portal_note ?? game.toy_note ?? "");
       if (menuNote) notes.append(h("p", "bp-page-note", menuNote));
-      if (game.figures_note) notes.append(h("p", "bp-page-note", game.figures_note));
+      if (game.advice?.problem) notes.append(h("p", "bp-page-note", said(game.advice.problem)));
+      if (game.advice?.says) notes.append(h("p", "bp-page-note", said(game.advice.says)));
+      if (game.figures_note) notes.append(h("p", "bp-page-note", said(game.figures_note)));
       if (platform.os === "windows" && game.toy_menu && game.figure_pictures && playable(game)) {
         const button = navButton("bp-btn gone", "game:pictures", () =>
           void (figureRead(titleId).running ? stopFigurePictures() : readPictures(game))
@@ -1407,11 +1645,13 @@ function gamePage(titleId: string, section: Section): Screen {
         const draw = () => {
           const read = figureRead(titleId);
           button.classList.toggle("gone", !read.running && (!toGet || read.got !== null));
-          button.textContent = read.running ? "Stop reading pictures" : "Get pictures";
+          button.textContent = read.running ? t("Stop reading pictures") : t("Get pictures");
           pictures.textContent = read.running
-            ? `${read.step === "copy" ? "Making a temporary copy of the game" : "Reading the pictures from your game"}, ${read.percent}%`
+            ? read.step === "copy"
+              ? t("Making a temporary copy of the game, {percent}%", { percent: read.percent })
+              : t("Reading the pictures from your game, {percent}%", { percent: read.percent })
             : toGet && read.got === null
-              ? "The menu shows Omoio's own drawings of the figures. Get pictures reads the game's own."
+              ? t("The menu shows Omoio's own drawings of the figures. Get pictures reads the game's own.")
               : "";
           pictures.classList.toggle("gone", !pictures.textContent);
           if (current === button && button.classList.contains("gone")) focus(primary);
@@ -1430,19 +1670,32 @@ function gamePage(titleId: string, section: Section): Screen {
       notes.append(runs);
       void compatibility(game)?.then((result) => {
         if (!result.known || !runs.isConnected) return;
-        runs.append(h("span", `bp-status ${result.tone}`, result.label), h("span", "", result.explanation));
+        runs.append(h("span", `bp-status ${result.tone}`, said(result.label)), h("span", "", said(result.explanation)));
       });
       // Said with or without a rating above it, as on the desktop.
       if (game.tested) {
         const played = h("div", "bp-page-runs");
-        played.append(h("span", "bp-status go", game.tested.label), h("span", "", game.tested.reason));
+        played.append(h("span", "bp-status go", said(game.tested.label)), h("span", "", said(game.tested.reason)));
         notes.append(played);
       }
       if (game.console === "wii") notes.append(wiiMovesNote());
-      if (playable(game) && family) notes.append(chordNote("while you play brings you back here."));
+      if (playable(game) && family) notes.append(chordNote());
 
       info.append(meta, h("h1", "bp-page-title", game.title), actions);
       if (!running && !playable(game)) landing = extras.querySelector<HTMLElement>(".nav:not(.gone)")?.dataset.key ?? landing;
+      if (mode) {
+        info.append(
+          h(
+            "p",
+            "bp-page-note bp-page-mode",
+            running
+              ? t("{title} is on. To leave it, the portal menu opens over the game and takes its Skylanders off.", { title: said(mode.title) })
+              : on
+                ? `${t("Starts in the game mode {title}.", { title: said(mode.title) })} ${MODE_KEEPS}`
+                : t("{title} is paused. Play starts the game normally.", { title: said(mode.title) }),
+          ),
+        );
+      }
       if (extras.childElementCount > 0) info.append(extras);
       info.append(notes);
       page.append(art, info);
@@ -1493,7 +1746,9 @@ function drawnFrom(): string {
     rpcs3Version,
     firmwareVersion,
     friend.session(),
-    friend.canComeBack(),
+    friend.canInvite(),
+    friend.isAway(),
+    pads.map((pad) => pad.device),
   ]);
 }
 
@@ -1506,7 +1761,10 @@ async function readPads(): Promise<void> {
     family = next;
     if (showing) drawHints();
   }
-  if (changed && showing) drawPadBadge();
+  if (!changed || !showing) return;
+  drawPadBadge();
+  for (const screen of stack) screen.padsChanged?.();
+  if (drawnFrom() !== drawnFor) render(false);
 }
 
 /// Opens the page of the game a desktop shortcut asked for and starts it, or
@@ -1514,9 +1772,14 @@ async function readPads(): Promise<void> {
 export async function playAsked(titleId: string | null, problem: string): Promise<void> {
   if (starting && titleId === starting.title_id) return;
   if (starting && !problem) {
-    return say(`Cancel ${starting.title} first, then start ${gameById(titleId ?? undefined)?.title ?? "the other one"}.`);
+    const other = gameById(titleId ?? undefined)?.title;
+    return say(
+      other
+        ? t("Cancel {title} first, then start {other}.", { title: starting.title, other })
+        : t("Cancel {title} first, then start the other one.", { title: starting.title })
+    );
   }
-  if (!titleId) return say(problem);
+  if (!titleId) return say(said(problem));
   const { playing, suspended } = store.get();
   if (playing && !suspended) {
     if (playing.title_id === titleId) return;
@@ -1532,7 +1795,7 @@ export async function playAsked(titleId: string | null, problem: string): Promis
   if (modal) modal.cancel();
   if (menuOpen) closeMenu();
   openGame(titleId);
-  await play(game);
+  await askWhichWay(game, undefined, (launch) => void play(game, launch));
 }
 
 /// Set while Big Picture is coming up.
@@ -1552,6 +1815,7 @@ async function arrive(): Promise<void> {
   if (playing && suspended) stack.push(gamePage(playing.title_id, "home"));
   showing = true;
   render(true);
+  askWaiting();
 }
 
 export function renderBigPicture(): HTMLElement {
@@ -1579,7 +1843,9 @@ export function renderBigPicture(): HTMLElement {
     if (showing) tick();
   }, 10_000);
   window.setInterval(() => {
-    if (showing) void readPads();
+    if (!showing) return;
+    void readPads();
+    askWaiting();
   }, 4000);
 
   friend.follow(() => {
@@ -1637,7 +1903,14 @@ export function renderBigPicture(): HTMLElement {
     else if (!now && store.get().bigPicture) sayRefused(why);
   });
 
+  void onGameHeldUp(askToWait);
+  void onGameStarted((started) => {
+    if (waiting?.about === started.title_id) waiting = null;
+    if (outside?.isConnected && modal?.about === started.title_id) modal.cancel();
+  });
+
   void onGameStopped((stopped) => {
+    if (waiting?.about === stopped.title_id) waiting = null;
     if (modal?.about === stopped.title_id) modal.cancel();
     // Quit and play ends the game before once the new one is asked for,
     // which says nothing about the new one.
@@ -1654,7 +1927,7 @@ export function renderBigPicture(): HTMLElement {
       starting = null;
       drawStarting();
       if (!cancelled && why) sayRefused(why);
-      else if (!cancelled) say("The game closed before it started. Its log is under Logs on the desktop.");
+      else if (!cancelled) say(t("The game closed before it started. Its log is under Logs on the desktop."));
     } else if (why && store.get().bigPicture) {
       sayRefused(why);
     }
@@ -1664,11 +1937,17 @@ export function renderBigPicture(): HTMLElement {
   // Said once and never over a game. Big Picture doesn't stop for a question
   // about it; the restart waits in the menu.
   let toldOf = "";
+  let toldMissed = false;
   onUpdateChange(() => {
+    const missed = missedUpdate();
+    if (missed && !toldMissed && showing && !store.get().playing) {
+      toldMissed = true;
+      say(t("Omoio {version} wasn't installed. Try again in Settings on the desktop, or download it from omoio.app.", { version: missed }));
+    }
     const update = readyUpdate();
     if (!update || update.version === toldOf || !showing || store.get().playing) return;
     toldOf = update.version;
-    say(`Omoio ${update.version} is ready. Restart to update is in the menu.`);
+    say(t("Omoio {version} is ready. Restart to update is in the menu.", { version: update.version }));
   });
 
   return root;

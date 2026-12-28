@@ -1,5 +1,6 @@
 import { node } from "./dom";
 import { hintRow, MOVES } from "./input";
+import { t } from "../language";
 
 /// A question over the menu with a list of answers to pick one from.
 
@@ -16,7 +17,7 @@ export function asking(): boolean {
 
 /// Asks, with the answer at `at` chosen to begin with. Resolves to the
 /// answer's place in the list, or `null` when the player leaves.
-export function ask(title: string, note: string | null, answers: string[], picks: string, at = 0): Promise<number | null> {
+export function ask(title: string, note: string | null, answers: string[], picks: string, at = 0, leaves = t("Cancel")): Promise<number | null> {
   closeAsk();
   return new Promise((answer) => {
     const box = node("div", "portal-rename");
@@ -43,7 +44,7 @@ export function ask(title: string, note: string | null, answers: string[], picks
       hintRow(
         [
           ["South", picks],
-          ["East", "Cancel"],
+          ["East", leaves],
         ],
         false,
       ),

@@ -21,7 +21,9 @@
         { "url": "https://rpcs3.net/*" },
         { "url": "https://wiki.cemu.info/*" },
         { "url": "https://wiki.dolphin-emu.org/*" },
-        { "url": "https://github.com/BareMelon/omoio/*" }
+        { "url": "https://github.com/BareMelon/omoio/*" },
+        { "url": "https://omoio.app/" },
+        { "url": "https://ko-fi.com/omoio" }
       ]
     }
   ]

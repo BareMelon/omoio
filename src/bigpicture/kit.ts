@@ -2,6 +2,7 @@
 /// Big Picture around it.
 
 import type { BigPictureText } from "../api";
+import { t } from "../language";
 
 export type Section = "home" | "library" | "settings";
 
@@ -19,6 +20,9 @@ export interface Screen {
   /// the page's own focus event, which a pad doesn't cause while the page
   /// itself isn't focused.
   landed?(el: HTMLElement): void;
+  /// Told when a pad is plugged in or pulled out, on show or waiting under
+  /// another, for a screen that keeps what it read of them.
+  padsChanged?(): void;
   /// What was highlighted when the screen was last on show.
   left?: string;
 }
@@ -32,6 +36,11 @@ export interface Question {
   /// What the other button says and does, in place of Cancel. Going back
   /// still only closes the question.
   other?: { label: string; run: () => void };
+  /// A third button, for a question with two ways to say no.
+  third?: { label: string; run: () => void };
+  /// What going back does as well, and the one button of a question without
+  /// `run`.
+  back?: () => void;
   /// Whether a game starts from it, so the emulators aren't updated meanwhile.
   starts?: boolean;
   /// Whether the highlight starts on `confirm` rather than on Cancel: for
@@ -113,7 +122,7 @@ export function row(
 function toggle(on: boolean): HTMLElement {
   const track = h("span", `bp-switch${on ? " on" : ""}`);
   track.setAttribute("role", "img");
-  track.setAttribute("aria-label", on ? "On" : "Off");
+  track.setAttribute("aria-label", on ? t("On") : t("Off"));
   track.append(h("span", "bp-switch-dot"));
   return track;
 }
@@ -131,7 +140,7 @@ export function switchRow(
   const knob = toggle(on);
   const show = () => {
     knob.classList.toggle("on", state);
-    knob.setAttribute("aria-label", state ? "On" : "Off");
+    knob.setAttribute("aria-label", state ? t("On") : t("Off"));
   };
   return row(
     key,

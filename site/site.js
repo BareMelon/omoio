@@ -20,12 +20,32 @@ async function findInstaller() {
     const size = (installer.size / 1048576).toFixed(1);
     const notes = document.createElement("a");
     notes.href = release.html_url;
-    notes.textContent = "Release notes";
-    meta.replaceChildren(`Version ${version} · ${size} MB · 64-bit Windows · `, notes);
+    notes.textContent = "What's new";
+    const released = new Date(release.published_at).toLocaleDateString("en-GB", { day: "numeric", month: "long", year: "numeric", timeZone: "UTC" });
+    meta?.replaceChildren(`Version ${version} · ${released} · ${size} MB · 64-bit Windows · `, notes);
   } catch {
-    meta.textContent = "Opens the releases page on GitHub";
+    // The page already names a version, and the buttons open the releases page.
   } finally {
     clearTimeout(timer);
+  }
+}
+
+// The page names a count and its day. GitHub's own count takes over from it,
+// down to the nearest 5,000, once that is no lower.
+async function countDownloads() {
+  const line = document.getElementById("downloads");
+  if (!line) return;
+  try {
+    const response = await fetch("https://api.github.com/repos/Bertrram/omoio/releases?per_page=100");
+    if (!response.ok) return;
+    let sum = 0;
+    for (const { assets } of await response.json()) {
+      sum += assets.find((asset) => asset.name.endsWith("_x64-setup.exe"))?.download_count ?? 0;
+    }
+    const passed = Math.floor((sum - 1) / 5000) * 5000;
+    if (passed >= 20000) line.textContent = `Downloaded more than ${passed.toLocaleString("en-GB")} times, updates included.`;
+  } catch {
+    // The page's own count stands.
   }
 }
 
@@ -52,7 +72,7 @@ function playVideoInPlace(event) {
 function thankForDownload(event) {
   if (!event.currentTarget.href.endsWith(".exe")) return;
   const thanks = document.getElementById("thanks");
-  if (typeof thanks.showModal === "function" && !thanks.open) thanks.showModal();
+  if (typeof thanks?.showModal === "function" && !thanks.open) thanks.showModal();
 }
 
 // The screens under the hero take turns. The current dot fills while its
@@ -93,6 +113,79 @@ function startTour() {
   if (matchMedia("(prefers-reduced-motion: reduce)").matches) setPaused(true);
 }
 
+// One game seen on two PCs, as two silent videos over their first pictures.
+// They load when the section is on screen and play only while it is.
+// With reduced motion or data saving on, nothing loads until play is pressed.
+function startFriendLoop() {
+  const loop = document.querySelector(".friend-loop");
+  if (!loop) return;
+  const windows = loop.querySelector(".windows");
+  const button = loop.querySelector(".loop-pause");
+  const still = matchMedia("(prefers-reduced-motion: reduce)");
+  let videos = [];
+  let paused = still.matches || Boolean(navigator.connection?.saveData);
+  let onScreen = false;
+
+  function load() {
+    const files = windows.dataset.loop.split(" ");
+    videos = [...windows.querySelectorAll(".window")].map((frame, n) => {
+      const video = document.createElement("video");
+      video.muted = true;
+      video.playsInline = true;
+      video.width = 960;
+      video.height = 524;
+      video.setAttribute("aria-hidden", "true");
+      video.src = files[n];
+      video.addEventListener("ended", startOver);
+      // Shown once it can play, so the picture stays until then.
+      video.addEventListener("canplay", () => {
+        frame.querySelector("picture").after(video);
+        update();
+      }, { once: true });
+      return video;
+    });
+  }
+
+  // Both start over together, so the two windows never drift apart.
+  function startOver() {
+    if (!videos.every((video) => video.ended)) return;
+    for (const video of videos) video.currentTime = 0;
+    update();
+  }
+
+  function update() {
+    const play = onScreen && !paused;
+    loop.classList.toggle("paused", paused);
+    button.setAttribute("aria-label", paused ? "Play the video" : "Pause the video");
+    if (play && !videos.length) load();
+    const ready = videos.length > 0 && videos.every((video) => video.isConnected);
+    if (!play || !ready) {
+      for (const video of videos) video.pause();
+      return;
+    }
+    // One can be a moment behind the other in starting, so the friend catches up.
+    Promise.all(videos.map((video) => video.play())).then(() => {
+      const [host, friend] = videos;
+      if (Math.abs(host.currentTime - friend.currentTime) > 0.05) friend.currentTime = host.currentTime;
+    }).catch(() => {});
+  }
+
+  button.hidden = false;
+  button.addEventListener("click", () => {
+    paused = !paused;
+    update();
+  });
+  still.addEventListener("change", () => {
+    if (still.matches) paused = true;
+    update();
+  });
+  new IntersectionObserver(([entry]) => {
+    onScreen = entry.isIntersecting;
+    update();
+  }, { threshold: 0.2 }).observe(windows);
+  update();
+}
+
 // The header gets its own backing once the page scrolls under it.
 function watchScroll() {
   const update = () => document.documentElement.classList.toggle("scrolled", window.scrollY > 4);
@@ -100,20 +193,22 @@ function watchScroll() {
   update();
 }
 
+// The Skylanders and comparison pages use this file too, and don't have every part.
 const thanks = document.getElementById("thanks");
-thanks.querySelector(".thanks-close").addEventListener("click", () => thanks.close());
-thanks.addEventListener("click", (event) => { if (event.target === thanks) thanks.close(); });
+thanks?.querySelector(".thanks-close").addEventListener("click", () => thanks.close());
+thanks?.addEventListener("click", (event) => { if (event.target === thanks) thanks.close(); });
 for (const button of document.querySelectorAll("[data-download]")) {
   button.addEventListener("click", thankForDownload);
 }
 
-if (!/Windows/.test(navigator.userAgent)) {
-  document.getElementById("elsewhere").hidden = false;
-}
+const elsewhere = document.getElementById("elsewhere");
+if (elsewhere && !/Windows/.test(navigator.userAgent)) elsewhere.hidden = false;
 
 for (const frame of document.querySelectorAll("a[data-video]")) {
   frame.addEventListener("click", playVideoInPlace);
 }
 watchScroll();
 startTour();
+startFriendLoop();
 findInstaller();
+countDownloads();

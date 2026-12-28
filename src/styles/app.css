@@ -83,10 +83,20 @@ button {
   width: 100%;
 }
 .btn.danger,
+.btn.armed,
 .small-btn.danger,
 .small-btn.armed,
 .link-btn.armed {
   color: var(--bad-text);
+}
+/* Easier to hit than its words are tall. */
+.link-btn {
+  position: relative;
+}
+.link-btn::after {
+  content: "";
+  position: absolute;
+  inset: -5px 0;
 }
 @media (hover: hover) and (pointer: fine) {
   .btn:hover,
@@ -737,9 +747,9 @@ body.bp-on .scrim {
   grid-template-columns: 220px minmax(0, 1fr);
   grid-template-rows: minmax(0, 1fr);
   width: 760px;
-  /* As tall as its tallest step, four emulators downloading, so it stays still
-     from one to the next. */
-  height: 500px;
+  /* As tall as its first step, the consoles, so it stays still from one to the
+     next. Only the list of games is longer. */
+  height: 590px;
   max-height: calc(100vh - 48px);
   padding: 0;
   overflow: hidden;
@@ -797,8 +807,12 @@ body.bp-on .scrim {
 .setup-body {
   display: flex;
   flex-direction: column;
-  padding: var(--s5);
+  padding: var(--s5) var(--s5) 0;
   overflow-y: auto;
+  scrollbar-width: thin;
+  scrollbar-color: var(--line2) transparent;
+  /* The buttons that stay at the bottom never cover what Tab moves to. */
+  scroll-padding: var(--s5) 0 100px;
 }
 .setup-h {
   font-size: 20px;
@@ -828,12 +842,56 @@ body.bp-on .scrim {
 .setup-mid .select {
   width: 200px;
 }
+/* The controller step, in set-up and from the Controllers page. */
+.pad-seats {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: var(--s2);
+}
+/* Looks like a player's tab and isn't one to press. */
+.pad-seat {
+  min-height: 56px;
+  pointer-events: none;
+}
+.pad-seat > .cap {
+  margin-left: auto;
+}
+.pad-seats + .sheet-p {
+  margin-top: var(--s2);
+}
+.pad-step > .row-actions {
+  margin-top: var(--s1);
+}
+.pad-keys,
+.pad-help {
+  margin-top: var(--s3);
+}
+/* Close together, so set-up has room for them with every console chosen. */
+.pad-keys .row {
+  padding: 2px 0;
+}
+.settings-scroll > .pad-step {
+  margin: var(--s3) 0;
+}
+/* The dot stays by the first line of a long name. */
+.pad-seat .player-tab-pad {
+  align-items: baseline;
+}
+.pad-help li {
+  margin: 0 0 var(--s1) 18px;
+  color: var(--mute);
+  font-size: 13px;
+  line-height: 1.5;
+}
 .setup-foot {
   display: flex;
   justify-content: flex-end;
   gap: var(--s2);
+  position: sticky;
+  bottom: 0;
   margin-top: auto;
-  padding-top: var(--s5);
+  padding: var(--s4) 0 var(--s5);
+  background: var(--panel);
 }
 .setup-foot .btn {
   min-width: 120px;
@@ -859,7 +917,8 @@ body.bp-on .scrim {
   outline: 2px solid var(--focus);
   outline-offset: 2px;
 }
-.pick input {
+.pick input,
+.tick {
   flex: none;
   appearance: none;
   width: 20px;
@@ -869,40 +928,52 @@ body.bp-on .scrim {
   background: var(--void);
   outline: none;
 }
-.pick input:checked {
+.pick input:checked,
+.tick:checked {
   border-color: var(--brand);
   background: var(--brand) var(--tick) center / 14px no-repeat;
 }
 .pick span {
   display: block;
 }
-.setup-tasks {
+.pick input[type="radio"] {
+  border-radius: 50%;
+}
+.pick:not(:has(:checked)) .pick-more {
+  display: none;
+}
+.sheet.import {
+  max-height: calc(100vh - 48px);
+  overflow-y: auto;
+}
+/* In a low window only the consoles scroll, so the reason and the buttons
+   stay. The padding is room for the ring round the row in focus. */
+.sheet.import:has(> .import-help) {
+  display: flex;
+  flex-direction: column;
+}
+.import-help {
   display: grid;
   gap: var(--s2);
-  counter-reset: task;
-  list-style: none;
+  min-height: 96px;
+  margin: calc(var(--s3) - 4px) -4px -4px;
+  padding: 4px;
+  overflow-y: auto;
 }
-.setup-tasks li {
-  display: flex;
-  align-items: center;
-  gap: var(--s3);
-  padding: var(--s3) var(--s4);
-  background: var(--raise);
-  border: 1px solid var(--line);
-  border-radius: var(--r);
-  counter-increment: task;
-  font-size: 13px;
+.sheet.import > .notice {
+  margin-bottom: 0;
 }
-.setup-tasks li::before {
-  content: counter(task);
-  color: var(--mute);
-  font-family: var(--mono);
+.import-help .pick {
+  padding: var(--s2) var(--s3);
 }
-.setup-tasks li > span {
-  flex: 1;
+.import-help + .sheet-p {
+  margin-top: var(--s3);
 }
-.setup-tasks .small-btn {
-  min-width: 150px;
+.sheet.import .sheet-alt {
+  gap: var(--s4);
+}
+.sheet-h + .notice {
+  margin-top: var(--s3);
 }
 
 /* Said before a game that may not run well is imported, and listed after a
@@ -938,22 +1009,43 @@ body.bp-on .scrim {
 }
 .warn-list {
   list-style: none;
-  max-height: 300px;
+  max-height: min(300px, 30vh);
   overflow-y: auto;
   background: var(--raise);
   border: 1px solid var(--line);
   border-radius: var(--r);
 }
-.warn-list::-webkit-scrollbar {
+/* Two lists can be longer than the window, and Done has to stay on it, so
+   they scroll as one. */
+.sheet:has(> .warn-lists) {
+  display: flex;
+  flex-direction: column;
+  max-height: calc(100vh - 48px);
+}
+.warn-lists {
+  max-height: 420px;
+  overflow-y: auto;
+}
+.warn-lists .warn-list {
+  max-height: none;
+}
+.sheet.import::-webkit-scrollbar,
+.import-help::-webkit-scrollbar,
+.warn-list::-webkit-scrollbar,
+.warn-lists::-webkit-scrollbar {
   width: 8px;
 }
-.warn-list::-webkit-scrollbar-thumb {
+.sheet.import::-webkit-scrollbar-thumb,
+.import-help::-webkit-scrollbar-thumb,
+.warn-list::-webkit-scrollbar-thumb,
+.warn-lists::-webkit-scrollbar-thumb {
   background: var(--line2);
   border-radius: 4px;
   border: 2px solid var(--raise);
 }
 .warn-item {
   padding: 10px 12px;
+  overflow-wrap: anywhere;
   border-bottom: 1px solid var(--line);
 }
 .warn-item:last-child {
@@ -1180,6 +1272,93 @@ body.bp-on .scrim {
   font-size: 13px;
   font-weight: 550;
 }
+/* An old emulator's card, in the sheet that brings its things over. */
+.old-card {
+  flex: none;
+  margin-bottom: var(--s3);
+}
+/* The space is outside the list, so what scrolls stops short of the line
+   above it. */
+.sheet-p + .settings-scroll:has(> .old-card) {
+  margin-top: var(--s3);
+}
+.sheet-h + .settings-scroll:has(> .sheet-p) {
+  margin-top: var(--s2);
+}
+/* What it is set to stands beside the button that changes it. */
+.slow-rows .row-actions {
+  flex-shrink: 0;
+  flex-wrap: nowrap;
+  padding: 0;
+}
+.slow-rows .cfg-v {
+  max-width: 160px;
+  color: var(--mute);
+  font-family: inherit;
+  text-align: right;
+  text-wrap: balance;
+}
+/* A kind of thing with its tick, and beside it what opens the list. */
+.old-card > * {
+  border-top: 1px solid var(--line);
+}
+.old-card > .setting,
+.old-line > .setting {
+  border-bottom: none;
+}
+.old-card > :first-child {
+  border-top: none;
+}
+.old-card .setting-hint {
+  max-width: none;
+}
+.old-line {
+  position: relative;
+}
+.old-line > .more {
+  border-top: none;
+}
+/* Room for what opens the list, which lies over it. */
+.old-line:has(> .more) > .setting {
+  padding-right: 140px;
+}
+.old-line > .more > summary {
+  position: absolute;
+  top: var(--s3);
+  right: 0;
+}
+.old-line > .more > .setting {
+  min-height: 0;
+  padding: var(--s2) var(--s4) var(--s2) 48px;
+  border-bottom: none;
+}
+.old-line > .more > .setting:last-child {
+  padding-bottom: var(--s4);
+}
+.sheet-foot.apart {
+  margin-top: var(--s4);
+}
+.setting.ticked {
+  justify-content: flex-start;
+  gap: var(--s3);
+  cursor: pointer;
+}
+.setting.ticked span {
+  display: block;
+}
+.tick:focus-visible {
+  outline: 2px solid var(--focus);
+  outline-offset: 2px;
+}
+.tick:indeterminate {
+  border-color: var(--brand);
+  background: linear-gradient(var(--brand), var(--brand)) center / 10px 2px no-repeat var(--void);
+}
+.sheet-k {
+  margin-top: var(--s4);
+  font-size: 13px;
+  font-weight: 600;
+}
 .setting-hint {
   font-size: var(--fs-small);
   color: var(--mute);
@@ -1192,11 +1371,19 @@ body.bp-on .scrim {
 .setting-said:empty {
   display: none;
 }
+/* A line that follows the rows, not one of them. */
+.settings-scroll > .setting + .sheet-p {
+  margin: var(--s3) 0;
+}
 /* How a change went. */
 .setting-said {
   margin-top: 3px;
   color: var(--ink);
   font-size: var(--fs-small);
+}
+/* What the screen shows, there from the start, so as quiet as the hint. */
+.setting.frames .setting-said {
+  color: var(--mute);
 }
 .setting-said.bad {
   color: var(--bad-text);
@@ -1329,10 +1516,30 @@ body.bp-on .scrim {
   align-items: flex-start;
 }
 .pack .row-actions {
+  flex: none;
   padding-top: 2px;
 }
 .pack-words {
   min-width: 0;
+}
+.pack-kept {
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  margin-top: var(--s3);
+}
+.pack-kept .small-btn {
+  flex: none;
+}
+/* The buttons stay whole beside the words, and go below them in a narrow sheet. */
+.pack-add {
+  flex-wrap: wrap;
+}
+.pack-add .pack-words {
+  flex: 1 1 260px;
+}
+.pack-add .row-actions {
+  flex: none;
 }
 .pack-kind {
   margin: 18px 0 2px;
@@ -1417,6 +1624,17 @@ body.bp-on .scrim {
   margin-top: 0;
   margin-left: auto;
   flex: 0 0 auto;
+}
+.sheet-foot .cfg-v {
+  text-wrap: balance;
+}
+.sheet-foot .setting-said {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.sheet-foot .note {
+  margin: 0;
+  text-align: left;
 }
 .sheet-foot .btn {
   flex: 0 0 auto;
@@ -1640,6 +1858,25 @@ body.bp-on .scrim {
   /* Two answers side by side stay two; wrapped, the second starts at the edge. */
   margin-right: var(--s3);
 }
+/* The game mode the button above starts, and the way round it. */
+.mode-line {
+  display: flex;
+  align-items: center;
+  gap: var(--s4);
+  margin: var(--s4) var(--s5) 0;
+  padding: var(--s3) var(--s4);
+  background: var(--raise);
+  border: 1px solid var(--line2);
+  border-radius: var(--r-l);
+}
+.mode-line .d-row-k {
+  font-size: 15px;
+}
+/* A game is starting, so it is too late to choose the other way. */
+:has(.play[disabled]) > .mode-line .btn {
+  color: var(--dim);
+  pointer-events: none;
+}
 
 /* ---------- a game's page ---------- */
 .game-page {
@@ -1664,8 +1901,10 @@ body.bp-on .scrim {
   top: 0;
   z-index: 3;
   display: flex;
+  /* Longer words than the English go on a second line. */
+  flex-wrap: wrap;
   align-items: center;
-  gap: var(--s5);
+  gap: 10px var(--s5);
   padding: 14px var(--s5);
   background: var(--panel);
   border-block: 1px solid var(--line);
@@ -1749,6 +1988,18 @@ body.bp-on .scrim {
 }
 .game-cols .note + .note {
   margin-top: var(--s3);
+}
+/* Which of its lines show depends on the game, so the space is between those
+   that do. */
+#detail-runs .card-b {
+  display: grid;
+  gap: var(--s3);
+}
+#detail-runs .note {
+  margin: 0;
+}
+.game-cols .note.advice {
+  color: var(--ink);
 }
 /* Right in the card, below its rows or its heading. */
 .set-card > .note,
@@ -1863,13 +2114,25 @@ body.bp-on .scrim {
 }
 @media (max-width: 1159px) {
   .playbar {
-    gap: var(--s4);
+    gap: 10px var(--s4);
   }
   .playbar .play {
     min-width: 128px;
   }
   .game-cols {
     grid-template-columns: minmax(0, 1fr);
+  }
+  /* In one column, how well it runs and which version to play still come
+     before the long list. */
+  .game-cols > div {
+    display: contents;
+  }
+  .game-cols .set-card:not(.gone) ~ .set-card {
+    margin-top: 0;
+  }
+  #detail-list-card,
+  #detail-runs ~ .set-card {
+    order: 1;
   }
 }
 
@@ -2176,8 +2439,24 @@ img.cover-behind {
 }
 .omoio-update[hidden],
 body:has(.scrim) .omoio-update,
-body:has(.emu-updating) .omoio-update {
+body:has(.emu-updating) .omoio-update,
+body:has(.omoio-update:not(.real-portal, [hidden])) .real-portal {
   display: none;
+}
+/* All of it is worth reading before the answer. */
+.omoio-update.missed .omoio-update-p,
+.real-portal .omoio-update-p {
+  display: block;
+}
+.real-portal .omoio-update-p > p {
+  margin: 0;
+}
+.real-portal .omoio-update-p > p + p {
+  margin-top: 6px;
+}
+/* Beside the update card, as the offer is made only once. */
+body:has(.omoio-update:not(.language-offer, [hidden])) .language-offer {
+  right: 330px;
 }
 @keyframes omoio-update-in {
   from {
@@ -2202,6 +2481,8 @@ body:has(.emu-updating) .omoio-update {
   display: none;
 }
 .omoio-update .sheet-actions {
+  /* Longer words than the English go on a second line. */
+  flex-wrap: wrap;
   margin-top: 10px;
 }
 .update-said {
@@ -2227,8 +2508,25 @@ body:has(.emu-updating) .omoio-update {
   padding: 8px 0 2px;
   flex-wrap: wrap;
 }
+/* Buttons that take a second line stay under the others. */
+.sheet .setting > .row-actions {
+  justify-content: flex-end;
+}
 .row-actions:empty {
   display: none;
+}
+/* What Omoio does about the firmware, under the buttons and no wider than
+   the row leaves it. */
+.firmware-now {
+  flex: 1 0 100%;
+  width: 0;
+}
+/* Room for those words once the buttons are gone during an install. */
+.row-actions > .firmware-get:has(.firmware-now:not(.gone)) {
+  min-width: 300px;
+}
+.firmware-now .bad {
+  color: var(--bad-text);
 }
 
 /* RPCS3 unpacks the firmware itself and reports no progress, so this bar
@@ -3312,6 +3610,11 @@ body:has(.emu-updating) .omoio-update {
   object-fit: contain;
   filter: drop-shadow(0 1px 4px rgb(var(--shadow) / 0.5));
 }
+.emu-badge .ico {
+  width: 50%;
+  height: 50%;
+  color: var(--mute);
+}
 /* An installed emulator, at the top of the card with what it has to set. */
 .emu-head {
   display: flex;
@@ -3423,12 +3726,6 @@ body:has(.emu-updating) .omoio-update {
 .install-said:empty {
   display: none;
 }
-.firmware-bar {
-  flex: 1;
-  min-width: 232px;
-  padding: 0;
-  border: none;
-}
 
 /* ---------- filters ---------- */
 .missing-row {
@@ -3517,12 +3814,6 @@ body:has(.emu-updating) .omoio-update {
 .sky-symbol {
   background: var(--tint);
   mask: center / contain no-repeat;
-}
-
-/* ---------- a game's settings ---------- */
-
-.setting.frames .cfg-v {
-  white-space: nowrap;
 }
 
 /* ---------- the import sheet ---------- */

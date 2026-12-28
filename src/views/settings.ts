@@ -21,7 +21,10 @@ import {
   setGameLanguage,
   setGamesFolder,
   setHideMenuFromCapture,
+  setHideSpecialEditions,
+  setOwnFiguresOnly,
   setKeepSessions,
+  setLanguage,
   setRawgKey,
   setRegion,
   setShowSkylanders,
@@ -33,17 +36,65 @@ import {
 import { menuButtonName, pickMenuButton } from "../components/menuButton";
 import { updateControls } from "../components/omoioUpdate";
 import { openReleases, openWhatsNew } from "../components/whatsNew";
-import { button, confirming, factRow, row, savesTo, section, select, toggle, value } from "../components/settingRow";
+import { button, confirming, factRow, row, savesTo, section, select, toggle, value, type SettingRow } from "../components/settingRow";
+import { language, LANGUAGES, plural, said, searchWords, t } from "../language";
 import lucideLicence from "../icons/LUCIDE-LICENSE.txt?raw";
 import { store, type SettingsPage } from "../state";
 import type { View } from "./view";
 
-let toLanguage = false;
+/// The list of languages the General page opens at, if any.
+let toLanguage: "omoio" | "game" | null = null;
 
 /// Opens Settings at the game language, from a game's own page.
 export function openGameLanguage(): void {
-  toLanguage = true;
+  toLanguage = "game";
   store.openSettings("general");
+}
+
+const RELOADED = "language-changed";
+
+/// Opens Settings where it was before a new language loaded the page again.
+export function reopenAfterLanguage(): void {
+  if (!sessionStorage.getItem(RELOADED)) return;
+  sessionStorage.removeItem(RELOADED);
+  toLanguage = "omoio";
+  store.openSettings("general");
+}
+
+/// The language Omoio is in. The page has its texts from when it loaded, so
+/// it loads again.
+function omoiosLanguage(picked: string): SettingRow {
+  const made = row(t("Omoio's language"), t("For Omoio itself. Games have their own, below."), searchWords("language ## search words"));
+  // The page can be in English although another was picked (language.ts). The
+  // list says so then, as a pick can't be picked again.
+  if (picked in LANGUAGES) picked = language;
+  const field = select(
+    [{ value: "windows", label: platform.os === "windows" ? t("Same as Windows") : "System" }, ...Object.entries(LANGUAGES).map(([value, label]) => ({ value, label }))],
+    picked
+  );
+  field.onchange = async () => {
+    try {
+      await setLanguage(field.value);
+    } catch (err) {
+      field.value = picked;
+      return made.say(typeof err === "string" ? err : t("Couldn't change the language."), field);
+    }
+    sessionStorage.setItem(RELOADED, "1");
+    location.reload();
+  };
+  made.right.append(field);
+  return made;
+}
+
+/// Brings a list of languages into sight with the keyboard on it. While Omoio
+/// starts the page is drawn more than once, and only one of them is shown.
+function openAt({ row, right }: SettingRow): void {
+  requestAnimationFrame(() => {
+    if (!row.isConnected) return;
+    toLanguage = null;
+    row.scrollIntoView({ block: "center" });
+    right.querySelector("select")!.focus({ preventScroll: true });
+  });
 }
 
 async function generalPage(): Promise<HTMLElement[]> {
@@ -55,29 +106,29 @@ async function generalPage(): Promise<HTMLElement[]> {
     listLanguages(),
   ]);
 
-  const fullscreen = row("Start games in fullscreen", platform.embedded_games ? "Otherwise the game fills Omoio\'s window. F11 switches while playing." : "Games open in a separate window. Use the emulator’s shortcut to switch while playing.");
+  const fullscreen = row(t("Start games in fullscreen"), platform.embedded_games ? "Otherwise the game fills Omoio\'s window. F11 switches while playing." : "Games open in a separate window. Use the emulator’s shortcut to switch while playing.");
   fullscreen.right.append(toggle(settings.start_fullscreen, setStartFullscreen));
 
-  const bigPicture = row("Open Omoio in Big Picture", "For a PC under a TV. It fills the screen and works with a controller.");
+  const bigPicture = row(t("Open Omoio in Big Picture"), t("For a PC under a TV. It fills the screen and works with a controller."));
   bigPicture.right.append(toggle(settings.start_in_big_picture, setStartInBigPicture));
 
-  const copies = row("Copy saves after playing", "Omoio keeps the newest 10 for each game. Copies you make yourself are never removed.");
+  const copies = row(t("Copy saves after playing"), t("Omoio keeps the newest 10 for each game. Copies you make yourself are never removed."));
   copies.right.append(toggle(settings.copy_saves_after_play, setCopySavesAfterPlay));
 
-  const frames = row("Show frames per second", "A small counter in the corner of the game. Counts from the next start. Not for 3DS games.", "fps framerate frame rate");
+  const frames = row(t("Show frames per second"), t("A small counter in the corner of the game. Counts from the next start. Not for 3DS games."), searchWords("fps framerate frame rate ## search words"));
   frames.right.append(toggle(settings.show_fps, setShowFps));
 
-  const games = row("Games folder", "Where archives are unpacked. Other games stay where they are.");
-  const folder = value(places.games_folder ?? "Not chosen yet");
+  const games = row(t("Games folder"), t("Where archives are unpacked. Other games stay where they are."));
+  const folder = value(places.games_folder ?? t("Not chosen yet"));
   folder.classList.add("path");
   folder.title = folder.textContent!;
   games.right.append(
     folder,
-    button("Change", async () => {
+    button(t("Change"), async () => {
       const picked = await open({
         directory: true,
         multiple: false,
-        title: "Choose where to keep your games",
+        title: t("Choose where to keep your games"),
       });
       if (typeof picked !== "string") return;
       try {
@@ -85,12 +136,12 @@ async function generalPage(): Promise<HTMLElement[]> {
         folder.textContent = folder.title = picked;
         games.say("");
       } catch (err) {
-        games.say(typeof err === "string" ? err : "Couldn't save that folder.");
+        games.say(typeof err === "string" ? err : t("Couldn't save that folder."));
       }
     })
   );
 
-  const name = row("Username", "The name PS3 games show for you. Use A to Z, numbers, spaces, - and _.");
+  const name = row(t("Username"), t("The name PS3 games show for you. Use A to Z, numbers, spaces, - and _."));
   const nameField = document.createElement("input");
   nameField.className = "text-in";
   nameField.maxLength = 16;
@@ -98,23 +149,23 @@ async function generalPage(): Promise<HTMLElement[]> {
   nameField.value = account.username;
   savesTo(name, nameField, async () => {
     nameField.value = await setUsername(nameField.value);
-  }, "Couldn't save that name.");
+  }, t("Couldn't save that name."));
 
-  const region = row("Region", "For PS3 games. Also their language, unless you pick one below.");
+  const region = row(t("Region"), t("For PS3 games. Also their language, unless you pick one below."));
   const regionField = select(
-    regions.map((choice) => ({ value: choice.id, label: `${choice.name} · ${choice.language}` })),
+    regions.map((choice) => ({ value: choice.id, label: `${said(choice.name)} · ${said(choice.language)}` })),
     account.region
   );
-  savesTo(region, regionField, () => setRegion(regionField.value), "Couldn't change the region.");
+  savesTo(region, regionField, () => setRegion(regionField.value), t("Couldn't change the region."));
 
   const language = row(
-    "Game language",
-    "The language PS3, Wii U, Wii and GameCube games start in, when your copy has it. A disc often has only the languages of the region it was sold in. 3DS games keep the language set in Azahar."
+    t("Game language"),
+    t("The language PS3, Wii U, Wii and GameCube games start in, when your copy has it. A disc often has only the languages of the region it was sold in. 3DS games keep the language set in Azahar.")
   );
   const languageField = select(
     [
-      { value: "", label: "As each emulator has it" },
-      ...languages.map((choice) => ({ value: choice.id, label: choice.name })),
+      { value: "", label: t("As each emulator has it") },
+      ...languages.map((choice) => ({ value: choice.id, label: said(choice.name) })),
     ],
     settings.game_language ?? ""
   );
@@ -123,54 +174,53 @@ async function generalPage(): Promise<HTMLElement[]> {
   note.className = "setting-hint";
   language.row.querySelector(".setting-hint")!.after(note);
   const showNote = () => {
-    note.textContent = languages.find((choice) => choice.id === languageField.value)?.note ?? "";
+    note.textContent = said(languages.find((choice) => choice.id === languageField.value)?.note ?? "");
   };
   showNote();
   savesTo(language, languageField, () => {
     showNote();
     return setGameLanguage(languageField.value || null);
-  }, "Couldn't change the game language.");
-  if (toLanguage) {
-    toLanguage = false;
-    requestAnimationFrame(() => {
-      language.row.scrollIntoView({ block: "center" });
-      languageField.focus({ preventScroll: true });
-    });
-  }
+  }, t("Couldn't change the game language."));
+  const ours = omoiosLanguage(settings.omoio_language ?? "en");
+  if (toLanguage) openAt(toLanguage === "omoio" ? ours : language);
 
   return [
-    section("Playing", fullscreen.row, bigPicture.row, copies.row, frames.row, games.row),
-    section("Name, region and language", name.row, region.row, language.row),
+    section(t("Playing"), fullscreen.row, bigPicture.row, copies.row, frames.row, games.row),
+    section(t("Name, region and language"), name.row, region.row, ours.row, language.row),
   ];
 }
 
 async function coversPage(): Promise<HTMLElement[]> {
   const settings = await getSettings();
-  const covers = row("Real covers from RAWG", "A picture from RAWG in place of the game's own. Needs a free RAWG key.");
-  const key = row("RAWG key", "Stays on this computer.");
+  const covers = row(t("Real covers from RAWG"), t("A picture from RAWG in place of the game's own. Needs a free RAWG key."));
+  const key = row(t("RAWG key"), t("Stays on this computer."));
   const field = document.createElement("input");
   field.className = "text-in";
   field.type = "password";
   field.spellcheck = false;
-  field.placeholder = "Paste your key";
+  field.placeholder = t("Paste your key");
   field.value = settings.rawg_key ?? "";
   const getKey = document.createElement("button");
   getKey.className = "link-btn";
-  getKey.textContent = "Get a free key";
+  getKey.textContent = t("Get a free key");
   getKey.onclick = () => void openUrl("https://rawg.io/apidocs");
 
   const lookUp = async () => {
-    key.say("Looking up covers…");
+    key.say(t("Looking up covers…"));
     try {
       const found = await fetchCovers();
-      key.say(found === 1 ? "1 cover" : `${found} covers`);
+      key.say(plural(found, "{n} cover", "{n} covers"));
     } catch (err) {
-      key.say(typeof err === "string" ? err : "Couldn't reach RAWG.", field);
+      key.say(typeof err === "string" ? err : t("Couldn't reach RAWG."), field);
     }
     store.setGames(await listGames());
   };
   field.onchange = async () => {
-    await setRawgKey(field.value.trim());
+    try {
+      await setRawgKey(field.value.trim());
+    } catch (err) {
+      return key.say(typeof err === "string" ? err : t("Couldn't save the key."), field);
+    }
     if (settings.covers && field.value.trim()) await lookUp();
   };
   covers.right.append(
@@ -192,41 +242,41 @@ async function coversPage(): Promise<HTMLElement[]> {
 async function toysPage(): Promise<HTMLElement[]> {
   const [places, had, name, settings] = await Promise.all([getPlaces(), figures(), menuButtonName(), getSettings()]);
 
-  const menu = row("Menu button", "Opens the portal, base and Toy Pad menus while playing. So do Insert and Tab.");
+  const menu = row(t("Menu button"), t("Opens the portal, base and Toy Pad menus while playing. So do Insert and Tab."));
   const key = document.createElement("span");
   key.className = "d-key";
   key.textContent = name;
   menu.right.append(
     key,
-    button("Change", async () => menu.say((await pickMenuButton(key)) ?? ""))
+    button(t("Change"), async () => menu.say((await pickMenuButton(key)) ?? ""))
   );
 
-  const counted = (n: number) => (n === 1 ? "1 figure" : `${n} figures`);
-  const toys = row("Toy figures", "Figure files you already have. You don't need any, the menus make new ones.");
+  const counted = (n: number) => plural(n, "{n} figure", "{n} figures");
+  const toys = row(t("Toy figures"), t("Figure files you already have. You don't need any, the menus make new ones."));
   const count = value(counted(had.length));
   toys.right.append(
     count,
-    button("Add figures", async () => {
+    button(t("Add figures"), async () => {
       const picked = await open({
         multiple: true,
         directory: false,
-        title: "Choose your figure files",
-        filters: [{ name: "Figure files", extensions: ["sky", "bin", "dump", "dmp"] }],
+        title: t("Choose your figure files"),
+        filters: [{ name: t("Figure files"), extensions: ["sky", "bin", "dump", "dmp"] }],
       });
       const paths = Array.isArray(picked) ? picked : typeof picked === "string" ? [picked] : [];
       if (paths.length === 0) return;
       try {
         const added = await addFigures(paths);
         count.textContent = counted((await figures()).length);
-        toys.say(added < paths.length ? "Some were already there." : "");
+        toys.say(added < paths.length ? t("Some were already there.") : "");
       } catch (err) {
-        toys.say(typeof err === "string" ? err : "Couldn't add those files.");
+        toys.say(typeof err === "string" ? err : t("Couldn't add those files."));
       }
     }),
-    button("Open folder", () => revealFolder(places.figures))
+    button(t("Open folder"), () => revealFolder(places.figures))
   );
 
-  const place = row("Show Skylanders at the top", "And in Big Picture, once you have played a Skylanders game.");
+  const place = row(t("Show Skylanders at the top"), t("And in Big Picture, once you have played a Skylanders game."));
   place.right.append(
     toggle(settings.show_skylanders, async (on) => {
       await setShowSkylanders(on);
@@ -234,29 +284,52 @@ async function toysPage(): Promise<HTMLElement[]> {
     })
   );
   const capture = row(
-    "Hide the figure menus from streams",
-    "Leaves the portal, base and Toy Pad menus out of streams, recordings and screenshots of your screen. Leave it off if you play this PC over a stream, or you won't see them yourself."
+    t("Hide the figure menus from streams"),
+    t("Leaves the portal, base and Toy Pad menus out of streams, recordings and screenshots of your screen. Leave it off if you play this PC over a stream, or you won't see them yourself.")
   );
   capture.right.append(toggle(settings.hide_menu_from_capture, setHideMenuFromCapture));
-  return [section(null, menu.row, toys.row, place.row, capture.row)];
+  const own = row(
+    t("Only the game's own figures"),
+    t("The portal menu keeps to the figures made for the Skylanders game you play. Those from earlier games are in one tab of their own, and nothing is deleted.")
+  );
+  own.right.append(toggle(settings.own_figures_only, setOwnFiguresOnly));
+  const special = row(
+    t("Hide special editions"),
+    t("Leaves the Legendary, holiday and other special editions out of the portal menu. The ones you've saved stay under Saved, and nothing is deleted.")
+  );
+  special.right.append(toggle(settings.hide_special_editions, setHideSpecialEditions));
+  return [section(null, menu.row, toys.row, own.row, special.row, place.row, capture.row)];
 }
+
+/// Why the logs didn't all go, for the row that takes the place of the one
+/// that was pressed.
+let notDeleted = "";
 
 /// How long session logs are kept and where, at the top of the Logs page.
 export async function logSettings(): Promise<HTMLElement[]> {
   const [places, settings] = await Promise.all([getPlaces(), getSettings()]);
-  const keep = row("Keep logs for", "Older sessions and their logs are deleted to save space.");
+  const keep = row(t("Keep logs for"), t("Older sessions and their logs are deleted to save space."));
   const field = select(
-    [5, 10, 20, 50, 100].map((n) => ({ value: String(n), label: `${n} sessions` })),
+    [5, 10, 20, 50, 100].map((n) => ({ value: String(n), label: plural(n, "{n} session", "{n} sessions") })),
     String(settings.keep_sessions)
   );
-  savesTo(keep, field, () => setKeepSessions(Number(field.value)), "Couldn't save that.");
+  savesTo(keep, field, () => setKeepSessions(Number(field.value)), t("Couldn't save that."));
 
-  const logs = factRow("Session logs", places.logs);
+  const logs = factRow(t("Session logs"), places.logs);
+  logs.say(notDeleted);
+  notDeleted = "";
   logs.right.append(
-    button("Open folder", () => revealFolder(places.logs)),
-    confirming("Delete all", "Click again to delete", "Deleting…", async () => {
-      await clearSessionLogs();
-      store.redraw();
+    button(t("Open folder"), () => revealFolder(places.logs)),
+    confirming(t("Delete all"), t("Click again to delete"), t("Deleting…"), async () => {
+      try {
+        await clearSessionLogs();
+      } catch (err) {
+        notDeleted = String(err);
+        throw err;
+      } finally {
+        // Some may be gone even when one wouldn't go.
+        store.redraw();
+      }
     })
   );
   return [keep.row, logs.row];
@@ -270,14 +343,14 @@ async function aboutPage(): Promise<HTMLElement[]> {
   const news = row("What's new", "In this version, and in every one before it.");
   news.right.append(button("Fork builds", openReleases), button("See what's new", openWhatsNew));
 
-  const icons = row("Icons", "The icons are Lucide's, used under the ISC licence.");
+  const icons = row(t("Icons"), t("The icons are Lucide's, used under the ISC licence."));
   const licence = document.createElement("pre");
   licence.className = "session-list licence";
   licence.textContent = lucideLicence;
   licence.hidden = true;
-  const read = button("Read the licence", (b) => {
+  const read = button(t("Read the licence"), (b) => {
     licence.hidden = !licence.hidden;
-    b.textContent = licence.hidden ? "Read the licence" : "Hide the licence";
+    b.textContent = licence.hidden ? t("Read the licence") : t("Hide the licence");
   });
   icons.right.append(read);
   // In the row itself, so it opens in a search too.
@@ -288,33 +361,33 @@ async function aboutPage(): Promise<HTMLElement[]> {
 async function filesPage(): Promise<HTMLElement[]> {
   const places = await getPlaces();
   const count = store.get().games?.length ?? 0;
-  const library = factRow("Library", places.library);
+  const library = factRow(t("Library"), places.library);
   library.right.append(
-    value(`${count} ${count === 1 ? "game" : "games"}`),
-    button("Open folder", () => revealFolder(places.library)),
-    confirming("Forget all games", "Click again to forget", "Forgetting…", async () => {
+    value(plural(count, "{n} game", "{n} games")),
+    button(t("Open folder"), () => revealFolder(places.library)),
+    confirming(t("Forget all games"), t("Click again to forget"), t("Forgetting…"), async () => {
       await forgetAllGames();
       store.setGames(await listGames());
     })
   );
 
-  const covers = factRow("Cover art", places.covers);
-  covers.right.append(button("Open folder", () => revealFolder(places.covers)));
-  const rpcs3 = factRow("RPCS3 folder", places.rpcs3);
-  rpcs3.right.append(button("Open folder", () => revealFolder(places.rpcs3)));
+  const covers = factRow(t("Cover art"), places.covers);
+  covers.right.append(button(t("Open folder"), () => revealFolder(places.covers)));
+  const rpcs3 = factRow(t("RPCS3 folder"), places.rpcs3);
+  rpcs3.right.append(button(t("Open folder"), () => revealFolder(places.rpcs3)));
 
   const note = document.createElement("div");
   note.className = "note";
-  note.textContent = "Forgetting games empties the list only. Omoio never deletes the game files themselves.";
+  note.textContent = t("Forgetting games empties the list only. Omoio never deletes the game files themselves.");
   return [section(null, library.row, covers.row, rpcs3.row, note)];
 }
 
 const PAGES: Record<SettingsPage, { title: string; draw: () => Promise<HTMLElement[]> }> = {
-  general: { title: "General", draw: generalPage },
-  toys: { title: "Toys and figures", draw: toysPage },
-  covers: { title: "Covers", draw: coversPage },
-  files: { title: "Files", draw: filesPage },
-  about: { title: "About and updates", draw: aboutPage },
+  general: { title: t("General"), draw: generalPage },
+  toys: { title: t("Toys and figures"), draw: toysPage },
+  covers: { title: t("Covers"), draw: coversPage },
+  files: { title: t("Files"), draw: filesPage },
+  about: { title: t("About and updates"), draw: aboutPage },
 };
 
 /// The cards of one of these pages, for the page and for the search.

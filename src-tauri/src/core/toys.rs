@@ -156,8 +156,10 @@ const INFINITY_MENU: [(Console, InfinityGame); 3] = [
     // October 2026), with RPCS3 issue 14572.
     (Console::Ps3, InfinityGame::Three),
     // The Wii U and Wii versions are left out of this release, which starts
-    // with the PS3 versions (Bertram, 4 November 2026): the Wii U's base
-    // needs an Omoio Cemu newer than v2.6-2, and neither has been played.
+    // with the PS3 versions (Bertram, 4 November 2026): neither has been
+    // played. Omoio's Cemu has the base's commands since v2.6-3, but can
+    // still save one figure's progress in the file of the one put on after
+    // it (Infinity.cpp, `LoadFigure`, read 25 December 2026).
     // What is known of them, for when they are offered:
     // - Wii U, 1.0: Cemu's wiki rates it Loads. Tests up to Cemu 2.0-94 stop
     //   at an Err_Eula notice after + at the menu, which a Cemu developer
@@ -198,8 +200,11 @@ const TOYPAD_MENU: [Console; 1] = [
     // The Wii U version is left out of this release, which starts with the
     // PS3 version (Bertram, 4 November 2026). What is known of it: Cemu's
     // wiki rates it Playable (revision 19675, 25 January 2026), with shadows
-    // wrong away from 720p and voices quiet, and the menu fills Cemu's Toy
-    // Pad through the commands of an Omoio Cemu newer than v2.6-2.
+    // wrong away from 720p and voices quiet. The menu fills Cemu's Toy Pad
+    // through commands Omoio's Cemu has since v2.6-3. It waits for a real
+    // play test, and for a Cemu that never lets a late write for one tag
+    // reach the file of the next (Dimensions.cpp, `LoadFigure`, read 25
+    // December 2026).
 ];
 
 /// Whether the toy's menu works in this game on this console. Skylanders'
@@ -258,7 +263,7 @@ pub fn page_note(console: Console, title_id: &str, title: &str) -> Option<String
 /// That the toy's menu doesn't work in this game, and where it does.
 fn not_here(toy: Toy, console: Console, title_id: &str, title: &str) -> String {
     let menu = if toy == Toy::ToyPad { "The Toy Pad menu" } else { "The base menu" };
-    let elsewhere = elsewhere(toy, console, title_id, title);
+    let elsewhere = menu_elsewhere(toy, console, title_id, title);
     if elsewhere.is_empty() {
         format!("{menu} doesn't work in this game yet.")
     } else {
@@ -269,7 +274,7 @@ fn not_here(toy: Toy, console: Console, title_id: &str, title: &str) -> String {
 /// The other consoles whose version of the game has the menu, for a game
 /// whose own version doesn't. None where its version has it, and the
 /// emulator is what can't fill the toy.
-fn elsewhere(toy: Toy, console: Console, title_id: &str, title: &str) -> Vec<Console> {
+pub fn menu_elsewhere(toy: Toy, console: Console, title_id: &str, title: &str) -> Vec<Console> {
     if has_menu(toy, console, title_id, title) {
         return Vec::new();
     }
@@ -281,7 +286,7 @@ fn elsewhere(toy: Toy, console: Console, title_id: &str, title: &str) -> Vec<Con
             Console::ALL.into_iter().filter(|&other| INFINITY_MENU.contains(&(other, game))).collect()
         }
         Toy::ToyPad => Console::ALL.into_iter().filter(|other| TOYPAD_MENU.contains(other)).collect(),
-        Toy::Skylanders => Vec::new(),
+        Toy::Skylanders => figures::portal_menu_elsewhere(console, title).unwrap_or_default(),
     }
 }
 

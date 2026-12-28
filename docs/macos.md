@@ -37,6 +37,19 @@ profiles, compatibility entries and bundled patches/graphics mods are integrated
 For Skylanders, use Dolphin's own **Tools > Emulated USB Devices > Skylanders
 Portal** menu. Its main window stays available for Skylanders games.
 
+## Omoio 0.6.0
+
+- In **Settings → Emulators**, bring over games, saves, trophies and figures
+  from an existing emulator. Close that emulator first. Omoio checks common
+  Application Support folders and also lets you select a folder.
+  Review the items before copying. The original files stay in place.
+- Choose one of six languages in **Settings → General**. Game settings now
+  include custom Cemu packs and frame rates where supported, plus CPU speed
+  and texture options for Dolphin. Starting a game over backs up saves first.
+- This port uses the official native Cemu. The experimental Windows build
+  and automatic USB driver installation are unavailable here. Set up physical
+  devices through the emulator and the operating system.
+
 ## Omoio 0.5.0
 
 - Import supported, decrypted 3DS dumps for [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1).
@@ -62,7 +75,7 @@ Portal** menu. Its main window stays available for Skylanders games.
   existing backends with Mac-specific paths.
 - Games run in separate emulator windows. Starting from Big Picture or enabling
   start-in-fullscreen requests the emulator's own fullscreen mode. Stop asks
-  Dolphin or Azahar to quit first so it can flush saves.
+  the emulator to quit first so it can flush saves.
   A process group is ended if it fails to quit. Omoio records the session log.
 - Controller discovery and mappings use SDL names and GUIDs. SDL is compiled
   into the Mac app, so users do not need Homebrew or a separate SDL install.

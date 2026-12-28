@@ -13,7 +13,9 @@
 //! ways round, and the little-endian half is read. A record never runs into
 //! the next sector, so a zero length means the rest of the sector is empty.
 //! A file's name ends ";1", its version, which is left out when names are
-//! matched, and so is the dot of a name with no extension.
+//! matched, and so is the dot of a name with no extension. A file over 4 GB
+//! has a record for each of its parts, in order, all but the last with flag
+//! 128.
 
 use std::io::{Read, Seek, SeekFrom};
 
@@ -88,10 +90,21 @@ fn plain(name: &[u8]) -> String {
     name.strip_suffix('.').unwrap_or(name).to_string()
 }
 
+/// Whether a name stays one name when it is joined to a folder on Windows.
+/// No game's disc has any other, and one made to do harm could lead a copy
+/// out of the folder it is made in.
+fn is_one_name(name: &str) -> bool {
+    !name.contains(['/', '\\', ':']) && !matches!(name, "" | "." | "..")
+}
+
 /// What `directory` holds, each entry by its name as it is matched
 /// (`plain`), in the disc's order. A broken record ends the list there.
 fn entries(image: &mut (impl Read + Seek), directory: Entry, block: u64) -> Vec<(String, Entry)> {
-    let mut found = Vec::new();
+    let mut found: Vec<(String, Entry)> = Vec::new();
+    // Files whose parts don't lie one after another, which one `Entry` can't
+    // say, so they aren't listed rather than read cut short.
+    let mut scattered: Vec<String> = Vec::new();
+    let mut goes_on = false;
     if !directory.directory || directory.size > LARGEST_DIRECTORY {
         return found;
     }
@@ -109,17 +122,24 @@ fn entries(image: &mut (impl Read + Seek), directory: Entry, block: u64) -> Vec<
         }
         let named = bytes.get(at..at + length).and_then(|entry| {
             let name_length = usize::from(*entry.get(32)?);
-            Some((entry.get(33..33 + name_length)?, record(entry, block)?))
+            Some((entry.get(33..33 + name_length)?, record(entry, block)?, entry[25] & 0x80 != 0))
         });
-        let Some((own, entry)) = named else {
+        let Some((own, entry, more)) = named else {
             break;
         };
         // A name of one byte, 0 or 1, is the directory itself or its parent.
-        if !(own.len() == 1 && own[0] <= 1) {
-            found.push((plain(own), entry));
+        let name = plain(own);
+        if !(own.len() == 1 && own[0] <= 1) && is_one_name(&name) {
+            match found.last_mut().filter(|(last, _)| goes_on && *last == name) {
+                Some((_, file)) if file.offset + file.size == entry.offset => file.size += entry.size,
+                Some(_) => scattered.push(name),
+                None => found.push((name, entry)),
+            }
+            goes_on = more;
         }
         at += length;
     }
+    found.retain(|(name, _)| !scattered.contains(name));
     found
 }
 
@@ -291,6 +311,27 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn a_file_in_several_parts_is_read_whole() {
+        let bytes: Vec<u8> = (0..5000u32).map(|n| n as u8).collect();
+        let mut disc = image(&[("GAME.DAT", &bytes)]);
+        // The file lies from sector 19 on, here told in two parts.
+        let mut list = |second: u32| {
+            let mut first = dir_record(b"GAME.DAT;1", 19, SECTOR as u32, false);
+            first[25] |= 0x80;
+            let second = dir_record(b"GAME.DAT;1", second, 5000 - SECTOR as u32, false);
+            let after = dir_record(b"OTHER;1", 19, 1, false);
+            let at = 18 * SECTOR as usize;
+            disc[at..at + SECTOR as usize].copy_from_slice(&directory(18, 18, &[first, second, after]));
+            Cursor::new(disc.clone())
+        };
+        let mut whole = list(20);
+        assert_eq!(names(&mut whole, &[]), ["GAME.DAT", "OTHER"]);
+        let file = locate(&mut whole, &["GAME.DAT"]).unwrap();
+        assert_eq!(read(&mut whole, file, 1 << 20).unwrap(), bytes);
+        assert_eq!(names(&mut list(21), &[]), ["OTHER"], "apart, so not told cut short");
+    }
+
+    #[test]
     fn what_isnt_there_or_is_too_big_is_none() {
         let mut disc = Cursor::new(image(&[("PS3_GAME/PARAM.SFO", b"0123456789")]));
         assert_eq!(locate(&mut disc, &["PS3_GAME", "ICON0.PNG"]), None);
@@ -307,6 +348,18 @@ pub(crate) mod tests {
         assert_eq!(plain(b"EBOOT.BIN"), "EBOOT.BIN");
         assert_eq!(plain(b"README.;1"), "README");
         assert_eq!(plain(b"PS3_GAME"), "PS3_GAME");
+    }
+
+    #[test]
+    fn a_name_that_leads_out_of_its_folder_is_left_out() {
+        let mut disc = image(&[("A", b"a")]);
+        let names_told = [&b"5_a\\..\\..\\x.bat;1"[..], b"../x;1", b"C:x;1", b"..", b"...", b"OK.BIN;1"];
+        let records: Vec<Vec<u8>> = names_told.iter().map(|name| dir_record(name, 19, 1, false)).collect();
+        let at = 18 * SECTOR as usize;
+        disc[at..at + SECTOR as usize].copy_from_slice(&directory(18, 18, &records));
+        let mut disc = Cursor::new(disc);
+        assert_eq!(names(&mut disc, &[]), ["OK.BIN"]);
+        assert_eq!(locate(&mut disc, &["5_a\\..\\..\\x.bat"]), None);
     }
 
     #[test]

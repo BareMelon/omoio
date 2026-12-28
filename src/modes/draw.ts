@@ -1,6 +1,7 @@
 import type { FigureElement, Run, RunMember } from "../api";
 import { node } from "../menu/dom";
 import { elementLine, elementName, face, frame, getFaces, host, still, turnTo, type Page } from "./host";
+import { said, t } from "../language";
 
 /// The draw: a portal seen from above with an arc for each element. A light
 /// runs round and stops on the element first, and then the Skylander rises
@@ -29,7 +30,7 @@ function arc(half: number, inner: number, outer: number): string {
 /// alone. `then` is done when the player goes on. With `plays` it is told
 /// whether they want to play at once or see the team first.
 export function startDraw(run: Run, who: RunMember[], plays: boolean, then: (play: boolean) => void) {
-  const parts = frame(run.title, "modes-draw");
+  const parts = frame(said(run.title), "modes-draw");
   // Those of a blind day aren't told ahead.
   const drawn = who.filter((one) => one.state !== "hidden");
   const elements = ELEMENTS.slice(0, ["trapteam", "superchargers", "imaginators"].includes(run.setup.game) ? 10 : 8);
@@ -58,7 +59,7 @@ export function startDraw(run: Run, who: RunMember[], plays: boolean, then: (pla
   // A team each stands in a column each.
   const columns = teams ? [node("div", "modes-list"), node("div", "modes-list")] : [list];
   if (teams) {
-    columns.forEach((column, seat) => column.append(node("b", "", `Player ${seat + 1}`)));
+    columns.forEach((column, seat) => column.append(node("b", "", t("Player {seat}", { seat: seat + 1 }))));
     list.append(...columns);
   }
   const rows = who.map((one, index) => {
@@ -154,8 +155,10 @@ export function startDraw(run: Run, who: RunMember[], plays: boolean, then: (pla
       const from = picture.getBoundingClientRect();
       const to = rows[index].getBoundingClientRect();
       const small = Math.min(to.height, to.width) / from.height;
-      const x = to.left + (from.width * small) / 2 - (from.left + from.width / 2);
-      const y = to.top + to.height / 2 - (from.top + from.height / 2);
+      // Measured on the screen, but moved in the menu's own zoomed pixels.
+      const zoom = from.width / picture.clientWidth || 1;
+      const x = (to.left + (from.width * small) / 2 - (from.left + from.width / 2)) / zoom;
+      const y = (to.top + to.height / 2 - (from.top + from.height / 2)) / zoom;
       await play(
         picture.animate([{ transform: "none" }, { transform: `translate(${x}px, ${y}px) scale(${small})` }], { duration: GOES, easing: EASE_IN_OUT }),
         GOES,
@@ -177,7 +180,7 @@ export function startDraw(run: Run, who: RunMember[], plays: boolean, then: (pla
     for (const one of drawn) {
       if (gone) return;
       const index = who.indexOf(one);
-      if (who.length > 1) parts.beside.textContent = `${index + 1} of ${who.length}`;
+      if (who.length > 1) parts.beside.textContent = t("{index} of {n}", { index: index + 1, n: who.length });
       rush = false;
       await rise(one);
       await settle(index);
@@ -191,11 +194,12 @@ export function startDraw(run: Run, who: RunMember[], plays: boolean, then: (pla
   const page: Page = {
     element: parts.element,
     refresh() {
-      const on: [string, string][] = plays ? [["South", "Play"], ["East", "See the team"]] : [["South", "Done"]];
-      parts.hints(over ? on : [["South", "Faster"], ...(who.length > 1 ? [["Start", "Show all"] as [string, string]] : [])]);
+      const on: [string, string][] = plays ? [["South", t("Play")], ["East", t("See the team")]] : [["South", t("Done")]];
+      parts.hints(over ? on : [["South", t("Faster")], ...(who.length > 1 ? [["Start", t("Show all")] as [string, string]] : []), ["East", plays ? t("See the team") : t("Done")]]);
     },
     press(input) {
-      if (over) {
+      // Back goes on without watching the rest.
+      if (over || input === "East") {
         if (input !== "South" && input !== "East" && input !== "Start") return;
         turnTo(null);
         return then(plays && input === "South");

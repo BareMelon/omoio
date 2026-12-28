@@ -17,15 +17,21 @@ import {
   type ToyFigure,
   type ToyFile,
   type ToyGame,
+  type ToyMade,
   type ToyOffer,
 } from "./api";
 import { lines } from "./components/icons";
+import { asking as questionUp, attachAsk, closeAsk, pressAsk } from "./menu/ask";
 import { node, svg } from "./menu/dom";
-import { bumper, drive, hintRow, HOLD, keyHeld, MOVES, named, openedBy, readButtons, skipHeld, type Move } from "./menu/input";
+import { bumper, drive, hintRow, HOLD, keyHeld, MOVES, named, openedBy, readButtons, skipHeld, VIEW, type Hint, type Move } from "./menu/input";
+import { followFriends, inviteHint, lookForFriends, openInvite } from "./menu/invite";
 import { notice, notify, problem, type Notice } from "./menu/notices";
 import { drawPiece, getPicturesLine, pictureOf, readPictures } from "./menu/pictures";
 import { attachRename, pressRename, renaming, startRename, stopRename } from "./menu/rename";
+import { columns, mostColumns } from "./menu/text";
 import { act, acting, inTurn } from "./menu/turns";
+import { openView, VIEW_WORDS } from "./menu/view";
+import { t } from "./language";
 
 /// The Disney Infinity base menu, drawn by Omoio over the running game in
 /// the window the portal menu uses, and used with the pad alone. The base is
@@ -47,7 +53,7 @@ import { act, acting, inTurn } from "./menu/turns";
 /// own picture where Omoio has read the game's (src/menu/pictures.ts).
 
 /// How many tiles sit side by side, which is also how far up or down moves.
-const COLUMNS = 4;
+mostColumns(4);
 
 type Piece = "character" | "play_set" | "round_disc" | "hex_disc";
 
@@ -56,26 +62,26 @@ type Piece = "character" | "play_set" | "round_disc" | "hex_disc";
 /// Omoio has its picture.
 const PIECES: Record<Piece, { words: string; group: string; order: number; shape: string }> = {
   character: {
-    words: "Character",
-    group: "Characters",
+    words: t("Character"),
+    group: t("Characters"),
     order: 0,
     shape: lines("user-round"),
   },
   play_set: {
-    words: "Play Set",
-    group: "Play Sets",
+    words: t("Play Set"),
+    group: t("Play Sets"),
     order: 1,
     shape: lines("castle"),
   },
   hex_disc: {
-    words: "Power Disc",
-    group: "Hexagonal Power Discs",
+    words: t("Power Disc"),
+    group: t("Hexagonal Power Discs"),
     order: 2,
     shape: lines("hexagon"),
   },
   round_disc: {
-    words: "Power Disc",
-    group: "Round Power Discs",
+    words: t("Power Disc"),
+    group: t("Round Power Discs"),
     order: 3,
     shape: lines("disc"),
   },
@@ -98,17 +104,54 @@ const UNKNOWN = lines("circle-question-mark");
 /// 149632, and "Compatibility", revision 127460, read 4 November 2026).
 /// Each place's `piece` is what is drawn in it while it is empty, and for a
 /// figure on it Omoio doesn't know.
-const SPOTS: { name: string; full: string; where: string; takes: string; piece: Piece; big: boolean }[] = [
-  { name: "Play Set or Power Disc", full: "Play Set or Power Disc", where: "on the hexagon", takes: "A Play Set, or a hexagonal Power Disc.", piece: "play_set", big: true },
-  { name: "Power Disc Two", full: "Power Disc Two", where: "on the hexagon", takes: "A hexagonal Power Disc. Three go on the hexagon.", piece: "hex_disc", big: false },
-  { name: "Power Disc Three", full: "Power Disc Three", where: "on the hexagon", takes: "A hexagonal Power Disc. Three go on the hexagon.", piece: "hex_disc", big: false },
-  { name: "Player One", full: "Player One", where: "on Player One", takes: "A character.", piece: "character", big: true },
-  { name: "Ability One", full: "Player One, Ability One", where: "under Player One", takes: "A round Power Disc, under Player One's character.", piece: "round_disc", big: false },
-  { name: "Ability Two", full: "Player One, Ability Two", where: "under Player One", takes: "A round Power Disc, under Player One's character.", piece: "round_disc", big: false },
-  { name: "Player Two", full: "Player Two", where: "on Player Two", takes: "A character.", piece: "character", big: true },
-  { name: "Ability One", full: "Player Two, Ability One", where: "under Player Two", takes: "A round Power Disc, under Player Two's character.", piece: "round_disc", big: false },
-  { name: "Ability Two", full: "Player Two, Ability Two", where: "under Player Two", takes: "A round Power Disc, under Player Two's character.", piece: "round_disc", big: false },
+const SPOTS: { name: string; full: string; where: Where; takes: string; piece: Piece; big: boolean }[] = [
+  { name: t("Play Set or Power Disc"), full: t("Play Set or Power Disc"), where: "hexagon", takes: t("A Play Set, or a hexagonal Power Disc."), piece: "play_set", big: true },
+  { name: t("Power Disc Two"), full: t("Power Disc Two"), where: "hexagon", takes: t("A hexagonal Power Disc. Three go on the hexagon."), piece: "hex_disc", big: false },
+  { name: t("Power Disc Three"), full: t("Power Disc Three"), where: "hexagon", takes: t("A hexagonal Power Disc. Three go on the hexagon."), piece: "hex_disc", big: false },
+  { name: t("Player One"), full: t("Player One"), where: "one", takes: t("A character."), piece: "character", big: true },
+  { name: t("Ability One"), full: t("Player One, Ability One"), where: "under-one", takes: t("A round Power Disc, under Player One's character."), piece: "round_disc", big: false },
+  { name: t("Ability Two"), full: t("Player One, Ability Two"), where: "under-one", takes: t("A round Power Disc, under Player One's character."), piece: "round_disc", big: false },
+  { name: t("Player Two"), full: t("Player Two"), where: "two", takes: t("A character."), piece: "character", big: true },
+  { name: t("Ability One"), full: t("Player Two, Ability One"), where: "under-two", takes: t("A round Power Disc, under Player Two's character."), piece: "round_disc", big: false },
+  { name: t("Ability Two"), full: t("Player Two, Ability Two"), where: "under-two", takes: t("A round Power Disc, under Player Two's character."), piece: "round_disc", big: false },
 ];
+
+type Where = "hexagon" | "one" | "under-one" | "two" | "under-two";
+
+/// Each part of the base as a line says a figure is on it: its heading, going
+/// there, there now and there already.
+const ON_BASE: Record<Where, { at: string; putting: (name: string) => string; there: (name: string) => string; already: (name: string) => string }> = {
+  hexagon: {
+    at: t("On the hexagon"),
+    putting: (name) => t("Putting {name} on the hexagon…", { name }),
+    there: (name) => t("{name} is on the hexagon", { name }),
+    already: (name) => t("{name} is already on the hexagon", { name }),
+  },
+  one: {
+    at: t("On Player One"),
+    putting: (name) => t("Putting {name} on Player One…", { name }),
+    there: (name) => t("{name} is on Player One", { name }),
+    already: (name) => t("{name} is already on Player One", { name }),
+  },
+  "under-one": {
+    at: t("Under Player One"),
+    putting: (name) => t("Putting {name} under Player One…", { name }),
+    there: (name) => t("{name} is under Player One", { name }),
+    already: (name) => t("{name} is already under Player One", { name }),
+  },
+  two: {
+    at: t("On Player Two"),
+    putting: (name) => t("Putting {name} on Player Two…", { name }),
+    there: (name) => t("{name} is on Player Two", { name }),
+    already: (name) => t("{name} is already on Player Two", { name }),
+  },
+  "under-two": {
+    at: t("Under Player Two"),
+    putting: (name) => t("Putting {name} under Player Two…", { name }),
+    there: (name) => t("{name} is under Player Two", { name }),
+    already: (name) => t("{name} is already under Player Two", { name }),
+  },
+};
 
 /// The outline of each kind of place on the base, drawn at any size.
 const HEX_EDGE = `<polygon class="toy-edge" points="50,4 90,27 90,73 50,96 10,73 10,27"/>`;
@@ -193,8 +236,8 @@ function groupFor(piece: Piece, series: number | null): Group {
   const own = series == null || series === playing?.series;
   const older = !own && playing?.series != null;
   return {
-    title: own || series == null ? PIECES[piece].group : `${PIECES[piece].group} from ${edition(series)}`,
-    note: piece === "character" && older ? "They play in the Toy Box." : piece === "hex_disc" ? "They work in the Toy Box." : undefined,
+    title: own || series == null ? PIECES[piece].group : t("{group} from {game}", { group: PIECES[piece].group, game: t("Disney Infinity {edition}", { edition: edition(series) }) }),
+    note: piece === "character" && older ? t("They play in the Toy Box.") : piece === "hex_disc" ? t("They work in the Toy Box.") : undefined,
     entries: [],
   };
 }
@@ -208,9 +251,9 @@ function buildGroups() {
   const yours = files.filter((file) => fits(file.places));
   groups = [
     {
-      title: "Yours",
+      title: t("Yours"),
       entries: yours.map((file) => ({ name: file.name, piece: pieceOf(file.kind), series: file.figure?.series ?? null, file })),
-      quiet: yours.length > 0 ? undefined : files.length > 0 ? "None of yours go here." : "Nothing saved yet. A figure made here is kept for next time.",
+      quiet: yours.length > 0 ? undefined : files.length > 0 ? t("None of yours go here.") : t("Nothing saved yet. A figure made here is kept for next time."),
     },
   ];
   const kept = files.flatMap((file) => (file.figure ? [file.figure] : []));
@@ -234,7 +277,7 @@ function buildGroups() {
     }
     group.entries.push({ name: offer.name, piece, series: offer.series, offer });
   }
-  if (asking && offers.length === 0) groups.push({ title: "", entries: [], quiet: "Getting the figures…" });
+  if (asking && offers.length === 0) groups.push({ title: "", entries: [], quiet: t("Getting the figures…") });
 }
 
 function entries(): Entry[] {
@@ -250,7 +293,7 @@ function selected(): Entry | undefined {
 function rowSizes(): number[] {
   return groups.flatMap((each) => {
     const sizes: number[] = [];
-    for (let first = 0; first < each.entries.length; first += COLUMNS) sizes.push(Math.min(COLUMNS, each.entries.length - first));
+    for (let first = 0; first < each.entries.length; first += columns) sizes.push(Math.min(columns, each.entries.length - first));
     return sizes;
   });
 }
@@ -312,10 +355,6 @@ function shapeOf(piece: Piece | null): string {
   return svg(piece ? PIECES[piece].shape : UNKNOWN);
 }
 
-function capital(words: string): string {
-  return words.charAt(0).toUpperCase() + words.slice(1);
-}
-
 // ---- drawing ----
 
 function renderHead(): HTMLElement {
@@ -335,7 +374,7 @@ function renderSpot(spot: number): HTMLElement {
   const name = places[spot] ?? "";
   const button = node("button", `toy-spot ${info.big ? "big" : "small"}${spot === place ? " sel" : ""}${name ? " on" : ""}`);
   button.tabIndex = -1;
-  button.setAttribute("aria-label", `${info.full}: ${name || "empty"}`);
+  button.setAttribute("aria-label", t("{full}: {name}", { full: info.full, name: name || t("empty ## a place, after its name and a colon") }));
   if (spot === place) button.setAttribute("aria-current", "true");
   const shape = node("span", "toy-spot-shape");
   shape.innerHTML = `<svg viewBox="0 0 100 100" aria-hidden="true">${info.piece === "character" || info.piece === "round_disc" ? ROUND_EDGE : HEX_EDGE}</svg>`;
@@ -343,7 +382,7 @@ function renderSpot(spot: number): HTMLElement {
   drawPiece(piece, pictureOf(numberOn(spot)), shapeOf(name ? pieceOn(spot) : info.piece));
   shape.appendChild(piece);
   button.append(shape, node("span", "toy-spot-label", info.name));
-  button.appendChild(node("span", name ? "toy-spot-name" : "toy-spot-name empty", name || "Empty"));
+  button.appendChild(node("span", name ? "toy-spot-name" : "toy-spot-name empty", name || t("Empty")));
   button.onpointerdown = (event) => {
     if (event.button !== 0) return;
     event.preventDefault();
@@ -355,7 +394,7 @@ function renderSpot(spot: number): HTMLElement {
 function renderBase(): HTMLElement {
   const base = node("div", "toy-base");
   base.setAttribute("role", "group");
-  base.setAttribute("aria-label", "The base");
+  base.setAttribute("aria-label", t("The base"));
   const hexagon = node("div", "toy-hexagon");
   hexagon.append(renderSpot(1), renderSpot(0), renderSpot(2));
   const pads = [3, 6].map((first) => {
@@ -376,15 +415,15 @@ function renderPlaceHead(): HTMLElement {
   const nav = node("div", "toy-place-head");
   const words = node("div", "toy-place-words");
   words.append(node("div", "toy-place-name", SPOTS[place].full), node("div", "toy-place-takes", SPOTS[place].takes));
-  nav.append(bumper("LB", "Previous place"), words);
+  nav.append(bumper("LB", t("Previous place")), words);
   const name = places[place];
   if (name) {
     const off = node("button", "toy-off");
-    off.append(node("span", "toy-off-name", name), node("kbd", "", named("West")), "Take off");
+    off.append(node("span", "toy-off-name", name), node("kbd", "", named("West")), t("Take off"));
     off.onclick = () => void act(takeOff);
     nav.appendChild(off);
   }
-  nav.appendChild(bumper("RB", "Next place"));
+  nav.appendChild(bumper("RB", t("Next place")));
   return nav;
 }
 
@@ -396,19 +435,19 @@ function renderTile(entry: Entry, index: number): HTMLElement {
   if (spot >= 0) {
     const badge = node("span", "portal-badge on");
     badge.innerHTML = svg(BADGE_ON);
-    badge.append(capital(SPOTS[spot].where));
+    badge.append(ON_BASE[SPOTS[spot].where].at);
     art.appendChild(badge);
   }
   const kind = node("span", `portal-kind ${tint(entry.piece)}`);
   kind.innerHTML = shapeOf(entry.piece);
-  kind.append(entry.piece ? PIECES[entry.piece].words : "Your own file");
+  kind.append(entry.piece ? PIECES[entry.piece].words : t("Your own file"));
   // The series only where it isn't the running game's own.
   if (entry.series != null && entry.series !== playing?.series) kind.appendChild(node("span", "portal-series", edition(entry.series)));
   tile.append(art, node("span", "portal-name", entry.name), kind);
   // An earlier game's character among the player's own, where no heading
   // says it: the running game plays it in the Toy Box only.
   const older = entry.file && entry.piece === "character" && entry.series != null && playing?.series != null && entry.series < playing.series;
-  if (older) tile.appendChild(node("span", "portal-note", "Plays in the Toy Box."));
+  if (older) tile.appendChild(node("span", "portal-note", t("Plays in the Toy Box.")));
   tile.onclick = () => {
     at = index;
     void act(choose);
@@ -441,11 +480,12 @@ function renderList(): HTMLElement {
 function renderFoot(): HTMLElement {
   const foot = node("div", "portal-foot");
   const entry = selected();
-  const hints: [string, string][] = [];
-  if (entry) hints.push(["South", "Put on"]);
-  if (places[place]) hints.push(["West", "Take off"]);
-  if (deletable(entry)) hints.push(["Start", "Rename"], [HOLD, "Hold to delete"]);
-  hints.push(["East", "Close"]);
+  const hints: Hint[] = [];
+  if (entry) hints.push(["South", t("Put on")]);
+  if (places[place]) hints.push(["West", t("Take off")]);
+  if (deletable(entry)) hints.push(["Start", t("Rename")], [HOLD, t("Hold to delete")]);
+  hints.push(...inviteHint(), [VIEW, VIEW_WORDS, () => press(VIEW)]);
+  hints.push(["East", t("Close")]);
   foot.append(hintRow(hints, true));
   return foot;
 }
@@ -458,7 +498,7 @@ function renderUnavailable(note: string) {
   const head = node("div", "portal-head");
   head.appendChild(node("div", "portal-title", "Infinity Base"));
   const foot = node("div", "portal-foot");
-  foot.appendChild(hintRow([["East", "Close"]], true));
+  foot.appendChild(hintRow([["East", t("Close")]], true));
   panel.append(head, node("p", "portal-unavailable-note", note), foot);
   root.replaceChildren(panel);
 }
@@ -480,7 +520,9 @@ function render() {
   root.replaceChildren(panel);
   panel.querySelector<HTMLElement>(".toy-list")!.scrollTop = scrolled;
   panel.querySelector(".portal-item.sel")?.scrollIntoView({ block: "nearest" });
+  panel.querySelector(".toy-spot.sel")?.scrollIntoView({ block: "center" });
   drawHold();
+  attachAsk(root);
   attachRename(root);
 }
 
@@ -517,13 +559,20 @@ interface Outcome {
   names: string[];
   place?: number;
   path?: string;
+  /// Whether what came off for it was saved.
+  saved?: boolean;
+}
+
+async function put(place: number, putting: Promise<ToyMade>): Promise<Outcome> {
+  const { places: names, path, saved } = await putting;
+  return { names, place, path, saved };
 }
 
 /// One change to the base, in its turn. Says whether it went through. When
 /// it didn't, the base is read again, since the emulator may have done part
 /// of it. A figure made or put on stays selected, wherever its tile
 /// has moved to in the list.
-async function change(saying: Notice, job: () => Promise<Outcome>, said: (names: string[]) => Notice): Promise<boolean> {
+async function change(saying: Notice, job: () => Promise<Outcome>, said: (names: string[], saved: boolean) => Notice): Promise<boolean> {
   working = saying;
   notify(saying);
   let done = false;
@@ -537,10 +586,10 @@ async function change(saying: Notice, job: () => Promise<Outcome>, said: (names:
     follow = outcome.path;
     done = true;
     working = null;
-    notify(said(places));
+    notify(said(places, outcome.saved ?? true));
   } catch (err) {
     working = null;
-    notify(problem(err, "That didn't work. Try again."));
+    notify(problem(err, t("That didn't work. Try again.")));
     const names = await inTurn(toyPlaces).catch(() => null);
     if (names) readBase(names);
   }
@@ -559,15 +608,23 @@ async function change(saying: Notice, job: () => Promise<Outcome>, said: (names:
 /// load_figure_path, infinity_dialog.cpp:877), so what was there comes off,
 /// and the notice says so.
 function cameOff(before: string, now: string): string | undefined {
-  return before && before !== now ? `${before} came off.` : undefined;
+  return before && before !== now ? t("{name} came off.", { name: before }) : undefined;
+}
+
+/// The new figure is on. When the one that came off for it couldn't be saved,
+/// that is what the player has to hear.
+function putOn(title: string, before: string, now: string, saved: boolean, picture: (string | null)[]): Notice {
+  return saved
+    ? { kind: "done", title, detail: cameOff(before, now), picture }
+    : { kind: "problem", title, detail: t("Couldn't save the figure that came off. Check the drive it's on."), picture };
 }
 
 function takeOffPlace(spot: number): Promise<boolean> {
   const name = places[spot];
   return change(
-    { kind: "working", title: `Taking ${name} off…` },
+    { kind: "working", title: t("Taking {name} off…", { name }) },
     async () => ({ names: await toyRemove(spot) }),
-    () => ({ kind: "done", title: `${name} is off the base` })
+    () => ({ kind: "done", title: t("{name} is off the base", { name }) })
   );
 }
 
@@ -577,7 +634,7 @@ async function takeOff() {
 }
 
 function already(spot: number) {
-  notify({ kind: "done", title: `${places[spot]} is already ${SPOTS[spot].where}` });
+  notify({ kind: "done", title: ON_BASE[SPOTS[spot].where].already(places[spot]) });
 }
 
 /// Puts the selected figure on the place picked: the player's file, moved
@@ -592,26 +649,23 @@ async function choose() {
   const picture = [pictureOf(numberOf(entry))];
   const now = placeOf(entry);
   if (now === target) return already(target);
-  const where = SPOTS[target].where;
+  const where = ON_BASE[SPOTS[target].where];
   if (entry.file) {
     const file = entry.file;
     if (now >= 0 && !(await takeOffPlace(now))) return;
     await change(
-      { kind: "working", title: `Putting ${file.name} ${where}…`, picture },
-      async () => ({ names: await toyLoad(target, file.path), place: target, path: file.path }),
-      (names) => ({ kind: "done", title: `${names[target] || file.name} is ${where}`, detail: cameOff(before, names[target]), picture })
+      { kind: "working", title: where.putting(file.name), picture },
+      () => put(target, toyLoad(target, file.path)),
+      (names, saved) => putOn(where.there(names[target] || file.name), before, names[target], saved, picture)
     );
   } else if (entry.offer) {
     // One already on, from a file the player brought, isn't made again.
     if (now >= 0) return already(now);
     const offer = entry.offer;
     await change(
-      { kind: "working", title: `Making ${offer.name}…`, detail: "A new figure, kept for next time.", picture },
-      async () => {
-        const made = await toyCreate(target, offer.number, offer.series);
-        return { names: made.places, place: target, path: made.path };
-      },
-      (names) => ({ kind: "done", title: `${names[target] || offer.name} is ${where}`, detail: cameOff(before, names[target]), picture })
+      { kind: "working", title: t("Making {name}…", { name: offer.name }), detail: t("A new figure, kept for next time."), picture },
+      () => put(target, toyCreate(target, offer.number, offer.series)),
+      (names, saved) => putOn(where.there(names[target] || offer.name), before, names[target], saved, picture)
     );
   }
 }
@@ -624,7 +678,7 @@ async function choose() {
 async function loadOffers() {
   if (offers.length > 0 || asking) return;
   asking = true;
-  const getting: Notice = { kind: "working", title: "Getting the figures…" };
+  const getting: Notice = { kind: "working", title: t("Getting the figures…") };
   // While the page still says it is loading, that says enough.
   if (ready) notify(getting);
   render();
@@ -632,7 +686,7 @@ async function loadOffers() {
     offers = await inTurn(toyOffers);
     if (notice === getting) notify(null);
   } catch (err) {
-    notify(problem(err, "Couldn't get the figures."));
+    notify(problem(err, t("Couldn't get the figures.")));
   } finally {
     asking = false;
     render();
@@ -644,10 +698,10 @@ async function loadOffers() {
 /// files show at once, and again once the base is read, in case a change
 /// under way made a figure meanwhile.
 async function refresh() {
-  const looking: Notice = { kind: "working", title: "Reading the base…" };
+  const looking: Notice = { kind: "working", title: t("Reading the base…") };
   const slow = window.setTimeout(() => ready && !working && notify(looking), 400);
   const reading = inTurn(toyPlaces).catch((err: unknown) => {
-    const said = problem(err, "Couldn't read the base.");
+    const said = problem(err, t("Couldn't read the base."));
     unread = said.title;
     notify(said);
     return null;
@@ -672,9 +726,12 @@ function press(input: string) {
     if (input === "East") void closePortalMenu();
     return;
   }
+  if (questionUp()) return pressAsk(input);
   if (renaming()) return pressRename(input);
+  if (input === "Back") return openInvite();
   // Anything else pressed lets go of a figure being held to delete it.
   if (holding && input !== "North") stopHold();
+  if (input === VIEW) return void openView([], render);
   const move = MOVES[input];
   if (move) return moveList(move);
   if (input === "LB") return showPlace(place - 1);
@@ -692,7 +749,7 @@ function rename() {
   const entry = selected();
   if (!deletable(entry) || acting || holding) return;
   if (placeOf(entry) >= 0) {
-    notify({ kind: "info", title: `Take ${entry.name} off the base first`, detail: `Then press ${named("Start")} on it to rename it.` });
+    notify({ kind: "info", title: t("Take {name} off the base first", { name: entry.name }), detail: t("Then press {named} on it to rename it.", { named: named("Start") }) });
     return;
   }
   startRename(entry.file, "figure", async (path) => {
@@ -701,7 +758,7 @@ function rename() {
     if (now >= 0) at = now;
     render();
     const name = files.find((file) => file.path === path)?.name;
-    if (name) notify({ kind: "done", title: `Renamed to ${name}` });
+    if (name) notify({ kind: "done", title: t("Renamed to {name}", { name }) });
   });
 }
 
@@ -726,7 +783,7 @@ function startHold(by: "pad" | "key") {
   const entry = selected();
   if (!deletable(entry) || holding || acting) return;
   if (placeOf(entry) >= 0) {
-    notify({ kind: "info", title: `Take ${entry.name} off the base first`, detail: `Then hold ${named(HOLD)} on it to delete it.` });
+    notify({ kind: "info", title: t("Take {name} off the base first", { name: entry.name }), detail: t("Then hold {named} on it to delete it.", { named: named(HOLD) }) });
     return;
   }
   holding = { path: entry.file.path, name: entry.name, since: Date.now(), by };
@@ -747,7 +804,7 @@ function drawHold() {
   let bar = art.querySelector<HTMLElement>(".portal-hold");
   if (!bar) {
     bar = node("span", "portal-hold");
-    bar.append(node("i", ""), node("b", "", "Keep holding to delete"));
+    bar.append(node("i", ""), node("b", "", t("Keep holding to delete")));
     art.appendChild(bar);
   }
   const share = holding ? Math.min(1, (Date.now() - holding.since) / HOLD_TO_DELETE) : 0;
@@ -766,10 +823,10 @@ async function finishHold() {
       await deleteToyFigure(path);
       files = await toyFiles().catch(() => files);
       render();
-      notify({ kind: "done", title: `${name} is in the Recycle Bin`, detail: "Restore it from there to get it back." });
+      notify({ kind: "done", title: t("{name} is in the Recycle Bin", { name }), detail: t("Restore it from there to get it back. If yours is off, there is a copy in your figures folder, under Infinity, Backups.") });
     } catch (err) {
       render();
-      notify(problem(err, "Couldn't delete that figure."));
+      notify(problem(err, t("Couldn't delete that figure.")));
     }
   });
 }
@@ -787,7 +844,7 @@ drive({
     }
   },
   hold() {
-    if (deletable(selected())) startHold("key");
+    if (!questionUp() && deletable(selected())) startHold("key");
   },
 });
 
@@ -822,13 +879,17 @@ async function show() {
   }
 }
 
+followFriends(render);
 void onPortalMenu((state) => {
+  if (state.open) void lookForFriends(render);
   openedBy(state.family);
   if (state.open) void show();
   else {
     shown = false;
     holding = null;
+    closeAsk();
     stopRename();
   }
 });
+void lookForFriends(render);
 void show();

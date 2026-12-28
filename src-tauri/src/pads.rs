@@ -208,10 +208,104 @@ pub fn apart() -> Option<usize> {
     Some(APART.load(Ordering::SeqCst)).filter(|&slot| slot != NO_SLOT)
 }
 
-/// What a pad gilrs reads has held, by place. Triggers are buttons on some
-/// pads and axes on others, so both are looked at.
+/// Where one axis taken for half a stick rests. gilrs knows a pad's axes by
+/// a list of pads, and guesses for one not on it (`Mapping::default`,
+/// gilrs 0.11.2), so a trigger can be taken for a stick. A trigger rests at
+/// one end, and read as a stick it is pushed all the way for as long as
+/// nobody touches it: an 8BitDo Ultimate 2C had the right stick up at all
+/// times, and each button someone chose came out as a direction (Discord, 25
+/// December 2026).
+#[derive(Debug, Default)]
+struct Rest {
+    /// The value it last moved to, and when.
+    at: Option<(f32, Instant)>,
+    /// Whether it has stayed near the middle, as a stick nobody touches does.
+    middle: bool,
+    /// Whether it rests at an end, and so is no stick.
+    end: bool,
+}
+
+/// Still for this long near the middle, an axis rests there.
+const RESTS_IN_MIDDLE: Duration = Duration::from_millis(300);
+/// Still for this long at an end, it rests there. One that has rested in the
+/// middle needs longer: that is a stick held over, or a trigger someone held
+/// half way. So does one on gilrs' list, which is nearly always the stick it
+/// says.
+const RESTS_AT_END: Duration = Duration::from_secs(2);
+const RESTS_AT_END_FOR_A_STICK: Duration = Duration::from_secs(15);
+/// Nobody holds a stick this still for this long, so it never rested in the
+/// middle after all.
+const NEVER_A_STICK: Duration = Duration::from_secs(60);
+
+impl Rest {
+    /// Learns from where the axis is, `None` before gilrs has heard it move,
+    /// and says how far it counts as pushed: not at all when it rests at an
+    /// end. `mapped` is whether gilrs has the pad on its list.
+    fn look(&mut self, value: Option<f32>, mapped: bool, now: Instant) -> f32 {
+        let Some(value) = value else { return 0.0 };
+        // A stick leaves the middle through values near it. One first heard
+        // near an end was resting there. One first heard all the way over may
+        // be a stick with nothing between its middle and its ends, as on an
+        // arcade stick, so that one is left to time.
+        if self.at.is_none() && (0.8..0.999).contains(&value.abs()) {
+            self.end = true;
+        }
+        let since = match self.at {
+            Some((at, since)) if (at - value).abs() < 0.05 => since,
+            _ => {
+                self.at = Some((value, now));
+                now
+            }
+        };
+        let still = now.saturating_duration_since(since);
+        if value.abs() < 0.25 && still >= RESTS_IN_MIDDLE {
+            self.middle = true;
+            self.end = false;
+        }
+        let long = if self.middle || mapped { RESTS_AT_END_FOR_A_STICK } else { RESTS_AT_END };
+        if value.abs() > 0.9 && still >= long {
+            self.end = true;
+            self.middle &= still < NEVER_A_STICK;
+        }
+        if self.end { 0.0 } else { value }
+    }
+
+    /// Whether this can't be a stick. One that has rested in the middle may
+    /// only be held over, as when someone runs across a level.
+    fn is_no_stick(&self) -> bool {
+        self.end && !self.middle
+    }
+}
+
+/// The sticks of one pad: left and right, across and up.
+type Rests = [Rest; 4];
+
+/// The directions held on the sticks, `values` in the order of `Rests`.
+fn stick_directions(values: [f32; 4]) -> Vec<&'static str> {
+    const DIRECTIONS: [(&str, &str); 4] =
+        [("LS X+", "LS X-"), ("LS Y+", "LS Y-"), ("RS X+", "RS X-"), ("RS Y+", "RS Y-")];
+    let pushed = |(value, (plus, minus)): (f32, (&'static str, &'static str))| match value {
+        v if v > 0.5 => Some(plus),
+        v if v < -0.5 => Some(minus),
+        _ => None,
+    };
+    values.into_iter().zip(DIRECTIONS).filter_map(pushed).collect()
+}
+
+/// What counts as held on a pad gilrs reads. On a pad it has no mapping for
+/// (`mapped`), an axis taken for a stick that rests at an end shows the guess
+/// is wrong, and then every button may be another one: better none than
+/// wrong ones.
+fn trusted(held: Vec<&'static str>, pushed: Pushed, mapped: bool, rests: &Rests) -> (Vec<&'static str>, Pushed) {
+    if !mapped && rests.iter().any(Rest::is_no_stick) { Default::default() } else { (held, pushed) }
+}
+
+/// What a pad gilrs reads has held, by place, and how far its sticks and
+/// triggers are pushed. Triggers are buttons on some pads and axes on
+/// others, so both are looked at. `rests` is what is known of where its
+/// sticks rest, `None` for a pad whose axes are certain.
 #[cfg(windows)]
-fn sdl_held(pad: &gilrs::Gamepad) -> Vec<&'static str> {
+fn sdl_held(pad: &gilrs::Gamepad, rests: Option<&mut Rests>) -> (Vec<&'static str>, Pushed) {
     use gilrs::{Axis, Button};
     const BUTTONS: [(Button, &str); 17] = [
         (Button::South, "South"),
@@ -242,20 +336,29 @@ fn sdl_held(pad: &gilrs::Gamepad) -> Vec<&'static str> {
             held.push(name);
         }
     }
-    for (axis, plus, minus) in [
-        (Axis::LeftStickX, "LS X+", "LS X-"),
-        (Axis::LeftStickY, "LS Y+", "LS Y-"),
-        (Axis::RightStickX, "RS X+", "RS X-"),
-        (Axis::RightStickY, "RS Y+", "RS Y-"),
-    ] {
-        let value = pad.value(axis);
-        if value > 0.5 {
-            held.push(plus);
-        } else if value < -0.5 {
-            held.push(minus);
-        }
+    let pulled = |button: Button, axis: Axis| {
+        pad.button_data(button).map_or(0.0, |data| data.value()).max(pad.value(axis)).clamp(0.0, 1.0)
+    };
+    let triggers = [pulled(Button::LeftTrigger2, Axis::LeftZ), pulled(Button::RightTrigger2, Axis::RightZ)];
+    let sticks = [Axis::LeftStickX, Axis::LeftStickY, Axis::RightStickX, Axis::RightStickY];
+    let Some(rests) = rests else {
+        let values = sticks.map(|axis| pad.value(axis));
+        held.extend(stick_directions(values));
+        return (held, Pushed { sticks: values, triggers });
+    };
+    let (now, mapped) = (Instant::now(), is_mapped(pad));
+    let mut values = [0.0; 4];
+    for ((value, axis), rest) in values.iter_mut().zip(sticks).zip(rests.iter_mut()) {
+        *value = rest.look(pad.axis_data(axis).map(|data| data.value()), mapped, now);
     }
-    held
+    held.extend(stick_directions(values));
+    trusted(held, Pushed { sticks: values, triggers }, mapped, rests)
+}
+
+/// Whether gilrs has this pad on its list, rather than guessing its buttons.
+#[cfg(windows)]
+fn is_mapped(pad: &gilrs::Gamepad) -> bool {
+    pad.mapping_source() == gilrs::MappingSource::SdlMappings
 }
 
 /// A pad as gilrs last saw it.
@@ -266,9 +369,12 @@ struct Seen {
     /// Whether Windows takes it for an Xbox-style pad, which XInput reads
     /// too.
     xbox_like: bool,
-    /// A Sony pad sony_pad.rs reads over HID that gilrs doesn't list
-    /// (`with_unlisted_sonys`).
+    /// A pad Omoio reads over HID itself that gilrs doesn't list
+    /// (`with_unlisted`).
     hid_only: bool,
+    /// Whether gilrs guesses its buttons, so they may be read as others
+    /// (`Doubt`).
+    guessed: bool,
     held: Vec<&'static str>,
     #[cfg(any(target_os = "linux", target_os = "macos"))]
     cemu: crate::backends::cemu::sdl::Found,
@@ -276,25 +382,33 @@ struct Seen {
     pushed: Pushed,
 }
 
-/// The name gilrs gives each of Sony's pads sony_pad.rs reads, which a
+impl Seen {
+    fn is_switch_2(&self) -> bool {
+        self.vendor.zip(self.product).is_some_and(|(vendor, product)| crate::switch_pro::is_switch_2(vendor, product))
+    }
+}
+
+/// The name gilrs gives each pad sony_pad.rs and switch_pro.rs read, which a
 /// saved layout keeps: its entry in the SDL_GameControllerDB gilrs 0.11.2
 /// carries (`SDL_GameControllerDB/gamecontrollerdb.txt`, the Windows lines
 /// `030000004c050000e60c000000000000` and `f20d` for "PS5 Controller",
-/// `c405`, `cc09` and `a00b` for "PS4 Controller"), found by the GUID
+/// `c405`, `cc09` and `a00b` for "PS4 Controller",
+/// `030000007e0500000920000000000000` for Nintendo's), found by the GUID
 /// gilrs-core 0.6.8 makes from a pad's USB ids (`Gamepad::new`,
 /// `windows_wgi/gamepad.rs`) and read through `map_name`.
-fn sdl_name(product: u16) -> &'static str {
-    match product {
-        0x0CE6 | 0x0DF2 => "PS5 Controller",
+fn sdl_name(ids: (u16, u16)) -> &'static str {
+    match ids {
+        (NINTENDO, _) => "Nintendo Switch Pro Controller",
+        (_, 0x0CE6 | 0x0DF2) => "PS5 Controller",
         _ => "PS4 Controller",
     }
 }
 
-/// Adds to `seen` the Sony pads sony_pad.rs reads over HID (`found`, in the
-/// order found) that gilrs doesn't list, each named and numbered as gilrs
-/// would have, so a layout saved with it listed still matches, with what
-/// its reports hold (`held`, by product and how many of that product come
-/// before it).
+/// Adds to `seen` the pads sony_pad.rs and switch_pro.rs read over HID
+/// (`found`, by vendor and product id, in the order found) that gilrs doesn't
+/// list, each named and numbered as gilrs would have, so a layout saved with
+/// it listed still matches, with what its reports hold (`held`, by its ids
+/// and how many with the same come before it).
 ///
 /// gilrs lists pads through Windows.Gaming.Input, whose list "is initially
 /// empty and will not list raw game controllers even if they are already
@@ -306,52 +420,57 @@ fn sdl_name(product: u16) -> &'static str {
 /// `windows_wgi/gamepad.rs`). So a DualSense joy.cpl and Cemu's SDL saw was
 /// missing from Omoio while a game was in front or from the start (GitHub
 /// #37, and 17 reports on Discord, October to December 2026). Its reports
-/// were being read all along.
+/// were being read all along. A Pro Controller comes through the same list.
 ///
 /// A pad gilrs lists is matched to the reports in the order each finds
 /// them, as `watch` matches them, so it isn't listed twice.
-fn with_unlisted_sonys(
-    seen: &mut Vec<Seen>,
-    found: &[crate::sony_pad::Found],
-    held: impl Fn(u16, usize) -> Vec<&'static str>,
-) {
-    let mut before: HashMap<u16, usize> = HashMap::new();
-    for pad in found {
-        let at = before.entry(pad.product).or_insert(0);
+fn with_unlisted(seen: &mut Vec<Seen>, found: &[(u16, u16)], held: impl Fn((u16, u16), usize) -> Vec<&'static str>) {
+    let mut before: HashMap<(u16, u16), usize> = HashMap::new();
+    for &(vendor, product) in found {
+        let at = before.entry((vendor, product)).or_insert(0);
         let nth = *at;
         *at += 1;
         let listed = seen
             .iter()
-            .filter(|s| !s.hid_only && s.vendor == Some(SONY) && s.product == Some(pad.product))
+            .filter(|s| !s.hid_only && (s.vendor, s.product) == (Some(vendor), Some(product)))
             .count();
         if nth < listed {
             continue;
         }
-        let name = sdl_name(pad.product);
+        let name = sdl_name((vendor, product));
         let number = seen.iter().filter(|s| s.pad.name == name).count();
         seen.push(Seen {
             pad: Pad {
                 device: format!("{name} {number}"),
                 name: name.to_string(),
                 handler: "SDL".to_string(),
-                family: "playstation".to_string(),
+                family: family_of(Some(vendor)).to_string(),
             },
-            vendor: Some(SONY),
-            product: Some(pad.product),
+            vendor: Some(vendor),
+            product: Some(product),
             xbox_like: false,
             #[cfg(unix)]
             cemu: crate::backends::cemu::sdl::Found { uuid: String::new(), by_label: false },
-            #[cfg(unix)]
-            pushed: Pushed::default(),
             hid_only: true,
-            held: held(pad.product, nth),
+            guessed: false,
+            held: held((vendor, product), nth),
+            pushed: Pushed::default(),
         });
     }
 }
 
-/// What a Sony pad gilrs doesn't list holds: its last report, if it came
-/// recently enough to count (`FRESH`).
-fn reported(product: u16, nth: usize) -> Vec<&'static str> {
+/// Every pad Omoio reads over HID itself, for `with_unlisted`.
+fn read_over_hid(sonys: &[crate::sony_pad::Found], pros: usize) -> Vec<(u16, u16)> {
+    let pros = std::iter::repeat_n((NINTENDO, PRO_CONTROLLER), pros);
+    sonys.iter().map(|pad| (SONY, pad.product)).chain(pros).collect()
+}
+
+/// What a pad gilrs doesn't list holds: its last report, which from a Sony
+/// pad has to have come recently enough to count (`FRESH`).
+fn reported((vendor, product): (u16, u16), nth: usize) -> Vec<&'static str> {
+    if vendor == NINTENDO {
+        return crate::switch_pro::reported(nth);
+    }
     crate::sony_pad::heard(product, nth)
         .filter(|heard| Instant::now().saturating_duration_since(heard.at) < FRESH)
         .map(|heard| heard.held)
@@ -391,7 +510,11 @@ fn is_virtual_joystick(vendor: Option<u16>, product: Option<u16>) -> bool {
 /// joystick no hand holds (`is_virtual_joystick`). That one can still be
 /// picked on the Controller screen.
 ///
-/// Nor is a Sony pad only HID shows (`with_unlisted_sonys`) while an XInput
+/// Nor is a controller made for the Switch 2, which Omoio can't read
+/// (`switch_pro::is_switch_2`). One was "connected but wasnt working at all"
+/// (Discord, ticket 47, 13 November 2026).
+///
+/// Nor is a pad only HID shows (`with_unlisted`) while an XInput
 /// pad is plugged in: DS4Windows and the like read such a pad and stand an
 /// Xbox pad in for it, and gilrs, which may have missed the pad itself,
 /// had it given to nobody before. It can be picked, and plays as player 1
@@ -400,14 +523,112 @@ pub fn seatable(connected: &[Pad]) -> Vec<Pad> {
     // Only looks at what has been seen, so asking never starts anything.
     let seen = seen().lock().unwrap();
     let xinput = connected.iter().any(|pad| pad.handler == "XInput");
-    let left_out = |pad: &Pad| {
-        seen.as_ref().is_some_and(|seen| {
-            seen.iter().any(|s| {
-                s.pad.device == pad.device && (is_virtual_joystick(s.vendor, s.product) || (xinput && s.hid_only))
-            })
-        })
-    };
+    let left_out =
+        |pad: &Pad| seen.as_ref().is_some_and(|seen| seen.iter().any(|s| s.pad.device == pad.device && !may_seat(s, xinput)));
     connected.iter().filter(|pad| !left_out(pad)).cloned().collect()
+}
+
+/// `connected` without Sony's wireless adapters no pad is on, for handing
+/// pads out: Windows lists an empty one too, and it would take a player's
+/// place from the pad in their hands. With no other pad to give anyone they
+/// stay, as the pad may only be switched on once the game has started.
+pub fn awake(connected: &[Pad]) -> Vec<Pad> {
+    or_all(without_idle(connected), connected, seatable)
+}
+
+fn or_all(on: Vec<Pad>, connected: &[Pad], seatable: impl Fn(&[Pad]) -> Vec<Pad>) -> Vec<Pad> {
+    if seatable(&on).is_empty() { connected.to_vec() } else { on }
+}
+
+/// `connected` without the adapters no pad is on.
+fn without_idle(connected: &[Pad]) -> Vec<Pad> {
+    let adapters = adapters(seen().lock().unwrap().as_deref().unwrap_or_default());
+    if adapters.is_empty() {
+        return connected.to_vec();
+    }
+    let found = crate::sony_pad::found().iter().filter(|pad| pad.product == DS4_ADAPTER).count();
+    let idle = idle_adapters(adapters, found, adapter_has_pad);
+    connected.iter().filter(|pad| !idle.contains(&pad.device)).cloned().collect()
+}
+
+fn adapters(seen: &[Seen]) -> Vec<String> {
+    let adapters = seen.iter().filter(|s| (s.vendor, s.product) == (Some(SONY), Some(DS4_ADAPTER)));
+    adapters.map(|s| s.pad.device.clone()).collect()
+}
+
+/// The `adapters` with no pad on them. Omoio reads the first `found` of
+/// them. One it can't open may well have a pad.
+fn idle_adapters(adapters: Vec<String>, found: usize, has_pad: impl Fn(usize) -> bool) -> Vec<String> {
+    let read = adapters.into_iter().take(found).enumerate();
+    read.filter(|&(nth, _)| !has_pad(nth)).map(|(_, device)| device).collect()
+}
+
+/// Whether a pad is heard through the `nth` adapter.
+fn adapter_has_pad(nth: usize) -> bool {
+    crate::sony_pad::heard(DS4_ADAPTER, nth).is_some_and(|heard| heard.at.elapsed() < FRESH)
+}
+
+/// The pads among `connected` made for the Switch 2, whose player is waiting
+/// for one that works, as Omoio 0.5.0 gave them out.
+pub fn switch_2s(connected: &[Pad]) -> Vec<Pad> {
+    let seen = seen().lock().unwrap();
+    let is_one = |pad: &&Pad| seen.iter().flatten().any(|s| s.pad.device == pad.device && s.is_switch_2());
+    connected.iter().filter(is_one).cloned().collect()
+}
+
+/// 8BitDo's USB vendor id.
+const EIGHT_BIT_DO: u16 = 0x2DC8;
+
+/// A pad plugged in whose buttons Omoio may read as others, for the
+/// Controller screen to say so and how to put that right.
+#[derive(Debug, Clone, PartialEq, serde::Serialize)]
+pub struct Doubt {
+    pub name: String,
+    /// An 8BitDo pad outside its XInput mode. Cemu and Dolphin can't be told
+    /// of one (backends/cemu/sdl.rs, `KNOWN`), so it is one even when its
+    /// buttons are known.
+    pub eight_bit_do: bool,
+}
+
+/// The pads in doubt among those plugged in.
+pub fn in_doubt() -> Vec<Doubt> {
+    watch();
+    doubts(seen().lock().unwrap().as_deref().unwrap_or_default())
+}
+
+fn doubts(seen: &[Seen]) -> Vec<Doubt> {
+    seen.iter()
+        .filter(|s| !(s.hid_only || s.is_switch_2() || is_virtual_joystick(s.vendor, s.product)))
+        .filter(|s| !answers_through_xinput(s.vendor, s.xbox_like))
+        .map(|s| (s, s.vendor == Some(EIGHT_BIT_DO)))
+        .filter(|(s, eight_bit_do)| s.guessed || *eight_bit_do)
+        .map(|(s, eight_bit_do)| Doubt { name: s.pad.name.clone(), eight_bit_do })
+        .collect()
+}
+
+fn may_seat(pad: &Seen, xinput: bool) -> bool {
+    has_a_press(pad) && !(xinput && pad.hid_only)
+}
+
+/// The pads plugged in that the player can be asked to press a button on: all
+/// but one Omoio can't read and a joystick no hand holds. Wider than
+/// `seatable`, since pressing a pad is choosing it.
+pub fn to_press() -> Vec<Pad> {
+    let mut connected = connected();
+    let seen = seen().lock().unwrap();
+    connected.retain(|pad| !seen.iter().flatten().any(|s| s.pad.device == pad.device && !has_a_press(s)));
+    connected
+}
+
+fn has_a_press(pad: &Seen) -> bool {
+    !(pad.is_switch_2() || is_virtual_joystick(pad.vendor, pad.product))
+}
+
+/// Whether a controller made for the Switch 2 is plugged in, so the
+/// Controller screen can say Omoio doesn't support it. Asked of the pad
+/// itself, never of an Xbox pad Steam stands in for it.
+pub fn has_switch_2() -> bool {
+    crate::switch_pro::game_controllers().iter().any(|&(vendor, product)| crate::switch_pro::is_switch_2(vendor, product))
 }
 
 /// What is kept of a DualSense or DualShock 4 between looks, to tell whether
@@ -506,12 +727,14 @@ fn seen() -> &'static Mutex<Option<Vec<Seen>>> {
 static LOOK_AGAIN: AtomicBool = AtomicBool::new(false);
 
 /// What the pads look like to Omoio, for its log (omoio_log.rs): whether
-/// gilrs started, what it lists, which Sony pads HID shows, and what Omoio
-/// shows, which together say why a pad someone has isn't there.
+/// gilrs started, what it lists, which Sony pads HID shows, every game
+/// controller Windows has as a HID device (`others`), and what Omoio shows,
+/// which together say why a pad someone has isn't there.
 fn describe(
     gilrs: &Result<(), String>,
     seen: &[Seen],
     found: &[crate::sony_pad::Found],
+    others: &[(u16, u16)],
     shown: &[Pad],
     apart: Option<usize>,
 ) -> String {
@@ -524,7 +747,10 @@ fn describe(
             let listed: Vec<String> = seen
                 .iter()
                 .filter(|s| !s.hid_only)
-                .map(|s| format!("{} ({})", s.pad.name, ids(s.vendor, s.product)))
+                .map(|s| {
+                    let guessed = if s.guessed { ", buttons guessed" } else { "" };
+                    format!("{} ({}{guessed})", s.pad.name, ids(s.vendor, s.product))
+                })
                 .collect();
             format!("gilrs lists [{}]", listed.join(", "))
         }
@@ -534,14 +760,21 @@ fn describe(
         .iter()
         .map(|pad| format!("054c:{:04x} {}", pad.product, if pad.bluetooth { "Bluetooth" } else { "cable" }))
         .collect();
+    let others: Vec<String> = others.iter().map(|&(vendor, product)| ids(Some(vendor), Some(product))).collect();
     let shown: Vec<&str> = shown.iter().map(|pad| pad.device.as_str()).collect();
     let apart = apart.map(|slot| format!("; the friend's is in slot {}", slot + 1)).unwrap_or_default();
     format!(
-        "Pads: {gilrs}; Sony pads over HID [{}]; Omoio shows [{}]{apart}",
+        "Pads: {gilrs}; Sony pads over HID [{}]; Windows has [{}]; Omoio shows [{}]{apart}",
         found.join(", "),
+        others.join(", "),
         shown.join(", ")
     )
 }
+
+/// Pads the controller list in gilrs 0.11.2 came out too early for, such as
+/// the 8BitDo Ultimate 2C that is 2dc8:310a. gilrs keeps its own line where it
+/// has one (`GilrsBuilder::build` adds its list last).
+const MORE_MAPPINGS: &str = include_str!("more_mappings.txt");
 
 /// Starts the thread that owns gilrs the first time a pad is asked about, and
 /// waits a moment for its first look so that question gets a real answer.
@@ -566,18 +799,22 @@ fn watch() {
             let start = || {
                 gilrs::GilrsBuilder::new()
                     .with_force_feedback(false)
+                    .add_mappings(MORE_MAPPINGS)
                     .build()
                     .map_err(|e| e.to_string())
             };
-            // Without gilrs, XInput pads and the Sony pads HID shows are
+            // Without gilrs, XInput pads and the pads read over HID are
             // still listed, and it is tried again whenever `rescan` asks.
             let mut gilrs = start();
             // Each Sony pad's `Hearing`, by device, kept while gilrs is
             // started again, since the pad is the same.
             let mut hearings: HashMap<String, Hearing> = HashMap::new();
+            // Where each other pad's sticks rest, by device and ids. Kept
+            // once the pad is gone too: gilrs started again hears nothing of
+            // an axis until it moves.
+            let mut rests: HashMap<(String, Option<u16>, Option<u16>), Rests> = HashMap::new();
             let mut logged = String::new();
             let mut looks: u32 = 0;
-            let mut slots = xinput_in_use();
             loop {
                 let asked = LOOK_AGAIN.load(Ordering::SeqCst);
                 let mut left = false;
@@ -615,8 +852,20 @@ fn watch() {
                         let device = format!("{name} {at}");
                         *at += 1;
                         let xbox_like = pad.uuid() == [0; 16];
-                        let mut held = sdl_held(&pad);
-                        if (pad.vendor_id(), pad.product_id()) == (Some(NINTENDO), Some(PRO_CONTROLLER)) {
+                        let ids = (pad.vendor_id(), pad.product_id());
+                        // XInput's pads come laid out by Windows, and
+                        // Omoio knows Sony's and the Pro Controller.
+                        let certain = xbox_like
+                            || ids == (Some(NINTENDO), Some(PRO_CONTROLLER))
+                            || crate::sony_pad::reads(ids.0, ids.1).is_some();
+                        let rests = if certain {
+                            None
+                        } else {
+                            Some(rests.entry((device.clone(), ids.0, ids.1)).or_default())
+                        };
+                        let (mut held, pushed) = sdl_held(&pad, rests);
+                        let guessed = !certain && !is_mapped(&pad);
+                        if ids == (Some(NINTENDO), Some(PRO_CONTROLLER)) {
                             if let Some(full) = crate::switch_pro::held(pros) {
                                 held = full;
                             }
@@ -642,21 +891,33 @@ fn watch() {
                             product: pad.product_id(),
                             xbox_like,
                             hid_only: false,
+                            guessed,
                             held,
+                            pushed,
                         }
                     })
                     .collect::<Vec<Seen>>();
                 let found = crate::sony_pad::found();
-                with_unlisted_sonys(&mut now, &found, reported);
+                with_unlisted(&mut now, &read_over_hid(&found, crate::switch_pro::found()), reported);
                 hearings.retain(|device, _| now.iter().any(|s| s.pad.device == *device));
-                // XInput is asked about every two seconds or so here, only
-                // for the log: asking about an empty slot takes a while.
+                // XInput is asked about every two seconds or so here, for the
+                // log and `connected_lately`: asking about an empty slot
+                // takes a while.
                 if looks % 128 == 0 {
-                    slots = xinput_in_use();
+                    let answering = xinput_in_use();
+                    *SLOTS.lock().unwrap() = answering;
                 }
+                let slots = SLOTS.lock().unwrap().clone();
                 looks = looks.wrapping_add(1);
                 let status = gilrs.as_ref().map(|_| ()).map_err(Clone::clone);
-                let described = describe(&status, &now, &found, &shown(&slots, &now, apart()), apart());
+                let described = describe(
+                    &status,
+                    &now,
+                    &found,
+                    &crate::switch_pro::game_controllers(),
+                    &shown(&slots, &now, apart()),
+                    apart(),
+                );
                 if described != logged {
                     crate::omoio_log::line(&described);
                     logged = described;
@@ -697,29 +958,99 @@ pub fn rescan() {
     }
 }
 
-/// The pads plugged in as the last game started, by device.
-static AT_START: Mutex<Vec<String>> = Mutex::new(Vec::new());
-
-/// Keeps which pads were plugged in as a game starts (controllers.rs,
-/// `before_launch`), which are the ones its emulator was told about.
-pub fn note_start(connected: &[Pad]) {
-    *AT_START.lock().unwrap() = connected.iter().map(|pad| pad.device.clone()).collect();
+/// Every program running, by process id and name. It takes a moment, so not
+/// on a thread anything waits for.
+pub fn processes() -> Vec<(u32, String)> {
+    use sysinfo::{ProcessRefreshKind, ProcessesToUpdate, System};
+    let mut system = System::new();
+    system.refresh_processes_specifics(ProcessesToUpdate::All, true, ProcessRefreshKind::nothing());
+    system.processes().iter().map(|(pid, process)| (pid.as_u32(), process.name().to_string_lossy().into_owned())).collect()
 }
 
-/// Whether a pad is plugged in now that wasn't as the running game started.
+/// Whether Steam is among the programs running. It can take a pad, or only
+/// its Xbox button, for its own use.
+pub fn has_steam(running: &[(u32, String)]) -> bool {
+    running.iter().any(|(_, name)| name.eq_ignore_ascii_case("steam.exe"))
+}
+
+/// Says in Omoio's log when a game starts with Steam open, so a report of a
+/// pad that works only in part shows it (codelotus, Discord, 20 November
+/// 2026, whose pad worked again with Steam closed).
+pub fn note_steam() {
+    std::thread::spawn(|| {
+        if has_steam(&processes()) {
+            crate::omoio_log::line("Pads: Steam is open as this game starts");
+        }
+    });
+}
+
+/// The pads the last game started with, or hears once they come, by device.
+static AT_START: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
+/// Keeps which pads the running game has: the ones plugged in as it starts
+/// (controllers.rs, `before_launch`), which its emulator was told about, and
+/// the players' pads it hears once they come (`hears_later`). `given` are the
+/// players' pads: an adapter with no pad on it is the game's only when one of
+/// them has it.
+pub fn note_start(connected: &[Pad], given: &[&Pad], later: &[Pad]) {
+    *AT_START.lock().unwrap() = at_start(&without_idle(connected), connected, given, later);
+    *GIVEN.lock().unwrap() = given.iter().map(|&pad| pad.clone()).collect();
+}
+
+/// The players' pads the running game started with, in their order.
+static GIVEN: Mutex<Vec<Pad>> = Mutex::new(Vec::new());
+
+/// Whether more than one player has something here to play the running game
+/// with. A friend's pad isn't here (`keep_apart`).
+pub fn several_play() -> bool {
+    let given = GIVEN.lock().unwrap().clone();
+    given.len() > 1 && playing(&given, &without_idle(&connected_lately())) > 1
+}
+
+/// A pad read through DS4Windows or Steam is here twice, as itself and as the
+/// Xbox pad made of it, and each is given to a player. So pads of the two
+/// kinds count as the same ones: two people with one of each are missed, which
+/// is better than taking everyone who plays alone that way for two.
+fn playing(given: &[Pad], here: &[Pad]) -> usize {
+    let theirs = |xinput: bool| {
+        let of_kind = here.iter().filter(|pad| (pad.handler == "XInput") == xinput);
+        of_kind.filter(|pad| given.iter().any(|had| had.device == pad.device)).count()
+    };
+    usize::from(given.iter().any(Pad::is_keyboard)) + theirs(true).max(theirs(false))
+}
+
+fn at_start(on: &[Pad], connected: &[Pad], given: &[&Pad], later: &[Pad]) -> Vec<String> {
+    let theirs = connected.iter().filter(|pad| given.iter().any(|had| had.device == pad.device));
+    on.iter().chain(theirs).chain(later).map(|pad| pad.device.clone()).collect()
+}
+
+/// Whether a pad is plugged in now that the running game doesn't hear.
 /// The emulator was given the players' pads as the game started, so one
 /// plugged in since plays nothing in it: its Guide or PS button still opens
 /// Omoio's menu, which Omoio reads itself, and nothing else does (Discord,
 /// seblator, a pad plugged in with player 1 on the keyboard and mouse).
 pub fn plugged_since_start() -> bool {
     let at_start = AT_START.lock().unwrap().clone();
-    connected().iter().any(|pad| !at_start.contains(&pad.device))
+    without_idle(&connected()).iter().any(|pad| !at_start.contains(&pad.device))
 }
 
 /// Which XInput slots have a pad in them, the friend's as well
 /// (`keep_apart`): `shown` leaves it out.
 pub fn xinput_in_use() -> Vec<usize> {
     (0..4).filter(|&slot| xinput_state(slot as u32).is_some()).collect()
+}
+
+/// The XInput slots that answered at the last look `watch` took at them.
+static SLOTS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+/// `connected`, for a caller that looks many times a second: a pad new in an
+/// XInput slot shows within two seconds or so, as asking about an empty slot
+/// takes Windows a while and would hold up every look.
+pub fn connected_lately() -> Vec<Pad> {
+    watch();
+    let slots = SLOTS.lock().unwrap().clone();
+    let seen = seen().lock().unwrap();
+    shown(&slots, seen.as_deref().unwrap_or_default(), apart())
 }
 
 /// The pads plugged in right now, XInput ones first since that is what most
@@ -870,6 +1201,23 @@ pub fn state(player: &Player) -> Option<PadState> {
     Some(through(player, &held, &pushed))
 }
 
+/// `state` while a window of Omoio's is in front, where a pad only gilrs reads
+/// is heard as well: one made for a PlayStation by someone other than Sony,
+/// or a Pro Controller nothing has switched to its full reports. A friend's
+/// game is played in such a window, and without this their pad worked
+/// everywhere in Omoio but in the game, with nothing to say so.
+pub fn state_in_front(player: &Player) -> Option<PadState> {
+    state(player).or_else(|| {
+        let seen = seen().lock().unwrap();
+        gilrs_state(player, seen.as_deref()?, apart())
+    })
+}
+
+fn gilrs_state(player: &Player, seen: &[Seen], apart: Option<usize>) -> Option<PadState> {
+    let pad = seen.iter().find(|s| s.pad.device == player.pad.device && !maybe_the_friends(s, apart))?;
+    Some(through(player, &pad.held, &pad.pushed))
+}
+
 /// What `held` and `pushed` on `player`'s pad are in a game, by the layout.
 fn through(player: &Player, held: &[&'static str], pushed: &Pushed) -> PadState {
     let [lx, ly, rx, ry] = pushed.sticks;
@@ -931,19 +1279,45 @@ pub fn can_pass(player: &Player) -> bool {
 /// `None` for a pad gilrs does not have plugged in, or one whose ids it does
 /// not know.
 pub fn usb_ids(device: &str) -> Option<(u16, u16, usize)> {
-    usb_ids_counting(device, |a, b| a == b)
+    watch();
+    let seen = seen().lock().unwrap();
+    ids_before(&with_ids(seen.as_ref()?), device, |a, b| a == b)
+}
+
+fn with_ids(seen: &[Seen]) -> Vec<(&str, Option<(u16, u16)>)> {
+    seen.iter().map(|s| (s.pad.device.as_str(), s.vendor.zip(s.product))).collect()
 }
 
 /// `usb_ids`, counting the pads before it that `same` takes, by their
 /// vendor and product ids, for one of a kind with it. For an emulator that
 /// numbers pads by something two models can share, as Dolphin numbers them
-/// by the name SDL gives them.
+/// by the name SDL gives them. Those SDL doesn't have are left out
+/// (`without_idle_adapters`).
 pub fn usb_ids_counting(device: &str, same: impl Fn((u16, u16), (u16, u16)) -> bool) -> Option<(u16, u16, usize)> {
     watch();
     let seen = seen().lock().unwrap();
-    let listed: Vec<(&str, Option<(u16, u16)>)> =
-        seen.as_ref()?.iter().map(|s| (s.pad.device.as_str(), s.vendor.zip(s.product))).collect();
+    let mut listed = with_ids(seen.as_ref()?);
+    without_idle_adapters(&mut listed, device, adapter_has_pad);
     ids_before(&listed, device, same)
+}
+
+/// Sony's wireless adapter for the DualShock 4 (`USB_PRODUCT_SONY_DS4_DONGLE`,
+/// SDL's src/joystick/usb_ids.h).
+const DS4_ADAPTER: u16 = 0x0BA0;
+
+/// Takes the ids off each of Sony's adapters with no pad on it, but for
+/// `device` itself, so it isn't counted. Windows and gilrs list the adapter all
+/// the same, while SDL has it as a pad only once one is connected through it
+/// (`HIDAPI_DriverPS4_InitDevice`, "Not yet connected", and
+/// `HIDAPI_DriverPS4_UpdateDevice`, src/joystick/hidapi/SDL_hidapi_ps4.c,
+/// release-3.4.0). `has_pad` is asked by how many adapters come before it.
+fn without_idle_adapters(listed: &mut [(&str, Option<(u16, u16)>)], device: &str, has_pad: impl Fn(usize) -> bool) {
+    let adapters = listed.iter_mut().filter(|(_, ids)| *ids == Some((SONY, DS4_ADAPTER)));
+    for (nth, (name, ids)) in adapters.enumerate() {
+        if *name != device && !has_pad(nth) {
+            *ids = None;
+        }
+    }
 }
 
 /// `usb_ids_counting` among the pads `listed`, with their ids, in the order
@@ -982,6 +1356,132 @@ mod tests {
     fn buttons_come_out_by_their_place() {
         assert_eq!(decode(0x1000 | 0x0400, 0, 0, [0; 4]), ["Guide", "South"]);
         assert_eq!(decode(0x0020 | 0x0010, 0, 0, [0; 4]), ["Start", "Back"]);
+    }
+
+    /// Looks at an axis every 16 ms, as `watch` does, for `ms`.
+    fn stays(rest: &mut Rest, value: f32, clock: &mut Instant, ms: u64) -> f32 {
+        stays_on(rest, value, false, clock, ms)
+    }
+
+    fn stays_on(rest: &mut Rest, value: f32, mapped: bool, clock: &mut Instant, ms: u64) -> f32 {
+        let mut counts = 0.0;
+        for _ in 0..=ms / 16 {
+            *clock += Duration::from_millis(16);
+            counts = rest.look(Some(value), mapped, *clock);
+        }
+        counts
+    }
+
+    #[test]
+    fn a_trigger_taken_for_a_stick_never_counts_as_a_push() {
+        // The 8BitDo in the video: nothing until the trigger is first pulled,
+        // then all the way up for good.
+        let (mut rest, mut clock) = (Rest::default(), Instant::now());
+        assert_eq!(rest.look(None, false, clock), 0.0);
+        for value in [0.97, 0.4, -0.3, -1.0, -0.5, 0.6, 1.0] {
+            assert_eq!(stays(&mut rest, value, &mut clock, 32), 0.0, "at {value}");
+        }
+        assert_eq!(stays(&mut rest, 1.0, &mut clock, 60_000), 0.0);
+        assert!(rest.end);
+        assert!(stick_directions([0.0, 0.0, 0.0, rest.look(Some(1.0), false, clock)]).is_empty());
+    }
+
+    #[test]
+    fn a_trigger_first_heard_part_way_is_known_once_it_rests() {
+        let (mut rest, mut clock) = (Rest::default(), Instant::now());
+        stays(&mut rest, 0.5, &mut clock, 32);
+        assert_eq!(stays(&mut rest, 1.0, &mut clock, 1000), 1.0, "too soon to tell");
+        assert_eq!(stays(&mut rest, 1.0, &mut clock, 1500), 0.0);
+        // Held half way for a moment, it is known again after a while.
+        stays(&mut rest, 0.0, &mut clock, 500);
+        assert_eq!(stays(&mut rest, 1.0, &mut clock, 16_000), 0.0);
+    }
+
+    #[test]
+    fn a_stick_is_heard_however_it_is_pushed() {
+        let (mut rest, mut clock) = (Rest::default(), Instant::now());
+        for value in [0.3, 0.7, 1.0] {
+            assert_eq!(stays(&mut rest, value, &mut clock, 32), value);
+        }
+        assert_eq!(stays(&mut rest, 0.01, &mut clock, 500), 0.01);
+        assert_eq!(stays(&mut rest, -1.0, &mut clock, 10_000), -1.0, "held to scroll a long list");
+        // Taken for resting at the end after all, it is a stick again once let go.
+        assert_eq!(stays(&mut rest, -1.0, &mut clock, 10_000), 0.0);
+        stays(&mut rest, 0.0, &mut clock, 500);
+        assert_eq!(stays(&mut rest, -0.8, &mut clock, 100), -0.8);
+    }
+
+    #[test]
+    fn a_stick_with_only_ends_is_heard_from_its_first_push() {
+        for mapped in [true, false] {
+            let (mut rest, mut clock) = (Rest::default(), Instant::now());
+            assert_eq!(stays_on(&mut rest, -1.0, mapped, &mut clock, 500), -1.0);
+        }
+        // One on the list may be held from the start to scroll.
+        let (mut rest, mut clock) = (Rest::default(), Instant::now());
+        assert_eq!(stays_on(&mut rest, -1.0, true, &mut clock, 10_000), -1.0);
+    }
+
+    #[test]
+    fn running_across_a_level_keeps_a_guessed_pads_buttons() {
+        let (mut rests, mut clock) = (Rests::default(), Instant::now());
+        stays(&mut rests[1], 0.0, &mut clock, 500);
+        stays(&mut rests[1], 1.0, &mut clock, 30_000);
+        let held = |rests: &Rests| trusted(vec!["Start", "Back"], Pushed::default(), false, rests).0;
+        assert_eq!(held(&rests), ["Start", "Back"]);
+        // A trigger once held half way is found out all the same.
+        stays(&mut rests[1], 1.0, &mut clock, 31_000);
+        assert!(held(&rests).is_empty());
+    }
+
+    #[test]
+    fn a_guess_proven_wrong_holds_nothing() {
+        let mut rests = Rests::default();
+        let pushed = Pushed { sticks: [0.0; 4], triggers: [1.0, 0.0] };
+        let reads = |mapped, rests: &Rests| trusted(vec!["LS"], pushed, mapped, rests);
+        assert_eq!(reads(false, &rests), (vec!["LS"], pushed));
+        rests[3].end = true;
+        assert_eq!(reads(false, &rests), (Vec::new(), Pushed::default()));
+        assert_eq!(reads(true, &rests), (vec!["LS"], pushed), "its buttons are on the list");
+    }
+
+    #[test]
+    fn the_screen_hears_of_the_pads_in_doubt() {
+        let guessed = |vendor, product| Seen { guessed: true, ..gilrs_listed("HID-compliant game controller", 0, vendor, product) };
+        let doubt = |name: &str, eight_bit_do| Doubt { name: name.to_string(), eight_bit_do };
+        assert_eq!(doubts(&[guessed(0x2DC8, 0x3019)]), [doubt("HID-compliant game controller", true)]);
+        assert_eq!(doubts(&[guessed(0x0079, 0x1234)]), [doubt("HID-compliant game controller", false)]);
+        assert_eq!(doubts(&[gilrs_listed("8BitDo Ultimate 2C", 0, 0x2DC8, 0x310A)]), [doubt("8BitDo Ultimate 2C", true)]);
+        let fine = [
+            gilrs_listed("PowerA Nintendo Switch Controller", 0, 0x20D6, 0xA713),
+            gilrs_listed("PS5 Controller", 0, SONY, 0x0CE6),
+            // In its XInput mode, and in its Switch mode.
+            Seen { xbox_like: true, ..guessed(0x2DC8, 0x310A) },
+            gilrs_listed("Nintendo Switch Pro Controller", 0, NINTENDO, PRO_CONTROLLER),
+            guessed(VJOY, VJOY_PRODUCTS[0]),
+            guessed(NINTENDO, 0x2069),
+        ];
+        assert!(doubts(&fine).is_empty());
+    }
+
+    #[test]
+    fn the_added_mappings_are_whole_and_for_windows() {
+        let lines: Vec<&str> = MORE_MAPPINGS.lines().filter(|line| !line.starts_with('#') && !line.is_empty()).collect();
+        for line in &lines {
+            let id = line.split(',').next().unwrap();
+            assert!(id.len() == 32 && id.bytes().all(|c| c.is_ascii_hexdigit()), "{line}");
+            assert!(line.ends_with("platform:Windows,"), "{line}");
+        }
+        // The id gilrs makes for 2dc8:310a (`Gamepad::new`, gilrs-core 0.6.8).
+        assert!(lines.iter().any(|line| line.starts_with("03000000c82d00000a31000000000000,8BitDo Ultimate 2C,")));
+    }
+
+    #[test]
+    fn steam_is_known_by_its_own_program() {
+        let running = |names: &[&str]| names.iter().map(|name| (1, name.to_string())).collect::<Vec<_>>();
+        assert!(has_steam(&running(&["explorer.exe", "Steam.exe"])));
+        assert!(!has_steam(&running(&["explorer.exe", "steamwebhelper.exe"])));
+        assert!(!has_steam(&[]));
     }
 
     #[test]
@@ -1028,6 +1528,72 @@ mod tests {
         assert_eq!(ids_before(&listed, "DualSense Wireless Controller 0", maker), Some((SONY, 0x0CE6, 2)));
         assert_eq!(ids_before(&listed, "Mystery Pad 0", model), None, "no ids");
         assert_eq!(ids_before(&listed, "Unplugged 0", model), None);
+    }
+
+    #[test]
+    fn an_adapter_with_no_pad_on_it_isnt_counted() {
+        let before = |device: &str, has_pad: fn(usize) -> bool| {
+            let mut listed = [
+                ("PS4 Controller 0", Some((SONY, DS4_ADAPTER))),
+                ("PS4 Controller 1", Some((SONY, DS4_ADAPTER))),
+                ("PS4 Controller 2", Some((SONY, 0x05C4))),
+            ];
+            without_idle_adapters(&mut listed, device, has_pad);
+            ids_before(&listed, device, |a, b| a.0 == b.0).unwrap().2
+        };
+        assert_eq!(before("PS4 Controller 2", |_| false), 0, "SDL has only the pad on the cable");
+        assert_eq!(before("PS4 Controller 2", |nth| nth == 1), 1);
+        assert_eq!(before("PS4 Controller 2", |_| true), 2);
+        assert_eq!(before("PS4 Controller 1", |_| false), 0, "a player's own adapter keeps its name");
+    }
+
+    #[test]
+    fn an_adapter_with_no_pad_on_it_takes_no_players_place() {
+        let seen = [
+            gilrs_listed("PS4 Controller", 0, SONY, DS4_ADAPTER),
+            gilrs_listed("PS5 Controller", 0, SONY, 0x0CE6),
+            gilrs_listed("PS4 Controller", 1, SONY, DS4_ADAPTER),
+        ];
+        assert_eq!(idle_adapters(adapters(&seen), 2, |_| false), ["PS4 Controller 0", "PS4 Controller 1"]);
+        assert_eq!(idle_adapters(adapters(&seen), 2, |nth| nth == 0), ["PS4 Controller 1"]);
+        assert!(idle_adapters(adapters(&seen), 0, |_| false).is_empty(), "Omoio can't open them, so it doesn't know");
+    }
+
+    #[test]
+    fn an_adapter_with_no_pad_on_it_is_left_out_only_beside_another_pad() {
+        let (adapter, xbox) = (gilrs_listed("PS4 Controller", 0, SONY, DS4_ADAPTER).pad, xinput_slot(0));
+        let all = |pads: &[Pad]| pads.to_vec();
+        let alone = [adapter.clone()];
+        assert_eq!(or_all(vec![], &alone, all), alone, "its pad may only be off");
+        let both = [xbox.clone(), adapter];
+        assert_eq!(or_all(vec![xbox.clone()], &both, all), [xbox.clone()]);
+        assert_eq!(or_all(vec![xbox], &both, |_| vec![]), both, "nobody would be given the other one");
+    }
+
+    #[test]
+    fn a_pad_that_comes_on_an_adapter_nobody_has_is_late() {
+        let (adapter, xbox) = (gilrs_listed("PS4 Controller", 0, SONY, DS4_ADAPTER).pad, xinput_slot(0));
+        let (on, connected) = ([xbox.clone()], [xbox.clone(), adapter.clone()]);
+        assert!(!at_start(&on, &connected, &[&xbox], &[]).contains(&adapter.device));
+        assert!(at_start(&on, &connected, &[&xbox, &adapter], &[]).contains(&adapter.device), "player 2 has it");
+    }
+
+    #[test]
+    fn a_player_waiting_for_a_pad_does_not_play() {
+        let given: Vec<_> = (0..4).map(xinput_slot).collect();
+        assert_eq!(playing(&given, &[xinput_slot(0)]), 1, "three wait on empty slots");
+        assert_eq!(playing(&given, &[xinput_slot(0), xinput_slot(1)]), 2);
+        assert_eq!(playing(&[Pad::keyboard(), xinput_slot(0)], &[xinput_slot(0)]), 2, "the keyboard is always here");
+        assert_eq!(playing(&[xinput_slot(0), Pad::none()], &[xinput_slot(0)]), 1);
+    }
+
+    #[test]
+    fn a_pad_here_twice_is_one_player() {
+        let own = |device: &str| Pad { device: device.to_string(), handler: "SDL".to_string(), ..xinput_slot(0) };
+        let twice = [own("DualSense Pad #1"), xinput_slot(0)];
+        assert_eq!(playing(&twice, &twice), 1);
+        let two = [own("DualSense Pad #1"), own("DualSense Pad #2")];
+        assert_eq!(playing(&two, &two), 2);
     }
 
     #[test]
@@ -1121,8 +1687,6 @@ mod tests {
         }
     }
 
-    use crate::sony_pad::Found;
-
     fn gilrs_listed(name: &str, number: u32, vendor: u16, product: u16) -> Seen {
         Seen {
             pad: Pad {
@@ -1136,19 +1700,20 @@ mod tests {
             xbox_like: false,
             #[cfg(unix)]
             cemu: crate::backends::cemu::sdl::Found { uuid: String::new(), by_label: false },
-            #[cfg(unix)]
-            pushed: Pushed::default(),
             hid_only: false,
+            guessed: false,
             held: Vec::new(),
+            pushed: Pushed::default(),
         }
     }
 
-    const DUALSENSE: Found = Found { product: 0x0CE6, bluetooth: false };
+    const DUALSENSE: (u16, u16) = (SONY, 0x0CE6);
+    const PRO: (u16, u16) = (NINTENDO, PRO_CONTROLLER);
 
     #[test]
     fn a_dualsense_gilrs_misses_is_listed_as_gilrs_names_it() {
         let mut seen = Vec::new();
-        with_unlisted_sonys(&mut seen, &[DUALSENSE], |_, _| vec!["Guide"]);
+        with_unlisted(&mut seen, &[DUALSENSE], |_, _| vec!["Guide"]);
         assert_eq!(seen.len(), 1);
         assert_eq!(seen[0].pad.device, "PS5 Controller 0");
         assert_eq!(seen[0].pad.name, "PS5 Controller");
@@ -1163,7 +1728,7 @@ mod tests {
     #[test]
     fn a_dualsense_gilrs_lists_is_listed_once() {
         let mut seen = vec![gilrs_listed("PS5 Controller", 0, SONY, 0x0CE6)];
-        with_unlisted_sonys(&mut seen, &[DUALSENSE], |_, _| Vec::new());
+        with_unlisted(&mut seen, &[DUALSENSE], |_, _| Vec::new());
         assert_eq!(seen.len(), 1);
         assert!(!seen[0].hid_only);
     }
@@ -1171,12 +1736,12 @@ mod tests {
     #[test]
     fn two_dualsenses_are_numbered_from_zero() {
         let mut seen = Vec::new();
-        with_unlisted_sonys(&mut seen, &[DUALSENSE, DUALSENSE], |_, _| Vec::new());
+        with_unlisted(&mut seen, &[DUALSENSE, DUALSENSE], |_, _| Vec::new());
         let devices: Vec<&str> = seen.iter().map(|s| s.pad.device.as_str()).collect();
         assert_eq!(devices, ["PS5 Controller 0", "PS5 Controller 1"]);
         // gilrs lists the first; the second is numbered after it.
         let mut seen = vec![gilrs_listed("PS5 Controller", 0, SONY, 0x0CE6)];
-        with_unlisted_sonys(&mut seen, &[DUALSENSE, DUALSENSE], |_, _| Vec::new());
+        with_unlisted(&mut seen, &[DUALSENSE, DUALSENSE], |_, _| Vec::new());
         let devices: Vec<&str> = seen.iter().map(|s| s.pad.device.as_str()).collect();
         assert_eq!(devices, ["PS5 Controller 0", "PS5 Controller 1"]);
         assert!(seen[1].hid_only);
@@ -1185,16 +1750,44 @@ mod tests {
     #[test]
     fn a_dualshock_4_is_named_as_gilrs_names_it() {
         let mut seen = Vec::new();
-        let ds4 = Found { product: 0x09CC, bluetooth: true };
-        with_unlisted_sonys(&mut seen, &[ds4], |_, _| Vec::new());
+        with_unlisted(&mut seen, &[(SONY, 0x09CC)], |_, _| Vec::new());
         assert_eq!(seen[0].pad.device, "PS4 Controller 0");
+    }
+
+    #[test]
+    fn a_pro_controller_gilrs_misses_is_listed_as_gilrs_names_it() {
+        let mut seen = Vec::new();
+        let found = read_over_hid(&[crate::sony_pad::Found { product: 0x0CE6, bluetooth: false }], 1);
+        with_unlisted(&mut seen, &found, |ids, nth| if (ids, nth) == (PRO, 0) { vec!["South"] } else { Vec::new() });
+        assert_eq!(devices(&shown(&[], &seen, None)), ["PS5 Controller 0", "Nintendo Switch Pro Controller 0"]);
+        assert_eq!((seen[1].pad.family.as_str(), seen[1].held.as_slice()), ("nintendo", &["South"][..]));
+        assert!(may_seat(&seen[1], false));
+        assert!(!may_seat(&seen[1], true), "Steam may stand an Xbox pad in for it");
+        let mut seen = vec![gilrs_listed("Nintendo Switch Pro Controller", 0, NINTENDO, PRO_CONTROLLER)];
+        with_unlisted(&mut seen, &[PRO], |_, _| Vec::new());
+        assert_eq!(seen.len(), 1, "listed once");
+    }
+
+    #[test]
+    fn a_switch_2_controller_is_never_seated_by_itself() {
+        assert!(!may_seat(&gilrs_listed("Switch 2 Pro Controller", 0, NINTENDO, 0x2069), false));
+        assert!(may_seat(&gilrs_listed("Nintendo Switch Pro Controller", 0, NINTENDO, PRO_CONTROLLER), true));
+    }
+
+    #[test]
+    fn a_press_is_asked_only_of_a_pad_that_can_answer() {
+        assert!(!has_a_press(&gilrs_listed("Switch 2 Pro Controller", 0, NINTENDO, 0x2069)));
+        assert!(!has_a_press(&gilrs_listed("vJoy Device", 0, 0x1234, 0xBEAD)));
+        // Never seated by itself beside an Xbox pad, but it can be pressed.
+        let sony = Seen { hid_only: true, ..gilrs_listed("PS5 Controller", 0, SONY, 0x0CE6) };
+        assert!(has_a_press(&sony) && !may_seat(&sony, true));
     }
 
     #[test]
     fn the_ps_button_from_a_report_reaches_the_menu_button() {
         let mut seen = Vec::new();
-        with_unlisted_sonys(&mut seen, &[DUALSENSE], |product, nth| {
-            assert_eq!((product, nth), (0x0CE6, 0));
+        with_unlisted(&mut seen, &[DUALSENSE], |ids, nth| {
+            assert_eq!((ids, nth), (DUALSENSE, 0));
             vec!["Guide"]
         });
         // As `held` and `held_anywhere` read it, which the portal menu
@@ -1205,16 +1798,17 @@ mod tests {
     #[test]
     fn the_log_says_what_gilrs_and_hid_found() {
         let mut seen = Vec::new();
-        with_unlisted_sonys(&mut seen, &[Found { product: 0x0CE6, bluetooth: true }], |_, _| Vec::new());
-        let found = [Found { product: 0x0CE6, bluetooth: true }];
-        let line = |apart| describe(&Err("no WGI".to_string()), &seen, &found, &shown(&[0], &seen, apart), apart);
+        with_unlisted(&mut seen, &[DUALSENSE], |_, _| Vec::new());
+        let found = [crate::sony_pad::Found { product: 0x0CE6, bluetooth: true }];
+        let others = [DUALSENSE, (NINTENDO, 0x2069)];
+        let line = |apart| describe(&Err("no WGI".to_string()), &seen, &found, &others, &shown(&[0], &seen, apart), apart);
         assert_eq!(
             line(None),
-            "Pads: gilrs didn't start (no WGI); Sony pads over HID [054c:0ce6 Bluetooth]; Omoio shows [XInput Pad #1, PS5 Controller 0]"
+            "Pads: gilrs didn't start (no WGI); Sony pads over HID [054c:0ce6 Bluetooth]; Windows has [054c:0ce6, 057e:2069]; Omoio shows [XInput Pad #1, PS5 Controller 0]"
         );
         assert_eq!(
             line(Some(0)),
-            "Pads: gilrs didn't start (no WGI); Sony pads over HID [054c:0ce6 Bluetooth]; Omoio shows [PS5 Controller 0]; the friend's is in slot 1"
+            "Pads: gilrs didn't start (no WGI); Sony pads over HID [054c:0ce6 Bluetooth]; Windows has [054c:0ce6, 057e:2069]; Omoio shows [PS5 Controller 0]; the friend's is in slot 1"
         );
     }
 
@@ -1275,6 +1869,24 @@ mod tests {
         // pushes the right stick left.
         assert_eq!(state.buttons, 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11);
         assert_eq!(state.sticks, [128, 255, 0, 0]);
+    }
+
+    #[test]
+    fn a_pad_only_gilrs_reads_plays_in_a_window_of_omoios() {
+        // Nacon's pad for the PS4, by its line in gilrs' list.
+        let nacon = Seen {
+            held: vec!["South", "LS X+", "RT"],
+            pushed: Pushed { sticks: [1.0, 0.0, 0.0, 0.0], triggers: [0.0, 1.0] },
+            ..gilrs_listed("Revolution Pro Controller", 0, 0x146B, 0x0D01)
+        };
+        let player = Player::on(nacon.pad.clone());
+        let state = gilrs_state(&player, &[nacon], None).unwrap();
+        assert_eq!(state.buttons, 1 << 14 | 1 << 9);
+        assert_eq!((state.sticks, state.triggers), ([255, 128, 128, 128], [0, 255]));
+        assert_eq!(gilrs_state(&player, &[], None), None, "one that isn't there");
+        let xbox = xbox_seen(vec!["South"]);
+        let player = Player::on(xbox.pad.clone());
+        assert_eq!(gilrs_state(&player, &[xbox], Some(0)), None, "it may be the friend's");
     }
 
     #[test]

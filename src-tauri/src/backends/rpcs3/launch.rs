@@ -5,6 +5,7 @@ use crate::core::library::Game;
 use crate::core::toys::{self, Toy};
 use crate::process_watch::Launched;
 use std::path::{Path, PathBuf};
+use std::process::ExitStatus;
 use tauri::AppHandle;
 
 /// Where a dump keeps the binary RPCS3 boots. A disc dump puts it under
@@ -84,6 +85,14 @@ fn with_welcome_disabled(existing: &str) -> String {
     with_setting(existing, "[main_window]", "infoBoxEnabledWelcome", "false")
 }
 
+/// RPCS3 asks "Do you really want to exit the game?" as one of its windows is
+/// closed over a game, which is how Omoio stops it (portal.rs,
+/// `ask_to_close`). Turned off as its "Don't show again" would
+/// (`ib_confirm_exit`, rpcs3qt/gui_settings.h line 169, v0.0.44).
+fn with_exit_unasked(existing: &str) -> String {
+    with_setting(existing, "[main_window]", "confirmationBoxExitGame", "false")
+}
+
 /// The game window's own keys that Omoio uses or takes care of itself
 /// (`rpcs3qt/shortcut_settings.cpp`). F11 started a recording of the game
 /// as Omoio filled the screen with it, and Alt+Enter put the game in RPCS3's
@@ -93,6 +102,16 @@ const TAKEN_KEYS: [&str; 2] = ["game_window_toggle_recording", "game_window_togg
 
 fn with_keys_freed(existing: &str) -> String {
     TAKEN_KEYS.iter().fold(existing.to_string(), |text, key| with_setting(&text, "[Shortcuts]", key, ""))
+}
+
+/// RPCS3's windows are in English, whatever was picked in its own menu, as
+/// Cemu's and Dolphin's are: Omoio finds "Manage", "Load" and the rest there
+/// by name (portal.rs, infinity.rs, dimensions.rs), and RPCS3's German says
+/// "Verwalten" and "Laden". It never goes by Windows' language: "en" is its
+/// default (`loc_language`, rpcs3qt/gui_settings.h line 338, read in v0.0.43
+/// and v0.0.44; `LoadLanguage`, gui_application.cpp).
+fn with_english(existing: &str) -> String {
+    with_setting(existing, "[Localization]", "language", "en")
 }
 
 /// One line of RPCS3's GUI settings file set, in its section, and the rest
@@ -267,9 +286,9 @@ fn prepare_gui_settings(app: &AppHandle, keyboard: bool) -> Result<(), String> {
     let file = dir.join("CurrentSettings.ini");
     let existing =
         crate::core::files::read_text(&file).map_err(|_| "Couldn't read RPCS3's window settings.".to_string())?;
-    let updated = with_welcome_disabled(&existing);
+    let updated = with_exit_unasked(&with_welcome_disabled(&existing));
     #[cfg(windows)]
-    let updated = with_cursor_for(&with_keys_freed(&updated), keyboard);
+    let updated = with_cursor_for(&with_english(&with_keys_freed(&updated)), keyboard);
     if updated == existing {
         return Ok(());
     }
@@ -395,9 +414,9 @@ pub fn launch(app: &AppHandle, game: &Game) -> Result<Launched, String> {
         eboot_path(&game.path).ok_or("Couldn't find the game's program file. This folder may be incomplete.")?
     };
 
-    // Before RPCS3's files are written, so one on its way out doesn't save
-    // its own over them.
-    super::end_running(&exe);
+    // Again, since a screen may have asked RPCS3 for its version meanwhile
+    // (`detect_version`), and it runs one copy at a time.
+    crate::backends::end_left_open(app, &super::Rpcs3)?;
     register(app, game)?;
     if let Err(why) = super::game_config::refresh(app, &game.title_id) {
         crate::omoio_log::line(&format!("RPCS3: couldn't bring {}'s settings up to date: {why}", game.title_id));
@@ -452,6 +471,28 @@ pub fn launch(app: &AppHandle, game: &Game) -> Result<Launched, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rpcs3_gets_a_second_try_only_when_it_crashed_without_a_word() {
+        #[cfg(windows)]
+        use std::os::windows::process::ExitStatusExt;
+        #[cfg(unix)]
+        use std::os::unix::process::ExitStatusExt;
+        let runs = |answers: &[(u32, &str)]| {
+            let mut left = answers.iter();
+            let last = once_more_if_silent("Test", || {
+                let (code, log) = left.next().expect("no run more than these");
+                Ok((ExitStatus::from_raw(*code as _), log.to_string()))
+            });
+            (last.unwrap().1, left.len())
+        };
+        let crash = 0xC000_0409;
+        assert_eq!(runs(&[(crash, ""), (crash, "installed")]), ("installed".to_string(), 0));
+        assert_eq!(runs(&[(crash, ""), (crash, ""), (0, "never")]), (String::new(), 1), "twice is enough");
+        assert_eq!(runs(&[(crash, "installed"), (0, "never")]), ("installed".to_string(), 1));
+        assert_eq!(runs(&[(0, ""), (0, "never")]), (String::new(), 1));
+        assert!(once_more_if_silent("Test", || Err(std::io::ErrorKind::NotFound.into())).is_err());
+    }
 
     /// RPCS3 reports a crash on the way out of a headless run even when the
     /// package went in, so success is read from the log. RPCS3 starts the log
@@ -623,6 +664,12 @@ mod tests {
     }
 
     #[test]
+    fn stopping_a_game_is_never_asked_about() {
+        let out = with_exit_unasked("[main_window]\nconfirmationBoxExitGame=true\nconfirmationBoxBootGame=true\n\n[Meta]\nx=2\n");
+        assert_eq!(out.trim_end(), "[main_window]\nconfirmationBoxExitGame=false\nconfirmationBoxBootGame=true\n\n[Meta]\nx=2");
+    }
+
+    #[test]
     fn frees_the_keys_omoio_uses_from_the_game_window() {
         let existing = "[Shortcuts]\ngame_window_toggle_recording=F11\ngame_window_screenshot=F12\n\n[Meta]\nx=2\n";
         let out = with_keys_freed(existing);
@@ -635,6 +682,14 @@ mod tests {
 
         let fresh = with_keys_freed("[GSFrame]\nscreen=0\n");
         assert!(fresh.contains("[Shortcuts]\ngame_window_toggle_recording=\ngame_window_toggle_fullscreen=\n"));
+    }
+
+    #[test]
+    fn puts_rpcs3s_windows_in_english() {
+        let out = with_english("[Localization]\nlanguage=de_DE\n\n[Meta]\nx=2\n");
+        assert_eq!(out, "[Localization]\nlanguage=en\n\n[Meta]\nx=2\n");
+        assert_eq!(with_english(&out), out);
+        assert!(with_english("[Meta]\nx=2\n").ends_with("[Localization]\nlanguage=en\n"));
     }
 
     #[test]
@@ -693,7 +748,7 @@ mod tests {
     #[test]
     fn a_game_played_with_a_toy_starts_with_rpcs3s_window() {
         let toy = |title_id: &str, title: &str| toys::plugged_in(Console::Ps3, title_id, title);
-        assert!(with_main_window(toy("BLUS31006", "Skylanders Giants")));
+        assert!(with_main_window(toy("BLUS30968", "Skylanders Giants")));
         assert!(with_main_window(toy("BLUS30977", "Disney Infinity")));
         assert!(with_main_window(toy("BLES02064", "Disney Infinity [2.0]")));
         assert!(with_main_window(toy("BLJS10323", "Disney Infinity 3.0")));
@@ -754,7 +809,7 @@ fn boot_refusal(log: &str) -> Option<&'static str> {
         return None;
     }
     Some(
-        crate::core::ending::early_end(crate::core::console::Console::Ps3, log, false, false)
+        crate::core::ending::early_end(crate::core::console::Console::Ps3, log, false, None)
             .unwrap_or("RPCS3 couldn't start the game. The Logs page has its reason."),
     )
 }
@@ -783,6 +838,38 @@ fn key_refusal(log: &str) -> Option<&'static str> {
     }
 }
 
+/// Runs RPCS3 without a window to install `file`, and gives how it ended and
+/// what it logged. `what` is what Omoio's own log calls it.
+pub(super) fn headless(app: &AppHandle, what: &str, flag: &str, file: &Path) -> std::io::Result<(ExitStatus, String)> {
+    let exe = super::exe_path(app).map_err(std::io::Error::other)?;
+    let log = super::log_path(app).map_err(std::io::Error::other)?;
+    once_more_if_silent(what, || {
+        let started = std::time::SystemTime::now();
+        let ended = super::command(&exe).arg("--headless").arg(flag).arg(file).status()?;
+        Ok((ended, this_run(&log, started)))
+    })
+}
+
+/// The first start ever of a fresh RPCS3 crashes on its way out and leaves no
+/// log, whether or not what it was given went in (0.0.44-20783, tried with
+/// the firmware 25 December 2026). The next one writes it, so that one can be
+/// believed.
+fn once_more_if_silent(
+    what: &str,
+    mut run: impl FnMut() -> std::io::Result<(ExitStatus, String)>,
+) -> std::io::Result<(ExitStatus, String)> {
+    let (ended, said) = run()?;
+    if !says_nothing(&said, ended.success()) {
+        return Ok((ended, said));
+    }
+    crate::omoio_log::line(&format!("{what}: RPCS3 wrote no log ({ended}), so once more"));
+    run()
+}
+
+pub(super) fn says_nothing(log: &str, ended_well: bool) -> bool {
+    log.is_empty() && !ended_well
+}
+
 /// Hands a downloaded update to RPCS3 to install.
 ///
 /// `--installpkg` is RPCS3's own flag, confirmed against the installed build's
@@ -801,17 +888,10 @@ pub fn install_package(app: &AppHandle, package: &std::path::Path) -> Result<(),
     }
     super::refuse_while_running(app)?;
 
-    let log = super::log_path(app)?;
-    let started = std::time::SystemTime::now();
-
-    super::command(&exe)
-        .arg("--headless")
-        .arg("--installpkg")
-        .arg(package)
-        .status()
-        .map_err(|e| e.to_string())?;
-
-    let written = this_run(&log, started);
+    let (ended, written) = headless(app, "Package", "--installpkg", package).map_err(|e| {
+        crate::omoio_log::line(&format!("Package: couldn't run RPCS3: {e}"));
+        "RPCS3 couldn't install that package.".to_string()
+    })?;
     let name = package.file_name().unwrap_or_default().to_string_lossy();
     if written
         .lines()
@@ -828,6 +908,7 @@ pub fn install_package(app: &AppHandle, package: &std::path::Path) -> Result<(),
             "This update follows on from version {wanted}. Install that one first."
         ));
     }
+    crate::omoio_log::line(&format!("Package: not installed ({ended})"));
     Err("RPCS3 couldn't install that package.".to_string())
 }
 
@@ -864,7 +945,7 @@ fn target_version(log: &str) -> Option<String> {
 /// straight past a shorter new log and reported a package that went in
 /// perfectly as refused. A log older than `started` is from before: RPCS3
 /// never got as far as writing one, and it says nothing about this run.
-fn this_run(log: &std::path::Path, started: std::time::SystemTime) -> String {
+pub(super) fn this_run(log: &std::path::Path, started: std::time::SystemTime) -> String {
     let fresh = std::fs::metadata(log)
         .and_then(|meta| meta.modified())
         .is_ok_and(|modified| modified >= started);

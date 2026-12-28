@@ -9,18 +9,19 @@
 //! Core/ConfigLoaders/GameConfigLoader.cpp lines 106 to 121). Dolphin's own
 //! window for one game writes these same settings there (DolphinQt/Config/
 //! Graphics/GeneralWidget.cpp and EnhancementsWidget.cpp, `m_game_layer`).
-//! The keys and values are in Core/Config/GraphicsSettings.cpp lines 16, 89
-//! to 91 and 110, and Core/Config/MainSettings.cpp line 250. All in Dolphin
-//! 2609a, read 22 December 2026.
+//! The keys and values are in Core/Config/GraphicsSettings.cpp lines 16, 69,
+//! 89 to 91, 110, 144 and 213, and Core/Config/MainSettings.cpp lines 243, 244 and
+//! 250. All in Dolphin 2609a, read 22, 24 and 25 December 2026.
 
 use super::{ini, packs};
-use crate::core::game_settings::{Chosen, Setting};
+use crate::core::game_settings::{Chosen, GameSettings, Lighter, Setting};
 use crate::core::picture::{Picture, Screen};
 use tauri::AppHandle;
 
 /// A setting on offer. Each choice is the word the sheet shows and what is
 /// written for it, a value for each of `keys` in order.
 struct Offered {
+    group: &'static str,
     section: &'static str,
     keys: &'static [&'static str],
     label: &'static str,
@@ -29,17 +30,20 @@ struct Offered {
     values: &'static [&'static [&'static str]],
 }
 
-const OFFERED: [Offered; 5] = [
+const OFFERED: [Offered; 9] = [
     Offered {
+        group: GROUP,
         section: "Video_Settings",
         keys: &["InternalResolution"],
         label: "Resolution",
         hint: "How many times the console's own resolution the game is drawn at. Left on default, it is the one \
-               Omoio picked for your screen. If the picture has lines or seams in it, try 1x.",
+               Omoio picked for your screen. If the picture has seams in it, try 1x. For lines in cutscenes, try \
+               Manual texture sampling.",
         choices: &["1x", "2x", "3x", "4x", "5x", "6x", "7x", "8x"],
         values: &[&["1"], &["2"], &["3"], &["4"], &["5"], &["6"], &["7"], &["8"]],
     },
     Offered {
+        group: GROUP,
         section: "Video_Hardware",
         keys: &["VSync"],
         label: "VSync",
@@ -51,6 +55,7 @@ const OFFERED: [Offered; 5] = [
     // As `ShaderCompilationMode` numbers them (VideoCommon/VideoConfig.h
     // lines 43 to 49), named as Dolphin's window names them.
     Offered {
+        group: GROUP,
         section: "Video_Settings",
         keys: &["ShaderCompilationMode"],
         label: "Shader compilation",
@@ -64,6 +69,7 @@ const OFFERED: [Offered; 5] = [
     // graphics card can't do is played without
     // (`VideoConfig::VerifyValidity`, VideoCommon/VideoConfig.cpp line 213).
     Offered {
+        group: GROUP,
         section: "Video_Settings",
         keys: &["MSAA", "SSAA"],
         label: "Anti-aliasing",
@@ -79,10 +85,66 @@ const OFFERED: [Offered; 5] = [
             &["8", "True"],
         ],
     },
+    // As `AnisotropicFilteringMode` numbers them (VideoCommon/VideoConfig.h
+    // line 58). Dolphin's window says it "might cause issues in a small number
+    // of games" and is "disabled when Manual Texture Sampling is enabled"
+    // (DolphinQt/Config/Graphics/EnhancementsWidget.cpp lines 457 on).
+    Offered {
+        group: GROUP,
+        section: "Video_Enhancements",
+        keys: &["MaxAnisotropy"],
+        label: "Anisotropic filtering",
+        hint: "Sharpens ground and walls seen at an angle. It does nothing while Manual texture sampling is on. If \
+               something in the picture looks wrong with it, go back to default.",
+        choices: &["1x", "2x", "4x", "8x", "16x"],
+        values: &[&["0"], &["1"], &["2"], &["3"], &["4"]],
+    },
+    // Dolphin's "Load Custom Textures". They are read as the game starts, from
+    // the folder textures.rs gives.
+    Offered {
+        group: GROUP,
+        section: "Video_Settings",
+        keys: &["HiresTextures"],
+        label: "Your own textures",
+        hint: "Draws the game with texture files of your own in place of its own. They go in a folder for this \
+               game, which its settings in Omoio's window open. Omoio comes with none. Large ones can make the \
+               game stutter.",
+        choices: &["Off", "On"],
+        values: &[&["False"], &["True"]],
+    },
+    // Dolphin's window has this the other way round from its file: Manual
+    // Texture Sampling ticked is `FastTextureSampling = False`, and "can fix
+    // graphical issues in some games on certain GPUs, most commonly vertical
+    // lines on FMVs" (DolphinQt/Config/Graphics/AdvancedWidget.cpp lines 226
+    // and 383). NVIDIA's and Intel's cards draw them in Trap Team and Spyro's
+    // Adventure (pull request 12059 to Dolphin).
+    //
+    // Only ever the player's choice. 0.5.1 had it on for the Wii Skylanders
+    // games, and a player's Spyro's Adventure crawled on an RTX 5060. Each
+    // shader then holds the whole sampling written out (VideoCommon/
+    // PixelShaderGen.cpp from line 471), which took Windows' compiler 25 times
+    // as long or more in shaders written after Dolphin's, and about 10 times
+    // or more at 1x, where Dolphin writes a shorter one
+    // (`ManualTextureSamplingWithCustomTextureSizes`, VideoCommon/
+    // VideoConfig.h). A shader that isn't ready as it is needed keeps the game
+    // waiting (`GetPipelineForUid`, VideoCommon/ShaderCache.cpp), however fast
+    // the graphics card. That player's log has over 1200 made in seven minutes,
+    // some of which may have been made in the background.
+    Offered {
+        group: GROUP,
+        section: "Video_Hacks",
+        keys: &["FastTextureSampling"],
+        label: "Manual texture sampling",
+        hint: "Try On if a game's cutscenes have lines across them, which some graphics cards draw. It can make the \
+               game very slow. If it does, set it back to Off.",
+        choices: &["Off", "On"],
+        values: &[&["True"], &["False"]],
+    },
     // By each backend's `CONFIG_NAME` (VideoBackends/*/VideoBackend.h).
     // Direct3D 11 is Dolphin's default on Windows (`GetDefaultVideoBackend`,
     // VideoCommon/VideoBackendBase.cpp).
     Offered {
+        group: GROUP,
         section: "Core",
         keys: &["GFXBackend"],
         label: "Graphics backend",
@@ -91,10 +153,25 @@ const OFFERED: [Offered; 5] = [
         choices: &["Direct3D 11", "Direct3D 12", "Vulkan", "OpenGL"],
         values: &[&["D3D"], &["D3D12"], &["Vulkan"], &["OGL"]],
     },
+    // Dolphin's "Emulated CPU Clock Override", whose slider goes from 1% to
+    // 500% (DolphinQt/Settings/AdvancedPane.cpp line 159, its words from line
+    // 179 on). Only for a faster one: a slower one makes the console itself
+    // slow, and Dolphin's warning is the same for both.
+    Offered {
+        group: PROCESSOR,
+        section: "Core",
+        keys: &["OverclockEnable", "Overclock"],
+        label: "Console's CPU speed",
+        hint: "A faster one can help a game that drops frames while Dolphin runs at full speed, but it asks more of \
+               your PC, and it can break the game or make it glitch.",
+        choices: &["125%", "150%", "200%"],
+        values: &[&["True", "1.25"], &["True", "1.5"], &["True", "2.0"]],
+    },
 ];
 
-/// The sheet's one group for them.
+/// The sheet's groups for them.
 pub const GROUP: &str = "Graphics";
+pub const PROCESSOR: &str = "CPU";
 
 const NOT_SAVED: &str = "Couldn't save this game's settings.";
 
@@ -140,7 +217,7 @@ pub fn options() -> Vec<Setting> {
         .iter()
         .map(|offered| Setting {
             key: offered.id(),
-            group: GROUP.to_string(),
+            group: offered.group.to_string(),
             name: offered.keys[0].to_string(),
             label: offered.label.to_string(),
             hint: offered.hint.to_string(),
@@ -191,8 +268,7 @@ pub fn read(app: &AppHandle, title_id: &str) -> Result<Chosen, String> {
     Ok(chosen_in(&packs::own_file(app, id)?))
 }
 
-/// How large this game is drawn, as one choice over its Resolution. `None`
-/// where the screen and the card leave nothing to choose.
+/// How large this game is drawn, as one choice over its Resolution.
 pub fn picture(app: &AppHandle, title_id: &str, screen: &Screen) -> Option<Picture> {
     let own = packs::own_file(app, super::controllers::game_id(title_id)?).ok()?;
     let every = ini::read(&super::install::user_dir(app).ok()?.join("Config").join("GFX.ini")).ok()?;
@@ -215,18 +291,77 @@ fn picture_of(own: &str, every: &str, screen: &Screen) -> Option<Picture> {
         standard: super::settings::size(kept.unwrap_or(every)).value,
         now_size: format!("{} x {}", size.width, size.height),
         now: size.value,
-        choices: super::settings::sizes(screen).choices()?,
+        choices: super::settings::sizes(screen).choices(),
+        to_original: None,
     })
 }
 
-pub fn write(app: &AppHandle, title_id: &str, chosen: &Chosen) -> Result<(), String> {
-    let id = super::controllers::game_id(title_id).ok_or(NOT_SAVED)?;
-    let before = packs::own_file(app, id)?;
-    let after = with(&before, chosen);
-    if after == before {
-        return Ok(());
+/// The settings that can make this game lighter as it is set now.
+pub fn lighter(app: &AppHandle, settings: &GameSettings) -> Vec<Lighter> {
+    let every = super::install::user_dir(app).ok().and_then(|dir| ini::read(&dir.join("Config").join("GFX.ini")).ok());
+    lighter_of(&settings.chosen, &every.unwrap_or_default())
+}
+
+/// Manual texture sampling has "potentially worse performance, especially at
+/// higher internal resolution" (DolphinQt/Config/Graphics/AdvancedWidget.cpp
+/// line 390). Specialized shaders, Dolphin's default, stutter as they are
+/// made, and Hybrid "in the best case" takes that away "while having minimal
+/// performance impact, but results depend on video driver behavior"
+/// (GeneralWidget.cpp lines 287 on, 2609a, read 25 December 2026).
+fn lighter_of(chosen: &Chosen, every: &str) -> Vec<Lighter> {
+    // The game's own, then every game's.
+    let now = |offered: &Offered, section: &str, standard: &'static str| -> String {
+        let of_every = || {
+            let value = ini::get(every, section, offered.keys[0])?;
+            Some(offered.choices[offered.values.iter().position(|values| same(&value, values[0]))?])
+        };
+        let own = chosen.get(&offered.id()).map(String::as_str);
+        own.or_else(of_every).unwrap_or(standard).to_string()
+    };
+    let mut found = Vec::new();
+    for offered in &OFFERED {
+        match offered.keys[0] {
+            "FastTextureSampling" if now(offered, "Hacks", "Off") == "On" => found.push(Lighter {
+                id: "cutscenes",
+                key: offered.id(),
+                to: "Off",
+                name: "Fix for lines in cutscenes",
+                now: "On",
+                text: "It can slow the game down. Without it, some graphics cards draw lines across the cutscenes.",
+                button: "Switch it off",
+                done: "The fix is off.",
+            }),
+            "ShaderCompilationMode" if now(offered, "Settings", "Specialized") == "Specialized" => found.push(Lighter {
+                id: "shaders",
+                key: offered.id(),
+                to: "Hybrid ubershaders",
+                name: "Shader compilation",
+                now: "Specialized (Dolphin's default)",
+                text: "If the game stutters when something new appears, Hybrid ubershaders can take that away. How well it works depends on the graphics card's driver.",
+                button: "Try it",
+                done: "Hybrid ubershaders are on.",
+            }),
+            _ => {}
+        }
     }
-    packs::save_own_file(app, id, &after).map_err(|_| NOT_SAVED.to_string())
+    found
+}
+
+pub fn write(app: &AppHandle, title_id: &str, revision: Option<u16>, chosen: &Chosen) -> Result<(), String> {
+    let id = super::controllers::game_id(title_id).ok_or(NOT_SAVED)?;
+    packs::change_own_file(app, id, revision, |files| Ok(with(files.own_text(), chosen)))
+}
+
+/// What a frame rate picked for the game does to two of these settings.
+pub fn beside_a_frame_rate(options: &mut [Setting]) {
+    for option in options {
+        let more = match option.name.as_str() {
+            "VSync" => "On, a frame rate above the screen's slows the whole game down.",
+            "OverclockEnable" => "Left on default, it is 150% while a frame rate is picked.",
+            _ => continue,
+        };
+        option.hint = format!("{} {more}", option.hint);
+    }
 }
 
 #[cfg(test)]
@@ -246,6 +381,26 @@ mod tests {
     }
 
     #[test]
+    fn only_a_setting_that_would_change_something_is_offered_as_lighter() {
+        const SHADERS: &str = "Video_Settings\nShaderCompilationMode";
+        const SAMPLING: &str = "Video_Hacks\nFastTextureSampling";
+        let ids = |own: &[(&str, &str)], every: &str| {
+            let found = lighter_of(&chosen(own), every);
+            for each in &found {
+                let offered = OFFERED.iter().find(|offered| offered.id() == each.key).unwrap();
+                assert!(offered.choices.contains(&each.to), "{}", each.to);
+            }
+            found.into_iter().map(|each| each.id).collect::<Vec<_>>().join(" ")
+        };
+        assert_eq!(ids(&[], ""), "shaders");
+        assert_eq!(ids(&[(SAMPLING, "On")], ""), "shaders cutscenes");
+        assert_eq!(ids(&[(SHADERS, "Hybrid ubershaders")], ""), "");
+        assert_eq!(ids(&[(SHADERS, "Specialized")], ""), "shaders");
+        // Set for every game in Dolphin's own window.
+        assert_eq!(ids(&[], "[Settings]\nShaderCompilationMode = 2\n[Hacks]\nFastTextureSampling = False\n"), "cutscenes");
+    }
+
+    #[test]
     fn every_choice_reads_back_as_itself() {
         for offered in &OFFERED {
             for choice in offered.choices {
@@ -253,6 +408,27 @@ mod tests {
                 assert_eq!(chosen_in(&with("", &picked)), picked);
             }
         }
+    }
+
+    /// Dolphin's arguments name its graphics settings `Graphics.Section.Key`
+    /// (Common/Config/Config.cpp). Manual texture sampling given that way made
+    /// Spyro's Adventure crawl on a fast card, in 0.5.1.
+    #[test]
+    fn a_game_starts_with_no_graphics_setting_the_player_didnt_choose() {
+        for source in [include_str!("mod.rs"), include_str!("game_config.rs")] {
+            let shipped = source.split("#[cfg(test)]").next().unwrap();
+            assert!(!shipped.contains("\"Graphics."), "one is given to Dolphin as a game starts");
+        }
+        // Nor through the file every game reads.
+        let every_game = super::super::settings::EVERY_GAME_GRAPHICS;
+        assert!(every_game.iter().all(|(_, key, _)| !OFFERED.iter().any(|offered| offered.keys.contains(key))));
+    }
+
+    #[test]
+    fn manual_sampling_is_dolphins_fast_sampling_the_other_way_round() {
+        let with_it = |choice: &str| with("", &chosen(&[("Video_Hacks\nFastTextureSampling", choice)]));
+        assert_eq!(ini::get(&with_it("On"), "Video_Hacks", "FastTextureSampling").as_deref(), Some("False"));
+        assert_eq!(ini::get(&with_it("Off"), "Video_Hacks", "FastTextureSampling").as_deref(), Some("True"));
     }
 
     #[test]
@@ -278,6 +454,22 @@ mod tests {
     }
 
     #[test]
+    fn the_cpu_runs_as_the_console_did_until_a_speed_is_picked() {
+        const SPEED: &str = "Core\nOverclockEnable";
+        let before = "[Core]\nEnableCheats = True\n";
+        assert!(chosen_in(before).is_empty());
+        let after = with(before, &chosen(&[(SPEED, "150%")]));
+        assert_eq!(ini::get(&after, "Core", "OverclockEnable").as_deref(), Some("True"));
+        assert_eq!(ini::get(&after, "Core", "Overclock").as_deref(), Some("1.5"));
+        assert_eq!(with(&after, &Chosen::new()), before, "both are gone again");
+        // One the player wrote that isn't on offer, or switched off, is theirs.
+        for own in ["[Core]\nOverclockEnable = True\nOverclock = 0.75\n", "[Core]\nOverclockEnable = False\nOverclock = 1.5\n"] {
+            assert!(chosen_in(own).is_empty());
+            assert_eq!(with(own, &Chosen::new()), own);
+        }
+    }
+
+    #[test]
     fn packs_and_controllers_in_the_same_file_stay() {
         let before = "[Controls]\r\nWiimoteProfile1 = Omoio SSPP52 1\r\n[OnFrame_Enabled]\r\n$Fix startup hang\r\n[Core]\r\nEnableCheats = True\r\n[Video_Settings]\r\nEnableMods = True\r\n";
         let picked = chosen(&[
@@ -291,6 +483,29 @@ mod tests {
         assert_eq!(ini::get(&after, "Video_Settings", "SSAA").as_deref(), Some("True"));
         assert_eq!(chosen_in(&after), picked);
         assert_eq!(with(&after, &Chosen::new()), before, "back on default, the file is as it was");
+    }
+
+    #[test]
+    fn textures_of_the_players_own_wait_for_the_player() {
+        const TEXTURES: &str = "Video_Settings\nHiresTextures";
+        assert!(!with("", &Chosen::new()).contains("HiresTextures"));
+        let on = with("", &chosen(&[(TEXTURES, "On")]));
+        assert_eq!(ini::get(&on, "Video_Settings", "HiresTextures").as_deref(), Some("True"));
+        assert_eq!(chosen_in(&on), chosen(&[(TEXTURES, "On")]));
+        assert!(!with(&on, &Chosen::new()).contains("HiresTextures"));
+    }
+
+    #[test]
+    fn filtering_is_written_as_dolphin_numbers_it() {
+        const FILTERING: &str = "Video_Enhancements\nMaxAnisotropy";
+        for (choice, value) in [("1x", "0"), ("2x", "1"), ("4x", "2"), ("8x", "3"), ("16x", "4")] {
+            let after = with("", &chosen(&[(FILTERING, choice)]));
+            assert_eq!(ini::get(&after, "Video_Enhancements", "MaxAnisotropy").as_deref(), Some(value));
+        }
+        // Dolphin's own default, written out, is no choice.
+        let default = "[Video_Enhancements]\nMaxAnisotropy = -1\n";
+        assert!(chosen_in(default).is_empty());
+        assert_eq!(with(default, &Chosen::new()), default);
     }
 
     #[test]

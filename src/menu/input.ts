@@ -1,6 +1,8 @@
 import { getSettings, padsConnected, padsHeld, portalButton, type Pad, type PadFamily } from "../api";
-import { nameOf, showButtonsAs } from "../components/padNames";
+import { nameOf, showButtonsAs, shownFamily } from "../components/padNames";
 import { node } from "./dom";
+import { showText } from "./text";
+import { t } from "../language";
 
 /// The keys and the pad in a menu over a game, the same in every menu: what
 /// each key does, how a held direction repeats, and the names the menu gives
@@ -18,6 +20,10 @@ const MENU_KEY = "Tab";
 /// button, P, pairs.
 export const HOLD = "North held";
 
+/// Opens how the menu looks (view.ts): the right stick pressed in, the one
+/// button every kind of pad has that no menu used.
+export const VIEW = "RS";
+
 /// The keys that do each place's job, as the menus' own key handler maps
 /// them (the keydown listener in `drive`, below), named as Big Picture
 /// names the same keys (src/bigpicture/keys.ts). Backspace and Delete both
@@ -27,23 +33,27 @@ export const HOLD = "North held";
 const KEYS: Record<string, string> = {
   South: "Enter",
   East: "Esc",
-  West: "Backspace",
+  West: t("Backspace"),
   North: "P",
   [HOLD]: "Y",
   LB: "Q",
   RB: "E",
   Start: "F2",
+  Back: "I",
   RT: "F3",
   LT: "L",
-  Dpad: "Arrows",
+  [VIEW]: "V",
+  Dpad: t("Arrows"),
 };
 
 /// A direction held down keeps moving after a pause, as on a console.
 const REPEAT_AFTER = 380;
 const REPEAT_EVERY = 140;
 
-/// Does Start's job on a pad whose Start opens the menu.
+/// Does the job of the button that opens the menu, where that is Start or
+/// the one for how the menu looks.
 const STAND_IN = "LS";
+const stoodInFor = (place: string) => place === opener && (place === "Start" || place === VIEW);
 
 export type Move = "up" | "down" | "left" | "right";
 
@@ -91,8 +101,10 @@ export let keyHeld = false;
 /// the key that does its job, or the button as printed on the pad.
 export function named(place: string): string {
   if (keysNamed) return KEYS[place] ?? place;
-  if (place === "Dpad") return "D-pad";
-  if (place === "Start" && opener === "Start") place = STAND_IN;
+  if (place === "Dpad") return t("D-pad");
+  if (stoodInFor(place)) place = STAND_IN;
+  // The full name is too long for a keycap.
+  if (place === VIEW) return shownFamily(family ?? "generic") === "playstation" ? "R3" : "RS";
   return nameOf(family ?? "generic", place === HOLD ? "North" : place);
 }
 
@@ -111,6 +123,7 @@ export function openedBy(what: string) {
 export async function readButtons() {
   const [settings, button] = await Promise.all([getSettings().catch(() => null), portalButton().catch(() => "")]);
   showButtonsAs(settings?.buttons_shown_as);
+  showText(settings?.big_picture_text ?? "standard");
   opener = button;
 }
 
@@ -137,11 +150,15 @@ async function pressedPad() {
 /// what a click on it does.
 export type Hint = [place: string, words: string, press?: () => void];
 
+/// The face buttons that do something to what is picked. Such a hint, when it
+/// comes first, is the one shown loudest.
+const DOES = ["South", "West", "North", HOLD];
+
 /// The buttons and what each does. With `closing`, East closes the menu.
 export function hintRow(hints: Hint[], closing: boolean): HTMLElement {
   const row = node("div", "portal-hints");
-  for (const [input, words, press] of hints) {
-    const hint = node(press ? "button" : "span", "portal-hint");
+  for (const [index, [input, words, press]] of hints.entries()) {
+    const hint = node(press ? "button" : "span", index === 0 && DOES.includes(input) ? "portal-hint main" : "portal-hint");
     if (press) {
       hint.tabIndex = -1;
       hint.onclick = press;
@@ -151,8 +168,10 @@ export function hintRow(hints: Hint[], closing: boolean): HTMLElement {
     // the pad's button does, and so does Insert (MENU_KEY and
     // SECOND_MENU_KEY in src-tauri/src/portal_menu.rs), for a player whose
     // pad Omoio can't read, so it is named where the menu says how to close.
-    if (input === "East" && closing) hint.append(node("span", "portal-or", "or"), node("kbd", "", MENU_KEY));
+    if (input === "East" && closing) hint.append(node("span", "portal-or", t("or ## between two keys")), node("kbd", "", MENU_KEY));
     hint.append(words);
+    // One that names a figure can be cut short (portal.css).
+    hint.classList.toggle("long", words.length > 24);
     row.appendChild(hint);
   }
   return row;
@@ -211,7 +230,7 @@ export function drive(menu: Page) {
         if (!held.has(input)) {
           downSince.set(input, time);
           if (keysNamed) await pressedPad();
-          page.press(input === STAND_IN && opener === "Start" ? "Start" : input);
+          page.press(input === STAND_IN && stoodInFor(opener) ? opener : input);
         } else if (
           MOVES[input] &&
           time - (downSince.get(input) ?? time) > REPEAT_AFTER &&
@@ -271,6 +290,12 @@ export function drive(menu: Page) {
       // L for last, and F for favourite, which no button on a pad does.
       l: () => page.press("LT"),
       L: () => page.press("LT"),
+      // V for view.
+      v: () => page.press(VIEW),
+      V: () => page.press(VIEW),
+      // I for invite.
+      i: () => page.press("Back"),
+      I: () => page.press("Back"),
       f: () => page.press("Favourite"),
       F: () => page.press("Favourite"),
     };

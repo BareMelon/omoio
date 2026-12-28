@@ -4,7 +4,13 @@ use sysinfo::System;
 #[cfg(windows)]
 use windows::core::PCWSTR;
 #[cfg(windows)]
-use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
+use windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN;
+#[cfg(windows)]
+use windows::Win32::Graphics::Direct3D11::{
+    D3D11CreateDevice, D3D11_FEATURE_D3D11_OPTIONS2, D3D11_FEATURE_DATA_D3D11_OPTIONS2, D3D11_SDK_VERSION,
+};
+#[cfg(windows)]
+use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIAdapter1, IDXGIFactory1, DXGI_ADAPTER_FLAG_SOFTWARE};
 #[cfg(windows)]
 use windows::Win32::Graphics::Gdi::{
     EnumDisplaySettingsW, DEVMODEW, ENUM_CURRENT_SETTINGS,
@@ -16,7 +22,7 @@ pub fn detect() -> HardwareInfo {
         cpu,
         memory,
         gpu: detect_gpu(),
-        display: detect_display(),
+        display: detect_display(None),
     }
 }
 
@@ -29,9 +35,54 @@ pub fn screen(app: &tauri::AppHandle) -> Option<Screen> {
     let on = app.get_webview_window("main").and_then(|window| window.current_monitor().ok().flatten());
     let (width, height) = match on {
         Some(monitor) => (monitor.size().width, monitor.size().height),
-        None => detect_display().map(|display| (display.width, display.height))?,
+        None => detect_display(None).map(|display| (display.width, display.height))?,
     };
     Some(Screen { width, height, graphics_memory })
+}
+
+/// How many pictures a second the screen Omoio's window is on shows, as it is
+/// set in Windows. `None` when Windows doesn't say.
+pub fn refresh_rate(app: &tauri::AppHandle) -> Option<u32> {
+    use tauri::Manager;
+    let on = app.get_webview_window("main").and_then(|window| window.current_monitor().ok().flatten());
+    // Its name is the device Windows knows it by, "\\\\.\\DISPLAY1".
+    let device = on.and_then(|monitor| monitor.name().cloned());
+    whole_rate(detect_display(device.as_deref())?.refresh_hz)
+}
+
+/// Windows leaves out what is after the point, so a screen at 59.94 is at 59.
+/// 0 and 1 stand for "the hardware's default" (DEVMODEW, Microsoft Learn).
+fn whole_rate(hz: u32) -> Option<u32> {
+    match hz {
+        0 | 1 => None,
+        59 | 119 | 143 | 164 | 239 => Some(hz + 1),
+        _ => Some(hz),
+    }
+}
+
+/// What Windows says of the power it runs on. `false` for both where it
+/// doesn't know.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct Power {
+    pub on_battery: bool,
+    pub saving: bool,
+}
+
+#[cfg(windows)]
+pub fn power() -> Power {
+    use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+    let mut status = SYSTEM_POWER_STATUS::default();
+    match unsafe { GetSystemPowerStatus(&mut status) } {
+        Ok(()) => power_of(status.ACLineStatus, status.SystemStatusFlag),
+        Err(_) => Power::default(),
+    }
+}
+
+/// `ACLineStatus` is 0 on battery, 1 plugged in and 255 when unknown.
+/// `SystemStatusFlag` is 1 while Windows saves power (SYSTEM_POWER_STATUS,
+/// Microsoft Learn).
+fn power_of(line: u8, saver: u8) -> Power {
+    Power { on_battery: line == 0, saving: saver == 1 }
 }
 
 fn detect_cpu_and_memory() -> (CpuInfo, MemoryInfo) {
@@ -60,10 +111,51 @@ fn detect_cpu_and_memory() -> (CpuInfo, MemoryInfo) {
 // WMI's Win32_VideoController.AdapterRAM, is a 32-bit field that silently
 // wraps on any card with more than 4 GB of VRAM - which is most of them.
 #[cfg(windows)]
-fn detect_gpu() -> Option<GpuInfo> {
+pub fn detect_gpu() -> Option<GpuInfo> {
+    best_adapter().map(|(_, gpu)| gpu)
+}
+
+/// Whether the graphics card has no memory of its own and shares the
+/// processor's, which its size alone doesn't say: such a card can be given
+/// gigabytes. Asked of Direct3D once, since that starts the card's driver.
+/// `None` when Windows doesn't say.
+#[cfg(windows)]
+pub fn shares_memory() -> Option<bool> {
+    static SHARES: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    *SHARES.get_or_init(|| {
+        let (adapter, _) = best_adapter()?;
+        let mut device = None;
+        let mut told = D3D11_FEATURE_DATA_D3D11_OPTIONS2::default();
+        unsafe {
+            D3D11CreateDevice(
+                &adapter,
+                D3D_DRIVER_TYPE_UNKNOWN,
+                Default::default(),
+                Default::default(),
+                None,
+                D3D11_SDK_VERSION,
+                Some(&mut device),
+                None,
+                None,
+            )
+            .ok()?;
+            device?
+                .CheckFeatureSupport(
+                    D3D11_FEATURE_D3D11_OPTIONS2,
+                    std::ptr::from_mut(&mut told).cast(),
+                    size_of::<D3D11_FEATURE_DATA_D3D11_OPTIONS2>() as u32,
+                )
+                .ok()?;
+        }
+        Some(told.UnifiedMemoryArchitecture.as_bool())
+    })
+}
+
+#[cfg(windows)]
+fn best_adapter() -> Option<(IDXGIAdapter1, GpuInfo)> {
     unsafe {
         let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
-        let mut best: Option<GpuInfo> = None;
+        let mut best: Option<(IDXGIAdapter1, GpuInfo)> = None;
 
         for index in 0.. {
             let Ok(adapter) = factory.EnumAdapters1(index) else {
@@ -83,12 +175,10 @@ fn detect_gpu() -> Option<GpuInfo> {
 
             let is_better = best
                 .as_ref()
-                .is_none_or(|b| dedicated_memory_bytes > b.dedicated_memory_bytes);
+                .is_none_or(|(_, b)| dedicated_memory_bytes > b.dedicated_memory_bytes);
             if is_better {
-                best = Some(GpuInfo {
-                    name,
-                    dedicated_memory_bytes,
-                });
+                let vendor_id = desc.VendorId;
+                best = Some((adapter, GpuInfo { name, vendor_id, dedicated_memory_bytes }));
             }
         }
 
@@ -96,13 +186,16 @@ fn detect_gpu() -> Option<GpuInfo> {
     }
 }
 
+/// The main screen without a device.
 #[cfg(windows)]
-fn detect_display() -> Option<DisplayInfo> {
+fn detect_display(device: Option<&str>) -> Option<DisplayInfo> {
+    let device = device.map(windows::core::HSTRING::from);
+    let device = device.as_ref().map_or(PCWSTR::null(), |name| PCWSTR(name.as_ptr()));
     let mut mode = DEVMODEW {
         dmSize: std::mem::size_of::<DEVMODEW>() as u16,
         ..Default::default()
     };
-    let found = unsafe { EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut mode) };
+    let found = unsafe { EnumDisplaySettingsW(device, ENUM_CURRENT_SETTINGS, &mut mode) };
     if found.as_bool() {
         Some(DisplayInfo {
             width: mode.dmPelsWidth,
@@ -114,12 +207,30 @@ fn detect_display() -> Option<DisplayInfo> {
     }
 }
 
-#[cfg(not(windows))]
-fn detect_gpu() -> Option<GpuInfo> {
-    None
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_screen_just_under_a_whole_rate_is_at_it() {
+        assert_eq!([59, 60, 100, 119, 143, 240].map(whole_rate), [60, 60, 100, 120, 144, 240].map(Some));
+        assert_eq!([0, 1].map(whole_rate), [None, None]);
+    }
+
+    #[test]
+    fn only_a_pc_known_to_be_on_battery_is_said_to_be() {
+        assert_eq!(power_of(0, 0), Power { on_battery: true, saving: false });
+        assert_eq!(power_of(0, 1), Power { on_battery: true, saving: true });
+        assert_eq!(power_of(1, 0), Power::default());
+        assert_eq!(power_of(255, 0), Power::default(), "Windows doesn't know");
+    }
 }
 
-#[cfg(not(windows))]
-fn detect_display() -> Option<DisplayInfo> {
-    None
-}
+#[cfg(unix)]
+pub fn detect_gpu() -> Option<GpuInfo> { None }
+#[cfg(unix)]
+pub fn shares_memory() -> Option<bool> { None }
+#[cfg(unix)]
+fn detect_display(_: Option<&str>) -> Option<DisplayInfo> { None }
+#[cfg(unix)]
+pub fn power() -> Power { Power::default() }

@@ -1,13 +1,14 @@
 {
   "name": "omoio",
   "private": true,
-  "version": "0.5.0",
+  "version": "0.6.0",
   "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
+    "test": "node test/run.mjs",
     "tauri": "tauri"
   },
   "dependencies": {

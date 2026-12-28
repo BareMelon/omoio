@@ -27,14 +27,18 @@ import {
   setGameFullscreen,
   showsSkylanders,
 } from "./api";
-import { playAsked, renderBigPicture, sayOverBigPicture } from "./bigpicture/bigPicture";
+import { askOverBigPicture, playAsked, renderBigPicture, sayOverBigPicture } from "./bigpicture/bigPicture";
+import { watchForHeldUp } from "./components/heldUpSheet";
 import { watchPadBatteries } from "./components/padBattery";
 import { showButtonsAs } from "./components/padNames";
 import { dropFirstStart, noticeStarting, showPlayingNote } from "./components/playingBar";
 import { openSetupIfNeeded } from "./components/setupSheet";
 import { updateEmulatorsInBackground } from "./components/emulatorUpdates";
 import { startUpdateChecks } from "./components/omoioUpdate";
+import { watchForRealPortal } from "./components/realPortal";
 import { showWhatsNewOnce } from "./components/whatsNew";
+import { offerLanguageOnce } from "./components/languageOffer";
+import { askForSupportOnce } from "./components/support";
 import { watchForDroppedGames } from "./components/dropZone";
 import { friendScreen } from "./coop/screen";
 import { whileStarting } from "./starts";
@@ -55,10 +59,11 @@ import { renderEmulators } from "./views/emulators";
 import { renderUpdates } from "./views/updates";
 import { renderSystem } from "./views/system";
 import { renderLogs } from "./views/logs";
-import { renderSettings } from "./views/settings";
+import { reopenAfterLanguage, renderSettings } from "./views/settings";
 import { renderSettingsSearch } from "./views/settingsSearch";
 import { emptyState, type View } from "./views/view";
 import { platform } from "./platform";
+import { said, t } from "./language";
 
 /// Every view drawn afresh when something changes. Skylanders, trophies and
 /// playing with a friend are on screens of their own, which keep themselves
@@ -107,6 +112,7 @@ shell.append(
 );
 
 app.append(renderTitlebar(), shell, renderBigPicture());
+reopenAfterLanguage();
 
 let renderToken = 0;
 let pageShown: string | null = null;
@@ -122,13 +128,13 @@ let beforeBigPicture: HTMLElement | null = null;
 /// A page that couldn't be drawn, with the way to try again.
 function failedPage({ view, settingsPage }: AppState): View {
   const entry = RAIL.flatMap(([, entries]) => entries).find((one) => one.view === view && (!one.page || one.page === settingsPage));
-  const content = emptyState("Couldn't show this page", "Something it needs didn't answer.");
+  const content = emptyState(t("Couldn't show this page"), t("Something it needs didn't answer."));
   const again = document.createElement("button");
   again.className = "btn";
-  again.textContent = "Try again";
+  again.textContent = t("Try again");
   again.onclick = () => store.redraw();
   content.append(again);
-  return { title: entry?.label ?? "Catalogue", subtitle: "", content };
+  return { title: entry?.label ?? t("Catalogue"), subtitle: "", content };
 }
 
 store.subscribe((state) => {
@@ -275,17 +281,22 @@ void getSettings().then((settings) => showButtonsAs(settings.buttons_shown_as));
 
 // Covers for games that appeared since the last look, however they came in.
 // RAWG is asked about each game once, so looking again costs nothing for the
-// ones already asked about, and nothing is asked while covers are off.
+// ones already asked about, and nothing is asked while covers are off. The
+// list comes in again by itself as covers are found (onLibraryChanged).
 const coversAskedFor = new Set<string>();
+/// After RAWG didn't answer it is left alone for a while, or every change to
+/// the list would ask a dead connection again.
+const COVERS_AGAIN = 10 * 60 * 1000;
+let coversWaitUntil = 0;
 store.subscribe(({ games }) => {
-  if (!games || games.every((game) => coversAskedFor.has(game.title_id))) return;
-  games.forEach((game) => coversAskedFor.add(game.title_id));
-  const shown = games.filter((game) => game.cover_source === "rawg").length;
-  fetchCovers()
-    .then(async (found) => {
-      if (found > shown) store.setGames(await listGames());
-    })
-    .catch(() => {});
+  if (!games || Date.now() < coversWaitUntil) return;
+  const fresh = games.map((game) => game.title_id).filter((id) => !coversAskedFor.has(id));
+  if (fresh.length === 0) return;
+  fresh.forEach((id) => coversAskedFor.add(id));
+  fetchCovers().catch(() => {
+    coversWaitUntil = Date.now() + COVERS_AGAIN;
+    fresh.forEach((id) => coversAskedFor.delete(id));
+  });
 });
 
 /// Starts the game a desktop shortcut asked for, the way pressing Play on its
@@ -296,7 +307,7 @@ async function playAskedGame(): Promise<void> {
   try {
     titleId = await askedGame();
   } catch (err) {
-    problem = typeof err === "string" ? err : "Couldn't start that game.";
+    problem = typeof err === "string" ? err : t("Couldn't start that game.");
   }
   if (!titleId && !problem) return;
   if (store.get().bigPicture) return playAsked(titleId, problem);
@@ -307,19 +318,19 @@ async function playAskedGame(): Promise<void> {
     // The game running may hold progress nobody has saved, so it is never
     // ended for a shortcut.
     if (playing.title_id === titleId) return;
-    const title = games?.find((game) => game.title_id === titleId)?.title ?? "the other one";
+    const title = games?.find((game) => game.title_id === titleId)?.title;
     if (store.get().playing) {
       // The bar with the answer and Stop is behind a game that fills the
       // screen, and whether one started that way isn't told here.
       await setGameFullscreen(false);
       store.setGameFullscreen(false);
-      return showPlayingNote(problem || `Stop ${playing.title} first, then start ${title}.`);
+      return showPlayingNote(said(problem) || (title ? t("Stop {playing} first, then start {title}.", { playing: playing.title, title }) : t("Stop {playing} first, then start the other one.", { playing: playing.title })));
     }
     store.setView("library");
-    return noticeStarting(problem || `To play ${title} instead, stop ${playing.title} first.`);
+    return noticeStarting(said(problem) || (title ? t("To play {title} instead, stop {playing} first.", { title, playing: playing.title }) : t("To play the other one instead, stop {playing} first.", { playing: playing.title })));
   }
   store.setView("library");
-  if (!titleId) return store.setNotice(problem);
+  if (!titleId) return store.setNotice(said(problem));
   // Imported or added since the list was read.
   if (!games?.some((game) => game.title_id === titleId)) store.setGames(await listGames());
   store.setSelected(titleId);
@@ -341,9 +352,14 @@ void openSetupIfNeeded()
   .catch((err) => console.warn("Couldn't start the game asked for:", err))
   .then(() => showWhatsNewOnce(sayOverBigPicture))
   .catch((err) => console.warn("Couldn't show what's new:", err))
+  .then(offerLanguageOnce)
+  .catch((err) => console.warn("Couldn't offer Windows' language:", err))
+  .then(askForSupportOnce)
+  .catch((err) => console.warn("Couldn't ask for support:", err))
   .then(() => updateEmulatorsInBackground());
 
 watchPadBatteries();
+if (platform.os === "windows") watchForRealPortal({ say: sayOverBigPicture, ask: askOverBigPicture });
 
 // Dragging a game onto the window imports it, the same as the Import button.
 void watchForDroppedGames();
@@ -366,6 +382,7 @@ onPadNotFound(showPlayingNote);
 // Said over the library, which is what shows once the emulator has gone,
 // until the next game starts.
 onGameRefused(({ message, opengl }) => store.setNotice(message, opengl));
+watchForHeldUp();
 onGameStopped((ended) => {
   // The game before this one, stopped to make room for it.
   const { playing } = store.get();
@@ -375,4 +392,5 @@ onGameStopped((ended) => {
   store.setPlaying(null);
   // A game quit from behind Big Picture is no longer waiting there.
   store.setBigPicture({ on: store.get().bigPicture, suspended: false });
+  askForSupportOnce().catch((err) => console.warn("Couldn't ask for support:", err));
 });

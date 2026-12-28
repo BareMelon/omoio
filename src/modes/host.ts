@@ -3,11 +3,14 @@ import {
   runDo,
   runHere,
   runPictures,
+  type Character,
+  type Figure,
   type FigureClass,
   type FigureElement,
   type FigureKind,
   type Here,
   type Member,
+  type Offer,
   type Run,
   type RunAction,
   type RunMember,
@@ -16,10 +19,21 @@ import { lines } from "../components/icons";
 import { image, node, svg } from "../menu/dom";
 import { hintRow } from "../menu/input";
 import type { Notice } from "../menu/notices";
+import { ELEMENT_NAMES } from "../menu/elements";
+import { t } from "../language";
 
 /// What the game modes borrow from the portal menu they are part of
 /// (src/portal.ts), and what their own pages share: the run that is on, its
 /// Skylanders' pictures, and the page that is up over the menu.
+
+/// A figure picked in the menu: the character, and its saved figure when
+/// there is one, otherwise what the emulator makes it from.
+export interface Pick {
+  id: number;
+  name: string;
+  figure?: Figure;
+  offer?: Offer;
+}
 
 export interface Host {
   /// Draws the menu again.
@@ -29,14 +43,26 @@ export interface Host {
   change(saying: Notice, job: () => Promise<{ names: string[] }>, said: () => Notice): Promise<boolean>;
   takeOffSlot(slot: number, name: string): Promise<boolean>;
   /// Puts the player's own saved figures of a Skylander on, and gives the
-  /// slots they went in.
-  putSaved(one: RunMember): Promise<number[] | null>;
+  /// slots they went in: those `picked`, or the ones used last.
+  putSaved(one: RunMember, picked: Pick[]): Promise<number[] | null>;
+  /// What the emulator makes a picked figure from, by the name it shows.
+  characterOf(pick: Pick): Character;
+  /// Says how player 2 joins, when a Skylander just put on may be theirs.
+  /// Whether it did.
+  tellJoining(): boolean;
   /// Whether a slot holds a Skylander that plays, and not a trap, an item or
   /// a Sidekick that only follows.
   plays(slot: number): boolean;
+  /// The player's own Skylanders on the portal that play, a swapper once.
+  skylanders(): { slots: number[]; name: string }[];
+  /// Whether a friend has one of their own on.
+  friendOn(): boolean;
   /// Takes every Skylander off, or everything there is. `false` when one
   /// didn't come off.
   clearPortal(everything: boolean): Promise<boolean>;
+  /// Reads what the portal holds if that isn't known yet. `false` when it
+  /// can't be read, and the notice says so.
+  portalKnown(): Promise<boolean>;
   /// Reads again what the portal holds.
   read(): Promise<void>;
   emblem(into: HTMLElement, element: FigureElement | null, kind: FigureKind | null): void;
@@ -49,6 +75,8 @@ export interface Host {
   up(): void;
   /// Goes to the game modes' tab.
   show(): void;
+  /// Goes to the player's own figures, as the menu opens with no mode on.
+  showOwn(): void;
   close(): void;
 }
 
@@ -58,7 +86,9 @@ export function borrow(from: Host) {
   host = from;
 }
 
-export let here: Here = { run: null, slots: [], others: [], unread: 0 };
+const NOTHING: Here = { run: null, slots: [], others: [], unread: 0, two: false };
+
+export let here: Here = NOTHING;
 
 /// Takes in what Omoio says of the runs, and gets the pictures it doesn't
 /// have yet.
@@ -69,7 +99,7 @@ export function take(now: Here) {
 }
 
 export async function reload() {
-  take(await runHere().catch(() => ({ run: null, slots: [], others: [], unread: 0 })));
+  take(await runHere().catch(() => NOTHING));
 }
 
 /// Does `action` to the run that is on, and gives the run as it was before.
@@ -139,7 +169,7 @@ export function elementLine(element: FigureElement | null): HTMLElement {
 }
 
 export function elementName(element: FigureElement): string {
-  return element[0].toUpperCase() + element.slice(1);
+  return ELEMENT_NAMES.get(element) ?? "";
 }
 
 // ---- the page up over the menu ----
@@ -188,11 +218,7 @@ export function frame(title: string, className: string) {
 /// "2 h 14 min".
 export function duration(seconds: number): string {
   const minutes = Math.floor(seconds / 60);
-  return minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h ${minutes % 60} min`;
-}
-
-export function counted(many: number, one: string): string {
-  return `${many} ${one}${many === 1 ? "" : "s"}`;
+  return minutes < 60 ? t("{n} min", { n: minutes }) : t("{hours} h {minutes} min", { hours: Math.floor(minutes / 60), minutes: minutes % 60 });
 }
 
 export const LOCK = lines("lock");
@@ -208,7 +234,7 @@ export function shape(className: string, path: string): HTMLElement {
 export function lockBadge(): HTMLElement {
   const badge = shape("modes-lock", LOCK);
   badge.setAttribute("role", "img");
-  badge.setAttribute("aria-label", "Not in this run");
+  badge.setAttribute("aria-label", t("Not in this game mode"));
   return badge;
 }
 

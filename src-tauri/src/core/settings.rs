@@ -39,6 +39,9 @@ pub struct Settings {
     /// (backends/cemu/release.rs).
     #[serde(default)]
     pub official_cemu: bool,
+    /// And so was the faster build of its own that is still being tested.
+    #[serde(default)]
+    pub faster_cemu: bool,
     /// The player went back to an earlier RPCS3, which stays until they ask
     /// for the newest one.
     #[serde(default)]
@@ -60,6 +63,10 @@ pub struct Settings {
     /// The version whose news the player was last shown (whats_new.rs).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub seen_version: Option<String>,
+    /// The version whose installer was started last, until the next start has
+    /// seen whether it went in (self_update.rs).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updating_to: Option<String>,
     /// Set once Omoio has sized RPCS3's picture for this machine. It happens
     /// once, so a scale the user picks afterwards is never put back. Kept
     /// from before each emulator was sized on its own, so RPCS3 is not sized
@@ -81,8 +88,8 @@ pub struct Settings {
     /// shipped with the app.
     #[serde(default)]
     pub rawg_key: Option<String>,
-    /// The known fixes already applied, by title id. Each is applied once, so
-    /// one the user switches off afterwards stays off.
+    /// The known fixes already applied, or switched by the user, by title id.
+    /// Each is applied once, so one the user switches off stays off.
     #[serde(default)]
     pub applied_fixes: std::collections::BTreeMap<String, Vec<String>>,
     /// Figure files put on a portal lately, newest first, by file name, so
@@ -105,6 +112,14 @@ pub struct Settings {
     /// Leave the toy menus out of streams, recordings and screenshots.
     #[serde(default)]
     pub hide_menu_from_capture: bool,
+    /// Keep the portal menu's tabs to the figures made for the game being
+    /// played, with the earlier games' in one tab of their own.
+    #[serde(default)]
+    pub own_figures_only: bool,
+    /// Leave the special editions out of the portal menu, but for the ones
+    /// the player has saved.
+    #[serde(default)]
+    pub hide_special_editions: bool,
     /// What this player's friends see them called, once they have said
     /// (coop/).
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -114,6 +129,13 @@ pub struct Settings {
     /// would make the whole file unreadable, and with it every setting.
     #[serde(default)]
     pub toy_guides_seen: Vec<String>,
+    /// Whether Omoio asks to get a real portal ready when it finds one that
+    /// isn't. Off once the player said not to or put Windows' driver back.
+    #[serde(default = "on")]
+    pub ask_about_portal: bool,
+    /// Whether the player has been asked to support Omoio, which is once.
+    #[serde(default)]
+    pub support_asked: bool,
     /// What the mouse turns for a keyboard-and-mouse player, by title id,
     /// in the words the game settings sheet shows. Only games someone chose
     /// for; any other has the one keyboard_pad.rs picks for it.
@@ -131,6 +153,10 @@ pub struct Settings {
     /// words the game settings sheet shows. Only games someone chose for.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub portals: std::collections::BTreeMap<String, String>,
+    /// What was chosen there before every game was set to the player's own
+    /// at once, for when that is switched off again.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub portals_before: std::collections::BTreeMap<String, String>,
     /// Who has the GamePad in a Wii U game, by title id, in the words the
     /// game settings sheet shows. Only games someone chose for.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
@@ -139,11 +165,19 @@ pub struct Settings {
     /// for the next game that has none chosen.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vsync_kept: Option<String>,
+    /// What Omoio wrote over it, so one the player picks in Cemu since is told
+    /// from it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vsync_put: Option<String>,
     /// The language games start in on every console but the 3DS, by core::language's
     /// id. None leaves every emulator as it is and writes nothing anywhere,
     /// so nothing changes for someone who never picks one.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub game_language: Option<String>,
+    /// The language Omoio itself is in, by own_language.rs' id, or "windows".
+    /// None until it was picked, offered or settled by set-up.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub omoio_language: Option<String>,
     /// What the emulators' own files held before a game language first
     /// replaced it, by emulator ("rpcs3": config.yml's Language, "cemu":
     /// settings.xml's console_language), put back once the setting is on its
@@ -156,6 +190,10 @@ pub struct Settings {
     /// name it, so it is remembered here.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub region: Option<String>,
+    /// The controller setups made in RPCS3 the player was told a game plays
+    /// on, by their file among RPCS3's (rpcs3/controllers.rs).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub rpcs3_setups_told: Vec<String>,
     /// The kind of pad every pad's buttons are named and drawn as: "xbox",
     /// "playstation" or "nintendo". None goes by the pad Windows reports,
     /// which DS4Windows and Steam make an Xbox one whatever is in the hand.
@@ -214,12 +252,14 @@ impl Default for Settings {
             auto_update: true,
             auto_update_emulators: true,
             official_cemu: false,
+            faster_cemu: false,
             hold_rpcs3: false,
             show_skylanders: true,
             keep_sessions: default_keep_sessions(),
             set_up: false,
             window: None,
             seen_version: None,
+            updating_to: None,
             tuned: false,
             tuned_scale: None,
             tuned_for: Vec::new(),
@@ -231,17 +271,25 @@ impl Default for Settings {
             recent_toypad: Vec::new(),
             portal_button: default_portal_button(),
             hide_menu_from_capture: false,
+            own_figures_only: false,
+            hide_special_editions: false,
             friends_see: None,
             toy_guides_seen: Vec::new(),
+            ask_about_portal: true,
+            support_asked: false,
             mouse_aims: Default::default(),
             vsyncs: Default::default(),
             wii_remotes: Default::default(),
             portals: Default::default(),
+            portals_before: Default::default(),
             gamepads: Default::default(),
             vsync_kept: None,
+            vsync_put: None,
             game_language: None,
+            omoio_language: None,
             language_kept: Default::default(),
             region: None,
+            rpcs3_setups_told: Vec::new(),
             buttons_shown_as: None,
             unopened: false,
         }
@@ -361,12 +409,14 @@ mod tests {
             auto_update: false,
             auto_update_emulators: false,
             official_cemu: true,
+            faster_cemu: true,
             hold_rpcs3: true,
             show_skylanders: false,
             keep_sessions: 5,
             set_up: true,
             window: Some(WindowPlace { x: -1700, y: 100, width: 1280, height: 820, maximized: true }),
             seen_version: Some("0.5.0".to_string()),
+            updating_to: Some("0.6.1".to_string()),
             tuned: true,
             tuned_scale: Some(200),
             tuned_for: vec!["Dolphin".to_string()],
@@ -378,17 +428,25 @@ mod tests {
             recent_toypad: Vec::new(),
             portal_button: "Back".to_string(),
             hide_menu_from_capture: true,
+            own_figures_only: true,
+            hide_special_editions: true,
             friends_see: Some("Mia".to_string()),
             toy_guides_seen: vec!["skylanders".to_string()],
+            ask_about_portal: false,
+            support_asked: true,
             mouse_aims: [("0005000010181f00".to_string(), "Right stick".to_string())].into(),
             vsyncs: [("0005000010181f00".to_string(), "On".to_string())].into(),
             wii_remotes: [("SUKE01".to_string(), "Remote held sideways".to_string())].into(),
             portals: [("SSPP52".to_string(), "My own portal".to_string())].into(),
+            portals_before: [("SSPP52".to_string(), "Omoio's portal".to_string())].into(),
             gamepads: [("0005000010181f00".to_string(), "Player 2".to_string())].into(),
             vsync_kept: Some("0".to_string()),
+            vsync_put: Some("1".to_string()),
             game_language: Some("de".to_string()),
+            omoio_language: Some("de".to_string()),
             language_kept: [("rpcs3".to_string(), "English (UK)".to_string())].into(),
             region: Some("eu-en".to_string()),
+            rpcs3_setups_told: vec!["global/Wheel.yml".to_string()],
             buttons_shown_as: Some("playstation".to_string()),
             unopened: false,
         };
@@ -402,14 +460,20 @@ mod tests {
         assert_eq!(loaded.window, settings.window);
         assert_eq!(loaded.big_picture_text, "larger");
         assert_eq!(loaded.seen_version.as_deref(), Some("0.5.0"));
+        assert_eq!(loaded.updating_to.as_deref(), Some("0.6.1"));
         assert!(loaded.show_fps);
         assert_eq!(loaded.buttons_shown_as.as_deref(), Some("playstation"));
         assert!(loaded.hide_menu_from_capture);
+        assert!(loaded.own_figures_only);
+        assert!(loaded.hide_special_editions);
         assert_eq!(loaded.friends_see.as_deref(), Some("Mia"));
         assert_eq!(loaded.toy_guides_seen, ["skylanders"]);
+        assert!(!loaded.ask_about_portal);
+        assert!(loaded.support_asked);
         assert!(!loaded.auto_update);
         assert!(!loaded.auto_update_emulators);
         assert!(loaded.official_cemu);
+        assert!(loaded.faster_cemu);
         assert!(loaded.hold_rpcs3);
         assert!(!loaded.show_skylanders);
         assert_eq!(loaded.keep_sessions, 5);
@@ -418,12 +482,16 @@ mod tests {
         assert_eq!(loaded.mouse_aims["0005000010181f00"], "Right stick");
         assert_eq!(loaded.wii_remotes["SUKE01"], "Remote held sideways");
         assert_eq!(loaded.portals["SSPP52"], "My own portal");
+        assert_eq!(loaded.portals_before["SSPP52"], "Omoio's portal");
+        assert_eq!(loaded.vsync_put.as_deref(), Some("1"));
         assert_eq!(loaded.gamepads["0005000010181f00"], "Player 2");
         assert_eq!(loaded.recent_figures, ["Whirlwind.sky"]);
         assert_eq!(loaded.recent_infinity, ["Mr. Incredible.bin"], "each menu's own");
         assert_eq!(loaded.game_language.as_deref(), Some("de"));
+        assert_eq!(loaded.omoio_language.as_deref(), Some("de"));
         assert_eq!(loaded.language_kept["rpcs3"], "English (UK)");
         assert_eq!(loaded.region.as_deref(), Some("eu-en"));
+        assert_eq!(loaded.rpcs3_setups_told, ["global/Wheel.yml"]);
         let text = std::fs::read_to_string(&path).unwrap();
         assert!(!text.contains("recent_toypad"), "an empty list isn't written");
         let _ = std::fs::remove_file(&path);
@@ -453,10 +521,14 @@ mod tests {
         assert!(!loaded.start_in_big_picture);
         assert!(loaded.copy_saves_after_play, "on until switched off");
         assert!(!loaded.hide_menu_from_capture);
+        assert!(!loaded.own_figures_only, "off until switched on");
+        assert!(!loaded.hide_special_editions, "off until switched on");
         assert_eq!(loaded.friends_see, None);
         assert!(loaded.toy_guides_seen.is_empty());
+        assert!(loaded.ask_about_portal, "on until switched off");
+        assert!(!loaded.support_asked);
         assert!(loaded.auto_update && loaded.auto_update_emulators, "on until switched off");
-        assert!(!loaded.official_cemu, "Omoio's own build unless chosen otherwise");
+        assert!(!loaded.official_cemu && !loaded.faster_cemu, "Omoio's usual build unless chosen otherwise");
         assert!(!loaded.hold_rpcs3);
         assert!(loaded.show_skylanders, "on until switched off");
         assert_eq!(loaded.keep_sessions, 20, "missing values fall back to the default");

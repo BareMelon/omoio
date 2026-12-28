@@ -171,6 +171,7 @@ pub(super) fn watch() {
                         product: controller.product_id(),
                         xbox_like: false,
                         hid_only: false,
+                        guessed: false,
                         held: held(controller, by_label),
                         pushed: analog(|axis| controller.axis(axis)),
                         cemu: crate::backends::cemu::sdl::Found { uuid, by_label },

@@ -19,16 +19,22 @@ import {
   type PadLight,
   type ToyFile,
   type ToyGame,
+  type ToyMade,
   type ToyOffer,
 } from "./api";
 import { lines } from "./components/icons";
+import { asking as questionUp, attachAsk, closeAsk, pressAsk } from "./menu/ask";
 import { node, svg } from "./menu/dom";
-import { bumper, drive, hintRow, HOLD, keyHeld, MOVES, named, openedBy, readButtons, skipHeld, type Move } from "./menu/input";
+import { bumper, drive, hintRow, HOLD, keyHeld, MOVES, named, openedBy, readButtons, skipHeld, VIEW, type Hint, type Move } from "./menu/input";
+import { followFriends, inviteHint, lookForFriends, openInvite } from "./menu/invite";
 import { notice, notify, problem, type Notice } from "./menu/notices";
 import { placeholderArt } from "./components/art";
 import { drawPiece, getPicturesLine, pictureOf, readPictures } from "./menu/pictures";
 import { attachRename, pressRename, renaming, startRename, stopRename } from "./menu/rename";
+import { columns, mostColumns } from "./menu/text";
 import { act, acting, inTurn } from "./menu/turns";
+import { openView, VIEW_WORDS } from "./menu/view";
+import { capital, t } from "./language";
 
 /// The LEGO Dimensions Toy Pad menu, drawn by Omoio over the running game in
 /// the window the portal menu uses, and used with the pad alone. The Toy Pad
@@ -51,7 +57,7 @@ import { act, acting, inTurn } from "./menu/turns";
 /// game's (src/menu/pictures.ts).
 
 /// How many tiles sit side by side, which is also how far up or down moves.
-const COLUMNS = 4;
+mostColumns(4);
 
 type Piece = "minifigure" | "vehicle" | "blank_tag";
 
@@ -61,11 +67,11 @@ type Piece = "minifigure" | "vehicle" | "blank_tag";
 /// which can be used to store gadgets from the game", merged 11 November
 /// 2024; players' reports of the game's "Write to tag" when the tag is in the
 /// middle), read 4 November 2026.
-const BLANK_LINE = "The game writes a vehicle or gadget to a Blank Tag on the centre pad when you build it.";
+const BLANK_LINE = t("The game writes a vehicle or gadget to a Blank Tag on the centre pad when you build it.");
 
 /// Said over the list's vehicle tiles: players looked for a car by its name.
 const VEHICLES_LINE =
-  "No vehicle is listed by name. Put a Blank Tag on the centre pad and build the vehicle or gadget in the game. The game writes it to the tag, which is then under Yours.";
+  t("No vehicle is listed by name. Put a Blank Tag on the centre pad and build the vehicle or gadget in the game. The game writes it to the tag, which is then under Yours and shows its name the next time it goes on.");
 
 /// The centre pad's one place.
 const CENTRE = 1;
@@ -73,15 +79,15 @@ const CENTRE = 1;
 /// Each kind of tag, with the icon it has until Omoio has its picture.
 const PIECES: Record<Piece, { words: string; shape: string }> = {
   minifigure: {
-    words: "Minifigure",
+    words: t("Minifigure"),
     shape: lines("user-round"),
   },
   vehicle: {
-    words: "Vehicle or gadget",
+    words: t("Vehicle or gadget"),
     shape: lines("car"),
   },
   blank_tag: {
-    words: "For a vehicle or gadget",
+    words: t("For a vehicle or gadget"),
     shape: lines("disc-3"),
   },
 };
@@ -105,21 +111,46 @@ type PadNumber = 1 | 2 | 3;
 /// are on the left pad, 1 on the centre pad, and 2, 5 and 6 on the right
 /// pad; each side pad's first place is drawn above its other two, as the
 /// windows have them.
-const PADS: Record<PadNumber, { name: string; where: string; to: string; spots: number[]; side: string }> = {
-  1: { name: "Centre pad", where: "on the centre pad", to: "to the centre pad", spots: [1], side: "centre" },
-  2: { name: "Left pad", where: "on the left pad", to: "to the left pad", spots: [0, 3, 4], side: "left" },
-  3: { name: "Right pad", where: "on the right pad", to: "to the right pad", spots: [2, 5, 6], side: "right" },
+const PADS: Record<PadNumber, { name: string; spots: number[]; side: string }> = {
+  1: { name: t("Centre pad"), spots: [1], side: "centre" },
+  2: { name: t("Left pad"), spots: [0, 3, 4], side: "left" },
+  3: { name: t("Right pad"), spots: [2, 5, 6], side: "right" },
+};
+
+/// Each pad as a line says a tag goes there or is there.
+const ON_PAD: Record<PadNumber, Record<"moving" | "putting" | "there" | "back" | "already", (name: string) => string>> = {
+  1: {
+    moving: (name) => t("Moving {name} to the centre pad…", { name }),
+    putting: (name) => t("Putting {name} on the centre pad…", { name }),
+    there: (name) => t("{name} is on the centre pad", { name }),
+    back: (name) => t("{name} is back on the centre pad", { name }),
+    already: (name) => t("{name} is already on the centre pad", { name }),
+  },
+  2: {
+    moving: (name) => t("Moving {name} to the left pad…", { name }),
+    putting: (name) => t("Putting {name} on the left pad…", { name }),
+    there: (name) => t("{name} is on the left pad", { name }),
+    back: (name) => t("{name} is back on the left pad", { name }),
+    already: (name) => t("{name} is already on the left pad", { name }),
+  },
+  3: {
+    moving: (name) => t("Moving {name} to the right pad…", { name }),
+    putting: (name) => t("Putting {name} on the right pad…", { name }),
+    there: (name) => t("{name} is on the right pad", { name }),
+    back: (name) => t("{name} is back on the right pad", { name }),
+    already: (name) => t("{name} is already on the right pad", { name }),
+  },
 };
 
 /// Each place's pad and name, by the emulators' numbers.
 const SPOTS: { pad: PadNumber; name: string }[] = [
-  { pad: 2, name: "Left pad, first place" },
-  { pad: 1, name: "Centre pad" },
-  { pad: 3, name: "Right pad, first place" },
-  { pad: 2, name: "Left pad, second place" },
-  { pad: 2, name: "Left pad, third place" },
-  { pad: 3, name: "Right pad, second place" },
-  { pad: 3, name: "Right pad, third place" },
+  { pad: 2, name: t("Left pad, first place") },
+  { pad: 1, name: t("Centre pad") },
+  { pad: 3, name: t("Right pad, first place") },
+  { pad: 2, name: t("Left pad, second place") },
+  { pad: 2, name: t("Left pad, third place") },
+  { pad: 3, name: t("Right pad, second place") },
+  { pad: 3, name: t("Right pad, third place") },
 ];
 
 /// The order the shoulder buttons go through the places: left to right
@@ -245,11 +276,7 @@ function isBlank(name: string): boolean {
 /// A tag's name in a sentence: a Blank Tag is one of many, so it is "the
 /// Blank Tag", where a minifigure or a vehicle goes by its own name.
 function the(name: string): string {
-  return isBlank(name) ? `the ${name}` : name;
-}
-
-function capital(words: string): string {
-  return words.charAt(0).toUpperCase() + words.slice(1);
+  return isBlank(name) ? t("the Blank Tag ## stands where a figure's name does") : name;
 }
 
 /// What the emulator calls one of the player's tags, where its file's name
@@ -280,33 +307,35 @@ function buildGroups() {
   const entry = (offer: ToyOffer): Entry => ({ name: offer.name, piece: "blank_tag", offer });
   if (blanks.length > 0) {
     groups.push({
-      title: "Vehicles and gadgets",
+      title: t("Vehicles and gadgets"),
       note: VEHICLES_LINE,
       entries: [
-        { ...entry(blanks[0]), name: "New vehicle or gadget", vehicles: true },
+        { ...entry(blanks[0]), name: t("New vehicle or gadget"), vehicles: true },
         ...(place === CENTRE ? [] : offered("blank_tag").map(entry)),
       ],
     });
   }
   groups.push({
-    title: "Yours",
+    title: t("Yours"),
     entries: yours.map(yourEntry),
-    quiet: yours.length > 0 ? undefined : files.length > 0 ? "None of yours go here." : "Nothing saved yet. A tag made here is kept for next time.",
+    quiet: yours.length > 0 ? undefined : files.length > 0 ? t("None of yours go here.") : t("Nothing saved yet. A tag made here is kept for next time."),
   });
   const minifigures = offered("minifigure")
     .filter((offer) => !kept.includes(offer.number))
     .sort((one, other) => one.name.localeCompare(other.name));
   if (minifigures.length > 0) {
-    groups.push({ title: "Minifigures", entries: minifigures.map((offer) => ({ name: offer.name, piece: "minifigure", offer })) });
+    groups.push({ title: t("Minifigures"), entries: minifigures.map((offer) => ({ name: offer.name, piece: "minifigure", offer })) });
   }
-  if (asking && offers.length === 0) groups.push({ title: "", entries: [], quiet: "Getting the figures…" });
+  if (asking && offers.length === 0) groups.push({ title: "", entries: [], quiet: t("Getting the figures…") });
 }
 
 /// One of the player's tags. A Blank Tag the game has written a vehicle or
 /// gadget to is called by what it holds, with its file's name under it,
-/// until the player names it themselves.
+/// until the player names it themselves. RPCS3 says what that is only once
+/// the tag goes on again.
 function yourEntry(file: ToyFile): Entry {
   const piece = filePiece(file);
+  if (file.built) return { name: file.name, piece: "vehicle", holds: t("Built on. Put it on again to see what it is."), file };
   if (piece === "vehicle" && file.figure && !file.named) {
     return { name: file.figure.name, piece, holds: file.name, file };
   }
@@ -326,7 +355,7 @@ function selected(): Entry | undefined {
 function rowSizes(): number[] {
   return groups.flatMap((each) => {
     const sizes: number[] = [];
-    for (let first = 0; first < each.entries.length; first += COLUMNS) sizes.push(Math.min(COLUMNS, each.entries.length - first));
+    for (let first = 0; first < each.entries.length; first += columns) sizes.push(Math.min(columns, each.entries.length - first));
     return sizes;
   });
 }
@@ -490,11 +519,11 @@ function stillOn(light: PadLight): "lit" | "from" | null {
 /// pulse where motion is reduced.
 function lightWords(light: PadLight | undefined): string {
   if (!light) return "";
-  if (light.mode === "random") return "Changing colours";
-  if (light.mode === "fade" && light.count === 0) return "Pulsing";
-  if (light.mode === "flash" && light.count === 255) return "Flashing";
+  if (light.mode === "random") return t("Changing colours");
+  if (light.mode === "fade" && light.count === 0) return t("Pulsing");
+  if (light.mode === "flash" && light.count === 255) return t("Flashing");
   const still = stillOn(light);
-  return still && colour(still === "lit" ? light.color : light.from) ? "Lit" : "";
+  return still && colour(still === "lit" ? light.color : light.from) ? t("Lit") : "";
 }
 
 /// Draws one pad in the light the game last asked of it, over the pad's own
@@ -531,7 +560,7 @@ function paintPad(shape: HTMLElement) {
   }
   const caption = shape.parentElement?.querySelector(".toypad-pad-state");
   if (caption) caption.textContent = lightWords(light);
-  shape.parentElement?.setAttribute("aria-label", `${PADS[pad].name}${lightWords(light) ? `, ${lightWords(light).toLowerCase()}` : ", unlit"}`);
+  shape.parentElement?.setAttribute("aria-label", `${PADS[pad].name}${lightWords(light) ? `: ${lightWords(light)}` : `: ${t("Unlit")}`}`);
   if (!light || !now) return;
   const timed = (animation: Animation) => {
     animation.startTime = now.at;
@@ -602,9 +631,23 @@ async function readLights() {
     firstRead = false;
     if ((before == null) !== (lightsAnswer == null)) render();
     else paintLights();
+    if (!lightsAnswer) refilled = false;
+    else if (ready && !refilled && (unread || offers.length === 0)) void refill();
   } finally {
     readingLights = false;
   }
+}
+
+/// Whether the menu was filled again since the emulator last fell silent.
+let refilled = false;
+
+/// Fills a menu opened before the emulator was ready, once its lights show
+/// that it is.
+async function refill() {
+  refilled = true;
+  if (unread && notice?.title === unread) notify(null);
+  await refresh();
+  await loadOffers();
 }
 
 /// Reads the lights about four times a second while the menu is up, and
@@ -649,7 +692,7 @@ function renderSpot(spot: number): HTMLElement {
   if (ghost) classes.push("ghost");
   const button = node("button", classes.join(" "));
   button.tabIndex = -1;
-  button.setAttribute("aria-label", `${SPOTS[spot].name}: ${name || "empty"}`);
+  button.setAttribute("aria-label", `${SPOTS[spot].name}: ${name || t("empty ## a place, after its name and a colon")}`);
   if (spot === place) button.setAttribute("aria-current", "true");
   const piece = ghost ? pieceOn(ghost.from) : name ? pieceOn(spot) : null;
   const tag = node("span", `toypad-tag${name || ghost ? ` ${tint(piece)}` : ""}`);
@@ -657,7 +700,7 @@ function renderSpot(spot: number): HTMLElement {
   // An empty place the tag can go to says so by its shape as well as its
   // ring, since the game may light the pad in the ring's own colour.
   else if (lifted && canGo(spot)) tag.innerHTML = svg(DROP);
-  const label = ghost ? ghost.name : name || "Empty";
+  const label = ghost ? ghost.name : name || t("Empty");
   button.append(tag, node("span", name ? "toypad-spot-name" : "toypad-spot-name empty", label));
   button.onpointerdown = (event) => {
     if (event.button !== 0) return;
@@ -690,13 +733,13 @@ function renderPad(pad: PadNumber): HTMLElement {
 function renderToyPad(): HTMLElement {
   const toyPad = node("div", "toypad");
   toyPad.setAttribute("role", "group");
-  toyPad.setAttribute("aria-label", "The Toy Pad");
+  toyPad.setAttribute("aria-label", t("The Toy Pad"));
   const deck = node("div", "toypad-deck");
   deck.append(renderPad(2), renderPad(1), renderPad(3));
   toyPad.appendChild(deck);
   // Until the PS3 says otherwise, which it doesn't (`readLights`).
   if (playing?.console === "ps3" && !lightsAnswer) {
-    toyPad.appendChild(node("p", "toypad-line", "On the PS3, Omoio can't see the colours the game lights the pads in."));
+    toyPad.appendChild(node("p", "toypad-line", t("On the PS3, Omoio can't see the colours the game lights the pads in.")));
   }
   return toyPad;
 }
@@ -704,11 +747,11 @@ function renderToyPad(): HTMLElement {
 /// What the place picked takes, while it is empty, or while a tag is held,
 /// what putting it down there does.
 function placeLine(): string {
-  if (!lifted) return places[place] ? "" : "A minifigure, a vehicle or a gadget.";
+  if (!lifted) return places[place] ? "" : t("A minifigure, a vehicle or a gadget.");
   const held = the(lifted.name);
-  if (place === lifted.from) return `${capital(held)} goes back here, lifted and put down again.`;
-  if (!places[place]) return `Put ${held} down here.`;
-  return `${capital(the(places[place]))} is here. Pick an empty place.`;
+  if (place === lifted.from) return t("{name} goes back here, lifted and put down again.", { name: capital(held) });
+  if (!places[place]) return t("Put {held} down here.", { held });
+  return t("{name} is here. Pick an empty place.", { name: capital(the(places[place])) });
 }
 
 /// The place picked, what goes on it, and what is on it with the buttons
@@ -720,23 +763,23 @@ function renderPlaceHead(): HTMLElement {
   words.appendChild(node("div", "toy-place-name", SPOTS[place].name));
   const line = placeLine();
   if (line) words.appendChild(node("div", "toy-place-takes", line));
-  nav.append(bumper("LB", "Previous place"), words);
+  nav.append(bumper("LB", t("Previous place")), words);
   const name = places[place];
   if (lifted) {
     const cancel = node("button", "toy-off");
-    cancel.append(node("kbd", "", named("East")), "Cancel");
+    cancel.append(node("kbd", "", named("East")), t("Cancel"));
     cancel.onclick = cancelMove;
     nav.appendChild(cancel);
   } else if (name) {
     const move = node("button", "toy-off");
-    move.append(node("kbd", "", named("North")), "Move");
+    move.append(node("kbd", "", named("North")), t("Move"));
     move.onclick = lift;
     const off = node("button", "toy-off");
-    off.append(node("span", "toy-off-name", name), node("kbd", "", named("West")), "Take off");
+    off.append(node("span", "toy-off-name", name), node("kbd", "", named("West")), t("Take off"));
     off.onclick = () => void act(takeOff);
     nav.append(move, off);
   }
-  nav.appendChild(bumper("RB", "Next place"));
+  nav.appendChild(bumper("RB", t("Next place")));
   return nav;
 }
 
@@ -757,8 +800,8 @@ function renderTile(entry: Entry, index: number): HTMLElement {
   }
   const kind = node("span", `portal-kind ${tint(entry.piece)}`);
   kind.innerHTML = shapeOf(entry.piece);
-  kind.append(entry.vehicles ? "Blank Tag, centre pad" : entry.piece ? PIECES[entry.piece].words : "Your own tag");
-  tile.append(art, node("span", "portal-name", entry.name), kind);
+  kind.append(entry.vehicles ? t("Blank Tag, centre pad") : entry.piece ? PIECES[entry.piece].words : t("Your own tag"));
+  tile.append(art, node("span", "portal-name", isBlank(entry.name) ? t("Blank Tag") : entry.name), kind);
   if (entry.holds) tile.appendChild(node("span", "portal-note", entry.holds));
   tile.onclick = () => {
     if (lifted) return;
@@ -791,22 +834,23 @@ function renderList(): HTMLElement {
 
 function renderFoot(): HTMLElement {
   const foot = node("div", "portal-foot");
-  const hints: [string, string][] = [];
+  const hints: Hint[] = [];
   if (lifted) {
     // Players held a tag and didn't know the d-pad takes it from place to
     // place (Discord, December 2026); the shoulder buttons are named at the
     // ends of the place's name above.
-    hints.push(["Dpad", "Pick a place"]);
-    if (canGo(place)) hints.push(["South", place === lifted.from ? "Put back" : "Put down"]);
-    hints.push(["East", "Cancel"]);
+    hints.push(["Dpad", t("Pick a place")]);
+    if (canGo(place)) hints.push(["South", place === lifted.from ? t("Put back") : t("Put down")]);
+    hints.push(["East", t("Cancel")]);
     foot.append(hintRow(hints, false));
     return foot;
   }
   const entry = selected();
-  if (entry) hints.push(["South", "Put on"]);
-  if (places[place]) hints.push(["North", "Move"], ["West", "Take off"]);
-  if (deletable(entry)) hints.push(["Start", "Rename"], [HOLD, "Hold to delete"]);
-  hints.push(["East", "Close"]);
+  if (entry) hints.push(["South", t("Put on")]);
+  if (places[place]) hints.push(["North", t("Move")], ["West", t("Take off")]);
+  if (deletable(entry)) hints.push(["Start", t("Rename")], [HOLD, t("Hold to delete")]);
+  hints.push(...inviteHint(), [VIEW, VIEW_WORDS, () => press(VIEW)]);
+  hints.push(["East", t("Close")]);
   foot.append(hintRow(hints, true));
   return foot;
 }
@@ -819,7 +863,7 @@ function renderUnavailable(note: string) {
   const head = node("div", "portal-head");
   head.appendChild(node("div", "portal-title", "Toy Pad"));
   const foot = node("div", "portal-foot");
-  foot.appendChild(hintRow([["East", "Close"]], true));
+  foot.appendChild(hintRow([["East", t("Close")]], true));
   panel.append(head, node("p", "portal-unavailable-note", note), foot);
   root.replaceChildren(panel);
 }
@@ -842,6 +886,7 @@ function render() {
   panel.querySelector<HTMLElement>(".toy-list")!.scrollTop = scrolled;
   if (!lifted) panel.querySelector(".portal-item.sel")?.scrollIntoView({ block: "nearest" });
   paintLights();
+  attachAsk(root);
   attachRename(root);
   drawHold();
 }
@@ -904,6 +949,13 @@ interface Outcome {
   place?: number;
   path?: string;
   moved?: { from: number; to: number };
+  /// Whether what came off for it was saved.
+  saved?: boolean;
+}
+
+async function put(place: number, putting: Promise<ToyMade>): Promise<Outcome> {
+  const { places: names, path, saved } = await putting;
+  return { names, place, path, saved };
 }
 
 /// One change to the Toy Pad, in its turn. Says whether it went through.
@@ -913,7 +965,7 @@ interface Outcome {
 async function change(
   saying: Notice,
   job: () => Promise<Outcome>,
-  said: (names: string[]) => Notice,
+  said: (names: string[], saved: boolean) => Notice,
   moved?: { from: number; to: number }
 ): Promise<boolean> {
   working = saying;
@@ -930,10 +982,10 @@ async function change(
     follow = outcome.path;
     done = true;
     working = null;
-    notify(said(places));
+    notify(said(places, outcome.saved ?? true));
   } catch (err) {
     working = null;
-    notify(problem(err, "That didn't work. Try again."));
+    notify(problem(err, t("That didn't work. Try again.")));
     const names = await inTurn(toyPlaces).catch(() => null);
     if (names) {
       if (moved) followMove(moved, names);
@@ -955,15 +1007,23 @@ async function change(
 /// v2.6-2; RPCS3's dimensions_dialog.cpp line 757, master b2e52d6), so what
 /// was there comes off, and the notice says so.
 function cameOff(before: string, now: string): string | undefined {
-  return before && before !== now ? `${capital(the(before))} came off.` : undefined;
+  return before && before !== now ? t("{name} came off.", { name: capital(the(before)) }) : undefined;
+}
+
+/// The new tag is on. When the one that came off for it couldn't be saved,
+/// that is what the player has to hear.
+function putOn(title: string, before: string, now: string, saved: boolean, picture: (string | null)[]): Notice {
+  return saved
+    ? { kind: "done", title, detail: cameOff(before, now), picture }
+    : { kind: "problem", title, detail: t("Couldn't save the figure that came off. Check the drive it's on."), picture };
 }
 
 function takeOffPlace(spot: number): Promise<boolean> {
   const name = places[spot];
   return change(
-    { kind: "working", title: `Taking ${the(name)} off…` },
+    { kind: "working", title: t("Taking {name} off…", { name: the(name) }) },
     async () => ({ names: await toyRemove(spot) }),
-    () => ({ kind: "done", title: `${capital(the(name))} is off the Toy Pad` })
+    () => ({ kind: "done", title: t("{name} is off the Toy Pad", { name: capital(the(name)) }) })
   );
 }
 
@@ -976,12 +1036,12 @@ async function takeOff() {
 /// game sees it lifted and put down.
 function moveTag(from: number, to: number): Promise<boolean> {
   const name = places[from];
-  const pad = PADS[SPOTS[to].pad];
+  const pad = ON_PAD[SPOTS[to].pad];
   const back = from === to;
   return change(
-    { kind: "working", title: back ? `Putting ${the(name)} back…` : `Moving ${the(name)} ${pad.to}…` },
+    { kind: "working", title: back ? t("Putting {name} back…", { name: the(name) }) : pad.moving(the(name)) },
     async () => ({ names: await toypadMove(from, to) }),
-    (names) => ({ kind: "done", title: `${capital(the(names[to] || name))} is ${back ? "back " : ""}${pad.where}` }),
+    (names) => ({ kind: "done", title: (back ? pad.back : pad.there)(capital(the(names[to] || name))) }),
     { from, to }
   );
 }
@@ -992,7 +1052,7 @@ async function putDown(to: number) {
   if (!held) return;
   place = to;
   if (!canGo(to)) {
-    notify({ kind: "info", title: `${capital(the(places[to]))} is on that place`, detail: `Put ${the(held.name)} on an empty place, or back where it was.` });
+    notify({ kind: "info", title: t("{name} is on that place", { name: capital(the(places[to])) }), detail: t("Put {the} on an empty place, or back where it was.", { the: the(held.name) }) });
     render();
     return;
   }
@@ -1001,7 +1061,7 @@ async function putDown(to: number) {
 }
 
 function already(spot: number) {
-  notify({ kind: "done", title: `${capital(the(places[spot]))} is already ${PADS[SPOTS[spot].pad].where}` });
+  notify({ kind: "done", title: ON_PAD[SPOTS[spot].pad].already(capital(the(places[spot]))) });
 }
 
 /// Puts the selected tag on the place picked: the player's file, moved from
@@ -1015,7 +1075,7 @@ async function choose() {
   if (!entry || lifted) return;
   if (entry.vehicles) {
     if (pieceOn(CENTRE) === "blank_tag") {
-      return notify({ kind: "info", title: "A Blank Tag is already on the centre pad", detail: "Build a vehicle or gadget in the game, and the game writes it to the tag." });
+      return notify({ kind: "info", title: t("A Blank Tag is already on the centre pad"), detail: t("Build a vehicle or gadget in the game. Built on it already? Take it off or move it, then make a new one.") });
     }
     showPlace(CENTRE);
   }
@@ -1024,7 +1084,7 @@ async function choose() {
   const picture = [pictureOf(numberOf(entry))];
   const now = placeOf(entry);
   if (now === target) return already(target);
-  const where = PADS[SPOTS[target].pad].where;
+  const where = ON_PAD[SPOTS[target].pad];
   if (entry.file) {
     const file = entry.file;
     // On another place, with this one free: moved, as the player would.
@@ -1034,9 +1094,9 @@ async function choose() {
     }
     if (now >= 0 && !(await takeOffPlace(now))) return;
     await change(
-      { kind: "working", title: `Putting ${the(file.name)} ${where}…`, picture },
-      async () => ({ names: await toyLoad(target, file.path), place: target, path: file.path }),
-      (names) => ({ kind: "done", title: `${capital(the(names[target] || file.name))} is ${where}`, detail: cameOff(before, names[target]), picture })
+      { kind: "working", title: where.putting(the(file.name)), picture },
+      () => put(target, toyLoad(target, file.path)),
+      (names, saved) => putOn(where.there(capital(the(names[target] || file.name))), before, names[target], saved, picture)
     );
   } else if (entry.offer) {
     // One already on, from a tag the player brought, isn't made again.
@@ -1046,15 +1106,12 @@ async function choose() {
     await change(
       {
         kind: "working",
-        title: blank ? `Making a ${offer.name}…` : `Making ${offer.name}…`,
-        detail: blank ? BLANK_LINE : "A new tag, kept for next time.",
+        title: blank ? t("Making a {name}…", { name: offer.name }) : t("Making {name}…", { name: offer.name }),
+        detail: blank ? BLANK_LINE : t("A new tag, kept for next time."),
         picture,
       },
-      async () => {
-        const made = await toyCreate(target, offer.number, offer.series);
-        return { names: made.places, place: target, path: made.path };
-      },
-      (names) => ({ kind: "done", title: `${capital(the(names[target] || offer.name))} is ${where}`, detail: cameOff(before, names[target]), picture })
+      () => put(target, toyCreate(target, offer.number, offer.series)),
+      (names, saved) => putOn(where.there(capital(the(names[target] || offer.name))), before, names[target], saved, picture)
     );
   }
 }
@@ -1066,15 +1123,22 @@ async function choose() {
 async function loadOffers() {
   if (offers.length > 0 || asking) return;
   asking = true;
-  const getting: Notice = { kind: "working", title: "Getting the figures…" };
+  const getting: Notice = { kind: "working", title: t("Getting the figures…") };
   // While the page still says it is loading, that says enough.
   if (ready) notify(getting);
   render();
   try {
-    offers = await inTurn(toyOffers);
+    const got = await inTurn(toyOffers);
+    // New groups come in over what is there, so the tile picked is found again.
+    const picked = selected()?.file?.path;
+    offers = got;
+    if (picked) {
+      buildGroups();
+      at = entries().findIndex((entry) => entry.file?.path === picked);
+    }
     if (notice === getting) notify(null);
   } catch (err) {
-    notify(problem(err, "Couldn't get the figures."));
+    notify(problem(err, t("Couldn't get the figures.")));
   } finally {
     asking = false;
     render();
@@ -1086,10 +1150,10 @@ async function loadOffers() {
 /// player's tags show at once, and again once the Toy Pad is read, in case a
 /// change under way made a tag meanwhile.
 async function refresh() {
-  const looking: Notice = { kind: "working", title: "Reading the Toy Pad…" };
+  const looking: Notice = { kind: "working", title: t("Reading the Toy Pad…") };
   const slow = window.setTimeout(() => ready && !working && notify(looking), 400);
   const reading = inTurn(toyPlaces).catch((err: unknown) => {
-    const said = problem(err, "Couldn't read the Toy Pad.");
+    const said = problem(err, t("Couldn't read the Toy Pad."));
     unread = said.title;
     notify(said);
     return null;
@@ -1135,10 +1199,13 @@ function press(input: string) {
     if (input === "East") void closePortalMenu();
     return;
   }
+  if (questionUp()) return pressAsk(input);
   if (renaming()) return pressRename(input);
+  if (input === "Back" && !lifted) return openInvite();
   // Anything else pressed lets go of a tag being held to delete it.
   if (holding && input !== "North") stopHold();
   if (lifted) return pressMoving(input);
+  if (input === VIEW) return void openView([], render);
   const move = MOVES[input];
   if (move) return moveList(move);
   if (input === "LB") return showPlace(step(-1));
@@ -1156,7 +1223,7 @@ function rename() {
   const entry = selected();
   if (!deletable(entry) || acting || lifted || holding) return;
   if (placeOf(entry) >= 0) {
-    notify({ kind: "info", title: `Take ${the(entry.name)} off the Toy Pad first`, detail: `Then press ${named("Start")} on it to rename it.` });
+    notify({ kind: "info", title: t("Take {name} off the Toy Pad first", { name: the(entry.name) }), detail: t("Then press {named} on it to rename it.", { named: named("Start") }) });
     return;
   }
   startRename(entry.file, "tag", async (path) => {
@@ -1165,7 +1232,7 @@ function rename() {
     if (now >= 0) at = now;
     render();
     const name = files.find((file) => file.path === path)?.name;
-    if (name) notify({ kind: "done", title: `Renamed to ${name}` });
+    if (name) notify({ kind: "done", title: t("Renamed to {name}", { name }) });
   });
 }
 
@@ -1213,7 +1280,7 @@ function startHold(by: "pad" | "key") {
   const entry = selected();
   if (!deletable(entry) || holding || acting || lifted) return;
   if (placeOf(entry) >= 0) {
-    notify({ kind: "info", title: `Take ${the(entry.name)} off the Toy Pad first`, detail: `Then hold ${named(HOLD)} on it to delete it.` });
+    notify({ kind: "info", title: t("Take {name} off the Toy Pad first", { name: the(entry.name) }), detail: t("Then hold {named} on it to delete it.", { named: named(HOLD) }) });
     return;
   }
   holding = { path: entry.file.path, name: entry.name, since: Date.now(), by };
@@ -1234,7 +1301,7 @@ function drawHold() {
   let bar = art.querySelector<HTMLElement>(".portal-hold");
   if (!bar) {
     bar = node("span", "portal-hold");
-    bar.append(node("i", ""), node("b", "", "Keep holding to delete"));
+    bar.append(node("i", ""), node("b", "", t("Keep holding to delete")));
     art.appendChild(bar);
   }
   // Not while it may still be a press that picks the tag up.
@@ -1261,10 +1328,10 @@ async function finishHold() {
       await deleteToyFigure(path);
       files = await toyFiles().catch(() => files);
       render();
-      notify({ kind: "done", title: `${capital(the(name))} is in the Recycle Bin`, detail: "Restore it from there to get it back." });
+      notify({ kind: "done", title: t("{name} is in the Recycle Bin", { name: capital(the(name)) }), detail: t("Restore it from there to get it back. If yours is off, there is a copy in your figures folder, under Dimensions, Backups.") });
     } catch (err) {
       render();
-      notify(problem(err, "Couldn't delete that tag."));
+      notify(problem(err, t("Couldn't delete that tag.")));
     }
   });
 }
@@ -1285,7 +1352,7 @@ drive({
     }
   },
   hold() {
-    if (!lifted && deletable(selected())) startHold("key");
+    if (!lifted && !questionUp() && deletable(selected())) startHold("key");
   },
 });
 
@@ -1321,15 +1388,19 @@ async function show() {
   }
 }
 
+followFriends(render);
 void onPortalMenu((state) => {
+  if (state.open) void lookForFriends(render);
   openedBy(state.family);
   if (state.open) void show();
   else {
     shown = false;
     holding = null;
     lifted = null;
+    closeAsk();
     stopRename();
     watchLights(false);
   }
 });
+void lookForFriends(render);
 void show();

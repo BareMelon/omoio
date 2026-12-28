@@ -14,6 +14,7 @@ use super::duel::{Answer, Duel, Move, Outcome, Phase};
 use super::duel_draw::{Format, Secret, Side, Terms, RULES};
 use super::figure_data::{Path, SIZE};
 use super::figures::{self, Element, Game};
+use super::vehicles::Vehicle;
 use super::{loan, roster};
 use serde::{Deserialize, Serialize};
 use std::time::{Duration, Instant};
@@ -126,6 +127,8 @@ impl Word {
                     0 => Game::Spyro,
                     1 => Game::Giants,
                     2 => Game::SwapForce,
+                    4 => Game::SuperChargers,
+                    5 => Game::Imaginators,
                     _ => return None,
                 };
                 let format = match from.byte()? {
@@ -258,6 +261,8 @@ pub struct Shown {
     pub bans: Option<[Option<Element>; 2]>,
     /// This match's.
     pub hands: Option<[Vec<Card>; 2]>,
+    /// What both drive in this match, in a game with races.
+    pub vehicle: Option<&'static Vehicle>,
     pub picked: [bool; 2],
     pub fighters: [Option<Card>; 2],
     pub answers: [Option<Answer>; 2],
@@ -445,6 +450,12 @@ impl Table {
         self.duel.as_ref().is_some_and(|duel| matches!(duel.view(None).phase, Phase::Picking | Phase::Placing | Phase::Fighting))
     }
 
+    /// Which duel this is, since the next may begin while something is still
+    /// done for the last.
+    pub fn id(&self) -> Option<[u8; 16]> {
+        self.duel.as_ref().map(|duel| *duel.id())
+    }
+
     pub fn is_fighting(&self) -> bool {
         self.duel.as_ref().is_some_and(|duel| duel.view(None).phase == Phase::Fighting)
     }
@@ -494,6 +505,7 @@ impl Table {
             banned: view.banned,
             bans: view.bans,
             hands: view.hands.last().map(|[host, guest]| [cards(host), cards(guest)]),
+            vehicle: view.vehicle,
             picked: view.picked,
             fighters: view.fighters.map(|fighter| fighter.map(|fighter| Card::new(fighter.id))),
             answers: view.answers,

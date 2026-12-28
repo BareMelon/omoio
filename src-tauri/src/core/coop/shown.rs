@@ -27,6 +27,7 @@ pub const TRIED: &[(Console, &str, Way, &str)] = &[
     (Console::Ps3, "Skylanders Giants", Way::Turns, "23 December 2026"),
     (Console::WiiU, "Skylanders Swap Force", Way::Two, "24 December 2026"),
     (Console::WiiU, "Skylanders Swap Force", Way::Turns, "23 December 2026"),
+    (Console::WiiU, "Skylanders Imaginators", Way::Two, "26 December 2026"),
     (Console::Wii, "Skylanders Spyro's Adventure", Way::Two, "23 December 2026"),
     (Console::Wii, "Skylanders Spyro's Adventure", Way::Turns, "23 December 2026"),
 ];
@@ -38,8 +39,18 @@ const OWN_FIGURES: &[Console] = &[Console::WiiU];
 
 /// The games two friends can duel in, by console, in `Way::Two`. Each once a
 /// duel has been fought in it: the game took the figures Omoio lends, gave
-/// each player their own, and they were off and gone after it.
-const DUELS: &[(Console, figures::Game)] = &[(Console::WiiU, figures::Game::SwapForce)];
+/// each player their own, and they were off and gone after it. One line here
+/// switches a game on; what it needs is made for every game `Terms` takes.
+///
+/// SuperChargers isn't here: its Racing stays shut until some way into the
+/// story, so no race has been seen in it. In the story it gave both players'
+/// Skylanders to player 1 when they came 1.5 s apart (25 December 2026).
+const DUELS: &[(Console, figures::Game)] = &[
+    (Console::Ps3, figures::Game::Giants),
+    (Console::WiiU, figures::Game::SwapForce),
+    (Console::WiiU, figures::Game::Imaginators),
+    (Console::Wii, figures::Game::Spyro),
+];
 
 /// Shows every console and both ways in a debug build, to try one that isn't
 /// in `SHOWN` yet.
@@ -72,15 +83,23 @@ pub struct WithFriend {
 /// `None` while the game's console offers no way. `portal` is whether the
 /// game has Omoio's menu for a Skylanders portal.
 pub fn with_friend(console: Console, title: &str, portal: bool) -> Option<WithFriend> {
-    let ways: Vec<Way> = [Way::Two, Way::Turns].into_iter().filter(|&way| is_shown(console, way)).collect();
+    let alone = figures::one_player_note(console, title).is_some();
+    let ways: Vec<Way> =
+        [Way::Two, Way::Turns].into_iter().filter(|&way| is_shown(console, way) && !(alone && way == Way::Two)).collect();
     offered(ways, TRIED, console, title, (shows_all() || OWN_FIGURES.contains(&console)) && portal)
 }
 
 /// The game a duel is played in here, or `None` where there is no duel.
 /// `portal` as in `with_friend`.
 pub fn duels(console: Console, title: &str, way: Way, portal: bool) -> Option<figures::Game> {
-    let game = figures::game_from_title(title).filter(|&game| portal && way == Way::Two && Terms::new(game, Format::TwoRandom).is_some())?;
-    (shows_all() || DUELS.contains(&(console, game))).then_some(game)
+    can_duel(console, title, way, portal).filter(|&game| shows_all() || DUELS.contains(&(console, game)))
+}
+
+/// The game, where two can meet in it and Omoio can lend them figures there,
+/// played or not.
+fn can_duel(console: Console, title: &str, way: Way, portal: bool) -> Option<figures::Game> {
+    let two = way == Way::Two && figures::one_player_note(console, title).is_none();
+    figures::game_from_title(title).filter(|&game| portal && two && Terms::new(game, Format::TwoRandom).is_some())
 }
 
 fn offered(
@@ -125,14 +144,56 @@ mod tests {
     }
 
     #[test]
+    fn a_game_only_player_one_can_play_is_for_taking_turns() {
+        let ways = |console, title| with_friend(console, title, true).unwrap().ways;
+        assert_eq!(ways(Console::WiiU, "Skylanders: Giants"), [Way::Turns]);
+        assert_eq!(ways(Console::Ps3, "Skylanders: Giants"), [Way::Two, Way::Turns]);
+        assert_eq!(ways(Console::WiiU, "Skylanders SWAP Force"), [Way::Two, Way::Turns]);
+    }
+
+    #[test]
     fn a_duel_is_offered_only_where_one_was_fought() {
         if shows_all() {
             return;
         }
-        assert_eq!(duels(Console::WiiU, "Skylanders - Swap Force", Way::Two, true), Some(figures::Game::SwapForce));
+        for (console, title, game) in [
+            (Console::Ps3, "Skylanders Giants", figures::Game::Giants),
+            (Console::WiiU, "Skylanders - Swap Force", figures::Game::SwapForce),
+            (Console::WiiU, "Skylanders - Imaginators", figures::Game::Imaginators),
+            (Console::Wii, "Skylanders Spyro's Adventure", figures::Game::Spyro),
+        ] {
+            assert_eq!(duels(console, title, Way::Two, true), Some(game));
+        }
         assert_eq!(duels(Console::WiiU, "Skylanders - Swap Force", Way::Turns, true), None);
         assert_eq!(duels(Console::Ps3, "Skylanders - Swap Force", Way::Two, true), None);
         assert_eq!(duels(Console::Wii, "Skylanders Giants", Way::Two, true), None);
+        assert_eq!(duels(Console::WiiU, "Skylanders - SuperChargers", Way::Two, true), None);
+        for (console, title) in [
+            (Console::Ps3, "Skylanders SuperChargers"),
+            (Console::Ps3, "Skylanders Imaginators"),
+            (Console::Wii, "Skylanders SWAP Force"),
+            (Console::Wii, "Skylanders Trap Team"),
+            (Console::Wii, "Skylanders SuperChargers Racing"),
+        ] {
+            assert_eq!(duels(console, title, Way::Two, true), None, "nobody has played {title} there");
+        }
+    }
+
+    /// By what each game itself has and where its portal menu works.
+    #[test]
+    fn a_duel_can_be_had_wherever_two_can_meet_in_the_game() {
+        use figures::Game::*;
+        let games = [Spyro, Giants, SwapForce, TrapTeam, SuperChargers, Imaginators];
+        for (console, there) in [
+            (Console::Ps3, vec![Spyro, Giants, SwapForce, SuperChargers, Imaginators]),
+            // Two can't play Giants there.
+            (Console::WiiU, vec![Spyro, SwapForce, SuperChargers, Imaginators]),
+            (Console::Wii, vec![Spyro, Giants, SwapForce, SuperChargers]),
+        ] {
+            let can: Vec<_> = games.into_iter().filter_map(|game| can_duel(console, game.name(), Way::Two, figures::has_portal_menu(console, game.name()))).collect();
+            assert_eq!(can, there, "{console:?}");
+        }
+        assert!(DUELS.iter().all(|&(console, game)| can_duel(console, game.name(), Way::Two, figures::has_portal_menu(console, game.name())).is_some()));
     }
 
     #[test]

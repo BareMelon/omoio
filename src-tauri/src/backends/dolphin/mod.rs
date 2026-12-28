@@ -11,10 +11,13 @@
 //! and never decrypts anything itself.
 
 pub mod achievements;
+pub(crate) mod card;
 pub mod compat;
 pub mod controllers;
 pub mod copy;
 pub mod disc;
+mod figure_list;
+mod frames;
 pub mod game_config;
 #[cfg(windows)]
 pub mod infinity;
@@ -22,6 +25,7 @@ pub mod ini;
 pub mod install;
 pub mod log;
 pub mod mods;
+pub(crate) mod old;
 pub mod packs;
 #[cfg(windows)]
 pub mod portal;
@@ -30,6 +34,9 @@ pub(super) mod native;
 pub mod release;
 pub mod saves;
 pub mod settings;
+mod swap_force;
+mod textures;
+mod wiki_codes;
 
 pub use install::install;
 
@@ -38,7 +45,7 @@ use crate::core::community::{PackChange, Packs};
 use crate::core::console::{Console, Features};
 use crate::core::coop::turns::Way;
 use crate::core::figures::{self, Character};
-use crate::core::game_settings::{Chosen, GameSettings, Setting};
+use crate::core::game_settings::{Chosen, GameSettings, Lighter, Setting};
 use crate::core::library::{Game, Library};
 use crate::core::pad_layout::{Pad, Player};
 use crate::core::picture::{Picture, Screen};
@@ -52,6 +59,11 @@ use tauri::{AppHandle, Manager};
 pub struct Dolphin {
     console: Console,
 }
+
+/// What the player is told when Dolphin is stuck before the game (log.rs,
+/// `held_up`). Without the controller there is only the mouse or keyboard to
+/// press Play with.
+const HELD_UP: &str = "Dolphin may be stuck on a controller. Close it, unplug or switch off the controller, press Play with the mouse or keyboard, and connect the controller again once the game shows. On a slow PC or drive it can also help to wait.";
 
 pub static WII: Dolphin = Dolphin { console: Console::Wii };
 pub static GAMECUBE: Dolphin = Dolphin { console: Console::GameCube };
@@ -82,7 +94,8 @@ fn disc_image(picked: &Path) -> Option<PathBuf> {
 /// The disc images in a folder, at the top or one level down, which is where
 /// an archive unpacks them.
 fn disc_images_in(folder: &Path) -> Vec<PathBuf> {
-    let is_image = |path: &Path| path.is_file() && disc::is_disc_name(&path.to_string_lossy());
+    let is_image =
+        |path: &Path| path.is_file() && disc::is_disc_name(&path.to_string_lossy()) && !super::is_mac_leftover(path);
     let mut found = Vec::new();
     for entry in std::fs::read_dir(folder).into_iter().flatten().flatten() {
         let path = entry.path();
@@ -243,18 +256,29 @@ fn language_args(console: Console, game_language: Option<&str>) -> Vec<String> {
 /// The real portal's USB id as Dolphin lists a device to pass through.
 const REAL_PORTAL: &str = "1430:0150";
 
-/// Dolphin's arguments that let a game have the real portal, beside any
-/// device the user passes through already: `[USBPassthrough] Devices`,
+/// The devices the player lists in Dolphin to pass through.
+fn passed_through(dolphin_ini: &str) -> Vec<String> {
+    let listed = ini::get(dolphin_ini, "USBPassthrough", "Devices").unwrap_or_default();
+    listed.split(',').map(str::trim).filter(|device| !device.is_empty()).map(str::to_string).collect()
+}
+
+/// Dolphin's arguments that let a Skylanders game have the real portal, or
+/// keep it out where Omoio's is used, since Dolphin would hand it both. Any
+/// other device the user passes through stays: `[USBPassthrough] Devices`,
 /// vendor and product ids in hex with commas between (MAIN_USB_PASSTHROUGH_
 /// DEVICES, Core/Config/MainSettings.cpp line 590; `FromString`,
 /// Core/IOS/USB/USBUtils.cpp lines 76 to 97, Dolphin 2609a, read 22 December
 /// 2026). For this run alone, as `controllers::gamecube_ports_off` says, so
 /// the user's own list never changes.
-fn own_portal_args(dolphin_ini: &str) -> Vec<String> {
-    let listed = ini::get(dolphin_ini, "USBPassthrough", "Devices").unwrap_or_default();
-    let mut devices: Vec<&str> = listed.split(',').map(str::trim).filter(|device| !device.is_empty()).collect();
-    if !devices.contains(&REAL_PORTAL) {
-        devices.push(REAL_PORTAL);
+fn own_portal_args(dolphin_ini: &str, own: bool) -> Vec<String> {
+    let mut devices = passed_through(dolphin_ini);
+    if devices.iter().any(|device| device == REAL_PORTAL) == own {
+        return Vec::new();
+    }
+    if own {
+        devices.push(REAL_PORTAL.to_string());
+    } else {
+        devices.retain(|device| device != REAL_PORTAL);
     }
     vec!["--config".to_string(), format!("Dolphin.USBPassthrough.Devices={}", devices.join(","))]
 }
@@ -384,13 +408,13 @@ impl super::EmulatorBackend for Dolphin {
         "Dolphin"
     }
 
-    fn newest_version(&self) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+    fn newest_version(&self, _app: &AppHandle) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
         Box::pin(async { Ok(release::VERSION.to_string()) })
     }
 
     /// Not its DolphinTool, which never opens a save.
-    fn is_running(&self, app: &AppHandle) -> bool {
-        install::exe_path(app).is_ok_and(|exe| super::processes::running(&exe))
+    fn exe(&self, app: &AppHandle) -> Result<PathBuf, String> {
+        install::exe_path(app)
     }
 
     fn features(&self) -> Features {
@@ -451,11 +475,18 @@ impl super::EmulatorBackend for Dolphin {
         disc::missing_file(&game.path)
     }
 
+    fn lists_real_portal(&self, app: &AppHandle) -> bool {
+        install::user_dir(app)
+            .ok()
+            .and_then(|user| ini::read(&user.join("Config").join("Dolphin.ini")).ok())
+            .is_some_and(|text| passed_through(&text).iter().any(|device| device == REAL_PORTAL))
+    }
+
     fn prepared_graphics(&self, app: &AppHandle, game: &Game) -> Prepared {
         install::user_dir(app).map(|user| prepared_graphics(&user, &game.title_id)).unwrap_or_default()
     }
 
-    /// A Dolphin still running is ended first (`install::end_running`): on
+    /// A Dolphin still running has been ended (`backends::end_left_open`): on
     /// its way out it would write its own settings over these
     /// (`MainWindow::~MainWindow`, DolphinQt/MainWindow.cpp), and it holds
     /// the log this empties. A Dolphin.ini that can't be changed stops the
@@ -463,14 +494,13 @@ impl super::EmulatorBackend for Dolphin {
     /// and warnings, and a Skylanders or Disney Infinity game without its
     /// toy. A Hotkeys.ini or a log left as it was harms nothing, and is
     /// tried again next time.
-    fn prepare(&self, app: &AppHandle, game: &Game) -> Result<(), String> {
+    fn prepare(&self, app: &AppHandle, game: &Game, _screen_rate: Option<u32>) -> Result<(), String> {
         let Ok(exe) = install::exe_path(app) else {
             return Ok(());
         };
         if !exe.is_file() {
             return Ok(());
         }
-        install::end_running(&exe);
         let (Ok(user), Ok(figures)) = (install::user_dir(app), crate::portal_menu::folder(app)) else {
             return Ok(());
         };
@@ -481,6 +511,15 @@ impl super::EmulatorBackend for Dolphin {
         let _ = settings::quiet_hotkeys(&config);
         crate::fps_counter::prepare(app, &config.join("GFX.ini"), &settings::COUNTER);
         let _ = log::prepare(&user);
+        swap_force::prepare(app, &game.title_id);
+        frames::prepare(app, &game.title_id, revision(game))?;
+        #[cfg(windows)]
+        if self.toy(game) == Some(Toy::Skylanders) {
+            if let Ok(data) = app.path().data_dir() {
+                let kept = figures::characters_file_for(self.console, figures::game_from_title(&game.title));
+                portal::know_kept_names(&data.join("Omoio").join(kept));
+            }
+        }
         // Dolphin reads the keyboard and mouse itself.
         super::friend::serve_pads(app, &game.title_id, None)
     }
@@ -505,21 +544,23 @@ impl super::EmulatorBackend for Dolphin {
         portal::create(pid, slot, character, file)
     }
 
-    /// The first game's figures, named as Dolphin's list names them, asked
-    /// of its Customize window one by one (portal.rs, `characters`), whole
-    /// only when every one was answered.
+    /// The figures of the game running, named as Dolphin's list names them:
+    /// the whole list read at once. Where it isn't the list Omoio knows, the
+    /// first two games' figures are asked about one by one in its Customize
+    /// window instead (portal.rs, `characters`).
     #[cfg(windows)]
     fn portal_characters(&self, pid: u32, game: Option<crate::core::figures::Game>) -> Result<super::Listed<Character>, String> {
         portal::characters(pid, game)
     }
 
     /// Dolphin's figure maker makes a figure from any ID and Variant typed
-    /// into it, and its list of characters shows their names alone, so its
-    /// own list (`portal_characters`) has only the figures Omoio could ask
-    /// it about, and Omoio offers the characters it has read from the other
+    /// into it, and its list of characters shows their names alone, to which
+    /// figure_list.rs adds the numbers. The later games go by that list
+    /// alone. For the first two, `portal_characters` gives only their own
+    /// figures, and Omoio offers the characters it has read from the other
     /// emulators' makers beside them (`portal_menu::characters`).
-    fn lists_characters(&self) -> bool {
-        false
+    fn lists_characters(&self, game: Option<figures::Game>) -> bool {
+        figures::read_whole_on_wii(game)
     }
 
     #[cfg(windows)]
@@ -616,6 +657,10 @@ impl super::EmulatorBackend for Dolphin {
     fn game_settings(&self, app: &AppHandle, game: &Game) -> Result<GameSettings, String> {
         let mut options = game_config::options();
         let mut chosen = game_config::read(app, &game.title_id)?;
+        let smooth = frames::smooth(app, &game.title_id, revision(game));
+        if smooth.is_some() {
+            game_config::beside_a_frame_rate(&mut options);
+        }
         if self.console == Console::Wii {
             options.push(remote_option());
             if let Some(choice) = omoio_settings(app).wii_remotes.get(&game.title_id) {
@@ -626,19 +671,34 @@ impl super::EmulatorBackend for Dolphin {
             emulator: "Dolphin".to_string(),
             options,
             chosen,
-            reasons: Default::default(),
-            common_groups: [game_config::GROUP, "Controls"].map(String::from).to_vec(),
+            reasons: std::collections::BTreeMap::new(),
+            omoio_defaults: Vec::new(),
+            common_groups: [game_config::GROUP, game_config::PROCESSOR, "Controls"].map(String::from).to_vec(),
             picture: None,
-            smooth: None,
+            smooth,
         })
+    }
+
+    fn set_smooth(&self, app: &AppHandle, game: &Game, rate: Option<u32>) -> Result<(), String> {
+        frames::set(app, &game.title_id, revision(game), rate)
     }
 
     fn picture(&self, app: &AppHandle, game: &Game, screen: &Screen) -> Option<Picture> {
         game_config::picture(app, &game.title_id, screen)
     }
 
+    fn own_textures(&self, app: &AppHandle, game: &Game) -> Option<(std::path::PathBuf, usize)> {
+        let folder = textures::folder(&install::user_dir(app).ok()?, controllers::game_id(&game.title_id)?);
+        let count = textures::count(&folder);
+        Some((folder, count))
+    }
+
+    fn lighter(&self, app: &AppHandle, settings: &GameSettings) -> Vec<Lighter> {
+        game_config::lighter(app, settings)
+    }
+
     fn set_game_settings(&self, app: &AppHandle, game: &Game, chosen: &Chosen) -> Result<(), String> {
-        game_config::write(app, &game.title_id, chosen)?;
+        game_config::write(app, &game.title_id, revision(game), chosen)?;
         let choice = chosen.get(WII_REMOTE).filter(|choice| controllers::REMOTE_CHOICES.contains(&choice.as_str()));
         if omoio_settings(app).wii_remotes.get(&game.title_id) == choice {
             return Ok(());
@@ -666,6 +726,20 @@ impl super::EmulatorBackend for Dolphin {
             Console::GameCube => saves::gamecube_folder(&user, kept_as),
             _ => saves::wii_folder(&user, &game.title_id, kept_as),
         }
+    }
+
+    fn old_copies(&self, app: &AppHandle) -> Vec<super::OldCopy> {
+        if self.console == Console::Wii { old::copies(app) } else { Vec::new() }
+    }
+
+    fn old_copy(&self, app: &AppHandle, picked: &Path) -> Option<Result<super::OldCopy, String>> {
+        if self.console == Console::Wii { old::picked(picked, &old::Pc::this(app)) } else { None }
+    }
+
+    fn look_through(&self, app: &AppHandle, old: &super::OldCopy, cancel: &AtomicBool) -> Result<super::Holds, String> {
+        let mut holds = old::look(old, &crate::bring_over::read_out(app)?, cancel)?;
+        packs::from_old(app, &old.data, &mut holds);
+        Ok(holds)
     }
 
     /// A GameCube save is known by what it holds, and a file of the same
@@ -703,6 +777,12 @@ impl super::EmulatorBackend for Dolphin {
     /// afresh before each game.
     fn write_layout_to_start(&self, app: &AppHandle, title_id: &str, scope: &str, players: &[Player]) -> Result<(), String> {
         controllers::write(app, self.console, scope, players, remote(app, title_id))
+    }
+
+    /// Only player 1's remote is on whether or not their pad is
+    /// (`controllers::write`).
+    fn hears_later(&self, _app: &AppHandle, _title_id: &str, players: &[Player]) -> Vec<Pad> {
+        crate::core::pad_layout::xinput_pads(players.get(..1).unwrap_or_default())
     }
 
     fn missing_first_player(&self, _app: &AppHandle, players: &[Player], connected: &[Pad]) -> Option<String> {
@@ -761,8 +841,8 @@ impl super::EmulatorBackend for Dolphin {
             // that can't be read counts as Dolphin's defaults.
             let dolphin_ini = ini::read(&user.join("Config").join("Dolphin.ini")).unwrap_or_default();
             command.args(controllers::gamecube_ports_off(&dolphin_ini));
-            if crate::own_portal::picked(app, &game.title_id) {
-                command.args(own_portal_args(&dolphin_ini));
+            if crate::core::figures::is_skylanders(&game.title) {
+                command.args(own_portal_args(&dolphin_ini, crate::own_portal::picked(app, &game.title_id)));
             }
         }
         // Served only with a friend in the game (`prepare`).
@@ -832,10 +912,6 @@ impl super::EmulatorBackend for Dolphin {
     /// card is written a second after the game's last change, or as the game
     /// stops (`GCMemcardDirectory`, Core/HW/GCMemcard/GCMemcardDirectory.cpp).
     /// Ended at once, Dolphin would lose them all.
-    fn closes_when_asked(&self) -> bool {
-        true
-    }
-
     fn ask_to_close(&self, pid: u32) -> bool {
         #[cfg(windows)]
         { portal::ask_to_close(pid) }
@@ -857,6 +933,18 @@ impl super::EmulatorBackend for Dolphin {
 
     fn log_file(&self, app: &AppHandle) -> Option<PathBuf> {
         install::user_dir(app).ok().map(|user| log::path(&user))
+    }
+
+    fn refused_start(&self, app: &AppHandle, since: std::time::SystemTime) -> Option<String> {
+        log::refusal(&install::user_dir(app).ok()?, self.console, since).map(str::to_string)
+    }
+
+    fn held_up(&self, app: &AppHandle, since: std::time::SystemTime, waited: std::time::Duration) -> Option<String> {
+        log::held_up(&install::user_dir(app).ok()?, since, waited).then(|| HELD_UP.to_string())
+    }
+
+    fn start_got_to(&self, app: &AppHandle, since: std::time::SystemTime) -> Option<String> {
+        Some(log::got_to(&install::user_dir(app).ok()?, since))
     }
 
     #[cfg(windows)]
@@ -944,11 +1032,16 @@ mod tests {
     }
 
     #[test]
-    fn the_real_portal_joins_the_devices_dolphin_passes_through() {
-        let args = |ini: &str| own_portal_args(ini).pop().unwrap();
-        assert_eq!(args(""), "Dolphin.USBPassthrough.Devices=1430:0150");
-        let others = args("[USBPassthrough]\r\nDevices = 057e:0306, 1430:0150\r\n");
-        assert_eq!(others, "Dolphin.USBPassthrough.Devices=057e:0306,1430:0150");
+    fn the_real_portal_is_passed_through_only_where_it_is_played_on() {
+        let args = |ini: &str, own| own_portal_args(ini, own).pop();
+        let listed = "[USBPassthrough]\r\nDevices = 057e:0306, 1430:0150\r\n";
+        let without = "[USBPassthrough]\r\nDevices = 057e:0306\r\n";
+        assert_eq!(args("", true).as_deref(), Some("Dolphin.USBPassthrough.Devices=1430:0150"));
+        assert_eq!(args(without, true).as_deref(), Some("Dolphin.USBPassthrough.Devices=057e:0306,1430:0150"));
+        assert_eq!(args(listed, true), None, "it is there already");
+        // Omoio's portal is played on, so the game gets that one alone.
+        assert_eq!(args(listed, false).as_deref(), Some("Dolphin.USBPassthrough.Devices=057e:0306"));
+        assert_eq!(args(without, false), None);
     }
 
     #[test]

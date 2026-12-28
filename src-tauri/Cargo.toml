@@ -1,6 +1,6 @@
 [package]
 name = "omoio"
-version = "0.5.0"
+version = "0.6.0"
 description = "A native game library for PS3, Wii U, Wii, GameCube and 3DS"
 authors = ["Bertram Bech"]
 license = "MIT"
@@ -128,7 +128,10 @@ gilrs = "0.11"
 # ShellExecuteEx find and install the Visual C++ runtime the emulators need,
 # and WinTrust checks Microsoft signed it. See vc_runtime.rs. The same two,
 # with the device functions and DeviceIoControl, find, ask and install the
-# driver a friend's controller needs in a PS3 game. See pad_driver.rs. Raw
+# driver a friend's controller needs in a PS3 game. See pad_driver.rs. The
+# device functions and properties also say which driver a real portal has and
+# change it, and with the USB piece that one was plugged in. See
+# real_portal.rs. Raw
 # Input reads the keyboard and mouse while Cemu is in
 # front, for the pad Omoio plays it through. See raw_input.rs. The event log
 # says what Windows wrote down about an emulator that ended on its own. See
@@ -138,12 +141,16 @@ gilrs = "0.11"
 # Playing with a friend captures the game's window (Graphics Capture,
 # Direct3D 11), encodes it (Media Foundation), captures the emulator's sound
 # (Core Audio), lists this PC's networks (IP Helper) and reads a pasted code
-# (the clipboard). See coop/.
+# (the clipboard). See coop/. Globalization says which languages Windows
+# shows its menus in. See own_language.rs. Wait chains say what a stuck page
+# waits for. See page_watch.rs.
 windows = { version = "0.62", features = [
     "Graphics_Capture",
     "Graphics_DirectX_Direct3D11",
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
+    "Win32_Devices_Usb",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D11",
     "Win32_Graphics_Dxgi",
@@ -159,6 +166,7 @@ windows = { version = "0.62", features = [
     "Win32_Networking_WinSock",
     "Win32_Security",
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Security_Cryptography",
     "Win32_Security_Cryptography_Catalog",
     "Win32_Security_Cryptography_Sip",
@@ -167,6 +175,7 @@ windows = { version = "0.62", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_DataExchange",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_EventLog",
     "Win32_System_IO",
     "Win32_System_JobObjects",
@@ -177,7 +186,9 @@ windows = { version = "0.62", features = [
     "Win32_System_Power",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",
+    "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_System_WinRT_Direct3D11",
     "Win32_System_WinRT_Graphics_Capture",

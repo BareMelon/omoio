@@ -28,8 +28,24 @@ pub struct Setting {
 /// represented.
 pub type Chosen = BTreeMap<String, String>;
 
+/// One setting that can make a game lighter, and what "Runs slowly?" says
+/// of it (crate::slow).
+#[derive(Debug, Clone, PartialEq)]
+pub struct Lighter {
+    pub id: &'static str,
+    pub key: String,
+    /// The choice that is lighter.
+    pub to: &'static str,
+    pub name: &'static str,
+    pub now: &'static str,
+    pub text: &'static str,
+    pub button: &'static str,
+    /// Said once it is changed.
+    pub done: &'static str,
+}
+
 /// Everything the settings sheet needs for one game.
-#[derive(Serialize)]
+#[derive(Default, Serialize)]
 pub struct GameSettings {
     /// The emulator's name, for "Cemu default" and the like.
     pub emulator: String,
@@ -37,11 +53,14 @@ pub struct GameSettings {
     pub chosen: Chosen,
     /// Why Omoio set any of them itself, by key.
     pub reasons: BTreeMap<String, String>,
+    /// The ones among them that are Omoio's while nothing is chosen, rather
+    /// than the emulator's own default, by key.
+    pub omoio_defaults: Vec<String>,
     /// The groups the Common tab shows, in order.
     pub common_groups: Vec<String>,
     /// The one choice above the settings, where the emulator has it. Added
     /// by the command, which knows the screen.
     pub picture: Option<Picture>,
-    /// The switch for 60 frames a second, where a pack offers it.
+    /// How many frames a second it runs at, where it can run at more.
     pub smooth: Option<Smooth>,
 }

@@ -8,6 +8,7 @@ use crate::core::console::{Console, Features};
 use crate::core::figures::{has_portal_menu, is_skylanders, portal_menu_note};
 use crate::core::tested::{played, Played};
 use crate::core::toys::{self, Toy};
+use crate::core::which_version::{self, Advice};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 
@@ -94,6 +95,9 @@ pub struct Listing {
     /// For a game played in Omoio, what its card and page say beside
     /// `status`, which stays the list's own (`tested::played`).
     pub tested: Option<Played>,
+    /// For a game played with a toy, whether this is the version to play,
+    /// and what it is known to do wrong, whatever its list rates it.
+    pub advice: Option<Advice>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -157,7 +161,7 @@ fn is_region_note(inside: &str) -> bool {
 
 /// The name without its region and language notes. Any other bracketed note
 /// stays: "(Multiplayer Beta)" is a different title from the game.
-fn without_region_notes(name: &str) -> String {
+pub(crate) fn without_region_notes(name: &str) -> String {
     let mut kept = String::new();
     let mut rest = name;
     while let Some(open) = rest.find(['(', '[']) {
@@ -237,7 +241,7 @@ pub fn same_game(name: &str) -> String {
 
 /// Demos, trials and betas are their own titles with their own results, and
 /// someone who owns one should find it, so they are marked rather than dropped.
-fn is_demo(name: &str) -> bool {
+pub fn is_demo(name: &str) -> bool {
     name.contains("体験版")
         || fold(name)
             .split(' ')
@@ -330,6 +334,10 @@ fn listing_of(mut entries: Vec<Entry>) -> Listing {
     let toy_menu = toy.map(|(toy, entry)| toys::has_menu(toy, entry.console, &entry.title_id, &entry.name));
     let toy_note = toy.and_then(|(_, entry)| toys::page_note(entry.console, &entry.title_id, &entry.name));
 
+    let advice = entries
+        .iter()
+        .find_map(|entry| which_version::advice(entry.console, &entry.title_id, &entry.name));
+
     let first = &entries[0];
     Listing {
         console: first.console,
@@ -351,6 +359,7 @@ fn listing_of(mut entries: Vec<Entry>) -> Listing {
         toy_menu,
         toy_note,
         tested: played(first.console, &first.name),
+        advice,
     }
 }
 
@@ -446,15 +455,19 @@ mod tests {
             ps3("BLES01784", "Batman: Arkham Origins", "EU", "go"),
             titled(Console::WiiU, "superchargers", "Skylanders: SuperChargers", vec!["US", "EU"], "go"),
             titled(Console::WiiU, "giants", "Skylanders: Giants", vec!["US", "EU"], "go"),
+            titled(Console::N3ds, "swapforce", "Skylanders SWAP Force", vec!["US", "EU"], "go"),
         ]);
         let find = |console: Console, name: &str| {
             listings.iter().find(|l| l.console == console && l.name == name).unwrap()
         };
         let superchargers = find(Console::Ps3, "Skylanders SuperChargers");
-        assert_eq!(superchargers.portal_menu, Some(false));
+        assert_eq!(superchargers.portal_menu, Some(true));
+        assert!(superchargers.portal_note.as_deref().is_some_and(|note| note.starts_with("Nobody has tested")));
+        let on_3ds = find(Console::N3ds, "Skylanders SWAP Force");
+        assert_eq!(on_3ds.portal_menu, Some(false));
         assert_eq!(
-            superchargers.portal_note.as_deref(),
-            Some("The portal menu doesn't work in this version yet. It works in the Wii U version.")
+            on_3ds.portal_note.as_deref(),
+            Some("The portal menu doesn't work in this version yet. It works in the PS3 and Wii U versions.")
         );
         let trap_team = find(Console::Ps3, "Skylanders Trap Team");
         assert_eq!((trap_team.portal_menu, trap_team.portal_note.as_deref()), (Some(true), None));
@@ -501,6 +514,24 @@ mod tests {
         assert_eq!(superchargers.toy_note, None);
         let batman = find(Console::Ps3, "Batman: Arkham Origins");
         assert_eq!((batman.toy, batman.toy_menu, batman.toy_note.as_deref()), (None, None, None));
+    }
+
+    /// Its menu works, so its tile said "Works in Omoio" and no more.
+    #[test]
+    fn a_game_that_runs_poorly_on_one_console_says_so_and_names_the_better_one() {
+        let listings = group(vec![
+            ps3("BLES01398", "Skylanders: Spyro's Adventure", "EU", "go"),
+            ps3("BLES02055", "Skylanders Trap Team", "EU", "warn"),
+            titled(Console::Wii, "SSPP52", "Skylanders: Spyro's Adventure", vec!["EU"], "go"),
+        ]);
+        let advice = |console: Console, name: &str| {
+            listings.iter().find(|l| l.console == console && l.name == name).unwrap().advice.clone().unwrap()
+        };
+        let on_ps3 = advice(Console::Ps3, "Skylanders: Spyro's Adventure");
+        assert_eq!(on_ps3.badge, "Wii recommended");
+        assert!(on_ps3.problem.contains("freeze"));
+        assert!(advice(Console::Wii, "Skylanders: Spyro's Adventure").pick);
+        assert_eq!(advice(Console::Ps3, "Skylanders Trap Team").badge, "Wii U recommended");
     }
 
     #[test]

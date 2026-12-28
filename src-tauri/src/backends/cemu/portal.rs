@@ -216,6 +216,9 @@ static ANSWERED: Mutex<Option<(u32, bool)>> = Mutex::new(None);
 /// The Cemu `prepare` began asking for its server, and when.
 static ASKED: Mutex<Option<(u32, Instant)>> = Mutex::new(None);
 
+/// The Cemu `prepare` was told can't fill the Toy Pad or the Infinity Base.
+static LACKS_TOYS: Mutex<Option<u32>> = Mutex::new(None);
+
 /// Cemu's characters with each figure's id and variant, as its figure maker
 /// lists them. The server gives only the numbers, and the menu knows a
 /// figure by the name Cemu's window would show for it.
@@ -232,7 +235,11 @@ static NAMES: Mutex<Vec<Character>> = Mutex::new(Vec::new());
 /// if maybe in another slot. The window, though, would show none of the
 /// figures the server put on, so once the server has answered it does every
 /// errand it can for the rest of the game.
-pub fn prepare(pid: u32) {
+///
+/// `lacks_toys` is what the installed version says of it
+/// (`release::lacks_toys`), kept for `toy_server`.
+pub fn prepare(pid: u32, lacks_toys: bool) {
+    *LACKS_TOYS.lock().unwrap_or_else(PoisonError::into_inner) = lacks_toys.then_some(pid);
     *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, false));
     *ASKED.lock().unwrap_or_else(PoisonError::into_inner) = Some((pid, Instant::now()));
     std::thread::spawn(move || {
@@ -268,12 +275,61 @@ pub(super) fn answered(pid: u32) -> Option<Server> {
     (*ANSWERED.lock().unwrap_or_else(PoisonError::into_inner) == Some((pid, true))).then(ours)
 }
 
+/// Why the Toy Pad's or the Infinity Base's menu has no server to ask.
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum NoServer {
+    /// The installed Cemu has no commands for these toys.
+    OldCemu,
+    /// The game is still starting.
+    Starting,
+    /// `SERVER_WAIT` is up with no answer: a PC slower than that, or a Cemu
+    /// that couldn't open its port ("Cannot start server on port",
+    /// SkylanderPortalIPC.cpp), which only a new start mends.
+    Silent,
+}
+
+/// The portal server of `pid` for the Toy Pad and the Infinity Base. That
+/// the Cemu is the wrong one is said only when its version says so, never
+/// from its silence.
+pub(super) fn toy_server(pid: u32) -> Result<Server, NoServer> {
+    answered_late(pid).ok_or_else(|| {
+        let lacks = *LACKS_TOYS.lock().unwrap_or_else(PoisonError::into_inner) == Some(pid);
+        no_server(lacks, never_answered(pid))
+    })
+}
+
+fn no_server(lacks_toys: bool, gave_up: bool) -> NoServer {
+    match (lacks_toys, gave_up) {
+        (true, _) => NoServer::OldCemu,
+        (false, false) => NoServer::Starting,
+        (false, true) => NoServer::Silent,
+    }
+}
+
+/// `answered`, for the Toy Pad and the Infinity Base, which have no window to
+/// go through instead: a Cemu that took longer than `SERVER_WAIT` to start
+/// its server is asked again each time the menu wants it, so a slow start
+/// doesn't leave the menu shut for the rest of the game.
+fn answered_late(pid: u32) -> Option<Server> {
+    answered(pid).or_else(|| ask_again(pid, ours()))
+}
+
+fn ask_again(pid: u32, server: Server) -> Option<Server> {
+    if !never_answered(pid) || !says_hello(&server) {
+        return None;
+    }
+    let mut answered = ANSWERED.lock().unwrap_or_else(PoisonError::into_inner);
+    // Another Cemu may have been started meanwhile.
+    if *answered != Some((pid, false)) {
+        return None;
+    }
+    *answered = Some((pid, true));
+    Some(server)
+}
+
 /// Whether `prepare` asked the Cemu started as `pid` for its server for all
-/// of `SERVER_WAIT` and heard nothing back: a Cemu without the server, or
-/// one that starts it only for the Skylanders portal, as v2.6-2 does
-/// (`Start`, the build's SkylanderPortalIPC.cpp line 426, read 4 November
-/// 2026), in a game played with another toy.
-pub(super) fn never_answered(pid: u32) -> bool {
+/// of `SERVER_WAIT` and heard nothing back.
+fn never_answered(pid: u32) -> bool {
     let asked = *ASKED.lock().unwrap_or_else(PoisonError::into_inner);
     let answered = *ANSWERED.lock().unwrap_or_else(PoisonError::into_inner);
     gave_up(answered, asked, pid, Instant::now())
@@ -349,14 +405,10 @@ fn on_portal(server: &Server) -> Result<Vec<String>, String> {
 /// Load takes off what its row held first (`EmulatedUSBDeviceFrame.cpp`
 /// lines 283 to 300), and the server's `load` wants the slot empty, as
 /// RPCS3's does ("no free slot", the build's `SkylanderPortalIPC.cpp` lines
-/// 136 to 138), so a full slot is emptied and the figure tried again.
+/// 136 to 138), so a full slot is emptied first (`Server::load_over`).
 fn load_through(server: &Server, slot: usize, file: &Path) -> Result<(), String> {
     let path = file.to_str().ok_or(LOAD_FAILED)?;
-    let loaded = match server.load(slot, path) {
-        Err(Failed::Refused(why)) if why == "no free slot" => server.remove(slot).and_then(|()| server.load(slot, path)),
-        other => other,
-    };
-    match loaded {
+    match server.load_over(slot, path) {
         Ok(_) => Ok(()),
         Err(Failed::Refused(_)) => Err(LOAD_FAILED.to_string()),
         Err(_) => Err(NOT_ANSWERING.to_string()),
@@ -433,6 +485,46 @@ fn deafen(server: &Server) -> Deaf {
         Err(Failed::Refused(why)) if why == "invalid argument" && server.ask("hush on").is_ok() => Deaf::UntilTold,
         Err(_) => Deaf::NotAtAll,
     }
+}
+
+/// Whether the Cemu running as `pid` can connect a controller for `player`,
+/// counted from 0, who has none or one that is `nobodys`. A build from before it could answers
+/// "unknown command" (`HandleController`, the build's SkylanderPortalIPC.cpp,
+/// branch 060-player-two), and one with no server for this game nothing.
+pub fn has_place_for(pid: u32, player: usize, nobodys: impl Fn() -> bool) -> bool {
+    answered(pid).is_some_and(|server| can_seat(&server, player, nobodys))
+}
+
+fn can_seat(server: &Server, player: usize, nobodys: impl Fn() -> bool) -> bool {
+    match is_empty(server, player) {
+        Some(empty) => empty || nobodys(),
+        None => false,
+    }
+}
+
+/// `None` for a Cemu that can't say.
+fn is_empty(server: &Server, player: usize) -> Option<bool> {
+    let lines = server.ask("controller status").ok()?;
+    if lines.contains(&format!("player{player} empty")) {
+        return Some(true);
+    }
+    lines.contains(&format!("player{player} connected")).then_some(false)
+}
+
+/// Has Cemu take `player`'s controller away, if they have one.
+pub fn free_place(pid: u32, player: usize) -> Result<(), String> {
+    let server = answered(pid).ok_or("Cemu doesn't answer")?;
+    if is_empty(&server, player) != Some(false) {
+        return Ok(());
+    }
+    server.ask(&format!("controller remove {player}")).map(drop).map_err(|why| format!("Cemu couldn't free the place: {why:?}"))
+}
+
+/// Has Cemu read `controller<player>.xml` and connect it, which the game
+/// hears of as of a controller that is turned on.
+pub fn connect_controller(pid: u32, player: usize) -> Result<(), String> {
+    let server = answered(pid).ok_or("Cemu doesn't answer")?;
+    server.ask(&format!("controller add {player}")).map(drop).map_err(|why| format!("Cemu couldn't connect the controller: {why:?}"))
 }
 
 /// Counts up each time the game is to be deaf or to hear, so what still asks
@@ -731,6 +823,24 @@ pub(super) fn main_window(pid: u32) -> Option<HWND> {
         unsafe { GetWindowThreadProcessId(window, Some(&mut owner)) };
         owner == pid && (!unsafe { GetMenu(window) }.is_invalid() || title(window).starts_with("Cemu"))
     })
+}
+
+/// Asks Cemu to close, as its window's own button does. The input settings
+/// window that keeps the game deaf behind Big Picture is modal, so it goes
+/// first (`hush`).
+pub fn ask_to_close(pid: u32) -> bool {
+    {
+        let mut quiet = quiet();
+        quiet.deaf = false;
+        close_shown(pid, &mut quiet);
+    }
+    until(GONE_WAIT, || quiet().settled(Instant::now(), exists));
+    main_window(pid).is_some_and(crate::backends::ask_window)
+}
+
+/// Whether a message is up over Cemu's window, which Cemu then can't close.
+pub fn asks_back(pid: u32) -> bool {
+    main_window(pid).is_some_and(|main| !crate::backends::rpcs3::overlay::enabled(main.0 as isize))
 }
 
 /// Learns the commands Omoio uses from Cemu's menu bar, then takes the bar off
@@ -1675,6 +1785,34 @@ mod tests {
         (Server::new(port, SLOTS), heard)
     }
 
+    /// A Cemu with nobody but player 1, which connects controllers while it
+    /// runs when `connects`.
+    fn seating_two(connects: bool) -> Server {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let stream = stream.unwrap();
+                let mut line = String::new();
+                BufReader::new(&stream).read_line(&mut line).unwrap();
+                let answer = match line.trim_end() {
+                    "controller status" if connects => "player0 connected\nplayer1 empty\nplayer2 connected\nok\n",
+                    _ => "error unknown command\n",
+                };
+                let _ = (&stream).write_all(answer.as_bytes());
+            }
+        });
+        Server::new(port, SLOTS)
+    }
+
+    #[test]
+    fn a_friend_comes_in_to_a_running_game_only_where_nobody_plays() {
+        assert!(can_seat(&seating_two(true), 1, || false));
+        assert!(!can_seat(&seating_two(true), 2, || false), "someone's own");
+        assert!(can_seat(&seating_two(true), 2, || true), "a controller nobody has plugged in");
+        assert!(!can_seat(&seating_two(false), 1, || true), "a Cemu from before it could");
+    }
+
     // One test, since what is asked for is counted for the whole program.
     #[test]
     fn the_game_is_kept_deaf_for_as_long_as_a_menu_is_open() {
@@ -1781,6 +1919,43 @@ mod tests {
         assert!(!gave_up(waiting.0, waiting.1, 8, asked + SERVER_WAIT));
         assert!(!gave_up(Some((8, false)), Some((8, asked)), 7, asked + SERVER_WAIT));
         assert!(!gave_up(None, None, 7, asked + SERVER_WAIT));
+    }
+
+    #[test]
+    fn a_silent_cemu_is_called_the_wrong_one_only_when_its_version_says_so() {
+        assert_eq!(no_server(true, false), NoServer::OldCemu, "said at once, not after the wait");
+        assert_eq!(no_server(true, true), NoServer::OldCemu);
+        assert_eq!(no_server(false, false), NoServer::Starting);
+        assert_eq!(no_server(false, true), NoServer::Silent, "a slow start, or a port it couldn't open");
+    }
+
+    #[test]
+    fn a_server_that_starts_after_the_wait_is_found_for_the_other_toys() {
+        use std::io::{BufRead, BufReader, Write};
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let serving = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut line = String::new();
+            BufReader::new(&stream).read_line(&mut line).unwrap();
+            (&stream).write_all(format!("{HELLO}\n").as_bytes()).unwrap();
+            line
+        });
+        let pid = 4_200_001;
+        let started = |since: Instant| {
+            *ANSWERED.lock().unwrap() = Some((pid, false));
+            *ASKED.lock().unwrap() = Some((pid, since));
+        };
+        // While `prepare` still asks, nothing else does.
+        started(Instant::now());
+        assert!(ask_again(pid, Server::new(port, SLOTS)).is_none());
+        started(Instant::now().checked_sub(SERVER_WAIT).unwrap());
+        assert!(never_answered(pid));
+        assert!(ask_again(pid, Server::new(port, SLOTS)).is_some());
+        assert_eq!(serving.join().unwrap(), "hello\n");
+        // Remembered, so it isn't asked again.
+        assert!(answered(pid).is_some());
+        assert!(!never_answered(pid));
     }
 
     /// Needs a Cemu running and a figure file, so it runs only by hand:

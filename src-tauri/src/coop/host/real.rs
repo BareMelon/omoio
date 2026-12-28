@@ -10,8 +10,9 @@ use crate::coop::peer::{Keys, Out, Peer, Said};
 use crate::coop::sound::sound;
 use crate::coop::lender::{self, Lend};
 use crate::coop::visitors::{self, Job};
-use crate::coop::{clock_us, hold, publish, Opened, Running, Sitting, NO_ADDRESS};
+use crate::coop::{clock_us, hold, publish, Opened, Running, Sitting, Trouble, NO_ADDRESS};
 use crate::core::coop::code::{self, Fingerprint, Invite, Place, Reply};
+use crate::core::coop::packet::What;
 use crate::core::coop::pad::FriendPad;
 use crate::core::coop::rate::{Rate, Setting};
 use crate::core::coop::state::{Can, CoopState, Problem};
@@ -197,11 +198,23 @@ struct Real {
     pad: Arc<FriendPad>,
     short: bool,
     about: About,
-    /// What looks after what the friend brought, from the first of it on.
+    /// What looks after what the friend brings and says what is on the portal,
+    /// from when the friend is here in a game with figures.
     figures: Option<Sender<Job>>,
     /// Puts a duel's figures on, from the first of them on. Once this is
     /// dropped it takes them off and ends.
     lender: Option<Sender<Lend>>,
+}
+
+impl Real {
+    fn stop_capture(&self) {
+        let running = {
+            let mut capture = hold(&self.capture);
+            capture.asked += 1;
+            std::mem::take(&mut capture.running)
+        };
+        drop(running);
+    }
 }
 
 impl Parts for Real {
@@ -219,6 +232,7 @@ impl Parts for Real {
     fn connect(&mut self, friend: &Fingerprint, epoch: u16) -> Result<(), String> {
         self.disconnect();
         let started = self.way.with(|path, keys| {
+            path.call(None);
             let (peer, said) = Peer::start(path.clone(), keys, friend, epoch)?;
             let peer = Arc::new(peer);
             let takes = Arc::downgrade(&peer);
@@ -262,7 +276,7 @@ impl Parts for Real {
     }
 
     fn figures(&mut self, friend: &str, job: Job) {
-        if self.figures.is_none() && matches!(job, Job::Put { .. } | Job::Owed { .. }) {
+        if self.figures.is_none() && matches!(job, Job::Put { .. } | Job::Owed { .. } | Job::Again) {
             let sent = self.sent.clone();
             let say = move |word: &FromHost| {
                 if let (Some(peer), Ok(text)) = (sent.peer(), serde_json::to_string(word)) {
@@ -303,11 +317,21 @@ impl Parts for Real {
             let before = std::mem::take(&mut hold(&capture).running);
             drop(before);
             let (mut running, mut troubles) = (Vec::new(), Vec::new());
-            for one in [picture(window, pid, setting, sent.clone()), sound(pid, sent)] {
-                match one {
-                    Ok(one) => running.push(one),
-                    Err(trouble) => troubles.push(trouble),
+            match picture(window, pid, setting, sent.clone()) {
+                Ok(one) => running.push(one),
+                Err(trouble) => troubles.push(trouble),
+            }
+            let silent = {
+                let (capture, tell, troubles) = (capture.clone(), tell.clone(), troubles.clone());
+                move || {
+                    if hold(&capture).asked == asked {
+                        let _ = tell.send(Told::Sending(troubles.iter().copied().chain([Trouble::NoSound]).collect()));
+                    }
                 }
+            };
+            match sound(pid, sent, silent) {
+                Ok(one) => running.push(one),
+                Err(trouble) => troubles.push(trouble),
             }
             for trouble in &troubles {
                 crate::omoio_log::line(&format!("a friend goes without part of the game: {trouble:?}"));
@@ -329,13 +353,16 @@ impl Parts for Real {
         publish(&self.app, self.number, state);
     }
 
+    fn rest(&mut self) {
+        self.stop_capture();
+        self.disconnect();
+        // Each takes off what it has on before it goes.
+        (self.figures, self.lender) = (None, None);
+        self.way.with(|path, _| path.call(Some(What::Rests)));
+    }
+
     fn end(&mut self, said: bool) {
-        let running = {
-            let mut capture = hold(&self.capture);
-            capture.asked += 1;
-            std::mem::take(&mut capture.running)
-        };
-        drop(running);
+        self.stop_capture();
         if said {
             std::thread::sleep(LAST_WORD);
         }

@@ -9,33 +9,45 @@ import {
   keepBackup,
   onSavesCopied,
   restoreSaves,
+  startSavesOver,
   takeOutBackup,
   type Game,
   type SaveBackup,
 } from "../api";
 import { momentText } from "../playTime";
-import { asksFirst } from "./settingRow";
+import { asksFirst, row } from "./settingRow";
 import { openSheet } from "./sheet";
+import { number, plural, t } from "../language";
 
 function formatSize(bytes: number): string {
-  if (bytes < 1024) return `${bytes} B`;
+  if (bytes < 1024) return t("{n} B", { n: bytes });
   const mb = bytes / 1024 ** 2;
-  return mb >= 1 ? `${mb.toFixed(1)} MB` : `${Math.round(bytes / 1024)} KB`;
+  return mb >= 1 ? t("{n} MB", { n: number(mb, 1) }) : t("{n} KB", { n: number(bytes / 1024) });
 }
 
 /// What to know about the copies, on the desktop and in Big Picture.
 /// `afterPlay` is whether Omoio takes them by itself.
 export function aboutCopies(emulator: string, beforeUpdates: boolean, afterPlay: boolean): string {
   if (afterPlay) {
-    return "Omoio copies them after you play, and keeps the newest 10. Copies you make yourself stay until you delete them.";
+    return t("Omoio copies them after you play, and keeps the newest 10. Copies you make yourself stay until you delete them.");
   }
-  const stay = `Reinstalling ${emulator} doesn't touch the copies.`;
-  return beforeUpdates ? `Omoio takes a copy before every update. ${stay}` : stay;
+  const stay = t("Reinstalling {emulator} doesn't touch the copies.", { emulator });
+  return beforeUpdates ? `${t("Omoio takes a copy before every update.")} ${stay}` : stay;
 }
 
-/// Why Omoio took this copy by itself, if it did.
-export function copiedWhen(backup: SaveBackup): string | undefined {
-  return backup.replaced ? "Before a copy was put back" : backup.automatic ? "After playing" : undefined;
+/// What starting a game over does, in both places it is offered. The figures'
+/// own files hold their progress, not the game's saves.
+export function aboutStartingOver(game: Game): string {
+  const does = t("Clears the game's saves, so it begins as new. Omoio copies them first, so you can put them back.");
+  // Pokémon X and Y keep some of it in one place (azahar/saves.rs).
+  if (game.console === "n3ds") return `${does} ${t("What it shares with another of your games stays.")}`;
+  return game.toy === "skylanders" ? `${does} ${t("Your Skylanders keep their levels and gold.")}` : does;
+}
+
+/// Why Omoio took this copy by itself, if it did, or where it came from.
+export function copiedWhen(backup: SaveBackup, emulator: string): string | undefined {
+  if (backup.brought) return t("From your old {emulator}", { emulator });
+  return backup.replaced ? t("Before a copy was put back") : backup.automatic ? t("After playing") : undefined;
 }
 
 export async function openSaves(game: Game, onChanged: () => void): Promise<void> {
@@ -43,7 +55,7 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
   const afterPlay = await getSettings().then((settings) => settings.copy_saves_after_play).catch(() => false);
   // A copy is taken before an update only where Omoio installs updates.
   const beforeUpdates = game.features.updates;
-  const { sheet, close: takeAway } = openSheet("Saved games", close, "wide");
+  const { sheet, close: takeAway } = openSheet(t("Saved games"), close, "wide");
 
   // One taken for the last time it was played can still be on its way.
   const copied = onSavesCopied((id) => {
@@ -59,7 +71,7 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
 
   const head = document.createElement("div");
   head.innerHTML = `
-    <div class="sheet-h">Saved games</div>
+    <div class="sheet-h">${t("Saved games")}</div>
     <div class="sheet-p"></div>
   `;
   const emulator = EMULATOR_OF[game.console];
@@ -78,13 +90,13 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
   actions.className = "sheet-actions";
   const backUp = document.createElement("button");
   backUp.className = "btn ghost";
-  backUp.textContent = "Back up now";
+  backUp.textContent = t("Back up now");
   const bringIn = document.createElement("button");
   bringIn.className = "btn ghost";
-  bringIn.textContent = "Bring in a copy";
+  bringIn.textContent = t("Bring in a copy");
   const done = document.createElement("button");
   done.className = "btn solid";
-  done.textContent = "Done";
+  done.textContent = t("Done");
   done.onclick = close;
   actions.append(bringIn, backUp, done);
   foot.append(note, actions);
@@ -107,7 +119,20 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
       list.appendChild(said);
     }
 
-    const [hasSaves, backups, notTaken] = await gameSaves(titleId);
+    let found: Awaited<ReturnType<typeof gameSaves>>;
+    try {
+      found = await gameSaves(titleId);
+    } catch (err) {
+      backUp.disabled = true;
+      note.textContent = t("Couldn't be read");
+      const again = document.createElement("button");
+      again.className = "btn";
+      again.textContent = t("Try again");
+      again.onclick = () => void show();
+      list.append(message(typeof err === "string" ? err : t("Couldn't read the saved games.")), again);
+      return;
+    }
+    const [hasSaves, backups, notTaken] = found;
     backUp.disabled = !hasSaves;
     if (notTaken) list.append(message(notTaken));
 
@@ -115,27 +140,53 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
       list.appendChild(
         message(
           !hasSaves
-            ? "This game hasn't saved anything yet, so there is nothing to copy."
+            ? t("Omoio found no saves of this game yet, so there is nothing to copy.")
             : afterPlay
-              ? "No copies kept yet. Omoio makes one the next time you play, or back up now."
+              ? t("No copies kept yet. Omoio makes one the next time you play, or back up now.")
               : beforeUpdates
-              ? "No copies kept yet. Back up now, or let the next update do it."
-              : "No copies kept yet. Back up now to keep one."
+              ? t("No copies kept yet. Back up now, or let the next update do it.")
+              : t("No copies kept yet. Back up now to keep one.")
         )
       );
-      note.textContent = hasSaves ? "Nothing kept yet" : "No saves yet";
-      return;
+      note.textContent = hasSaves ? t("Nothing kept yet") : t("No saves yet");
+    } else {
+      note.textContent = plural(backups.length, "1 copy kept", "{n} copies kept");
+      for (const backup of backups) {
+        list.appendChild(backupRow(backup));
+      }
     }
-    note.textContent = backups.length === 1 ? "1 copy kept" : `${backups.length} copies kept`;
+    if (hasSaves) list.appendChild(startOverRow());
+  }
 
-    for (const backup of backups) {
-      list.appendChild(backupRow(backup));
-    }
+  function startOverRow(): HTMLElement {
+    const { row: line, right } = row(t("Start over"), aboutStartingOver(game));
+    const over = document.createElement("button");
+    over.className = "small-btn";
+    over.textContent = t("Start over");
+    asksFirst(over, t("Clear the saves?"), t("Clearing…"), async () => {
+      if (busy) return;
+      busy = true;
+      try {
+        const kept = await startSavesOver(titleId);
+        busy = false;
+        onChanged();
+        await show(
+          kept
+            ? t("Saves cleared. The game begins as new the next time you play. What you had is the newest copy here.")
+            : t("Omoio found no saves of this game yet.")
+        );
+      } catch (err) {
+        busy = false;
+        await show(typeof err === "string" ? err : t("Couldn't clear the saves."));
+      }
+    });
+    right.append(over);
+    return line;
   }
 
   function backupRow(backup: SaveBackup): HTMLElement {
-    const row = document.createElement("div");
-    row.className = "setting";
+    const line = document.createElement("div");
+    line.className = "setting";
 
     const left = document.createElement("div");
     const when = document.createElement("div");
@@ -143,7 +194,7 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
     when.textContent = momentText(backup.made);
     const detail = document.createElement("div");
     detail.className = "setting-path";
-    detail.textContent = [formatSize(backup.bytes), backup.saves === 1 ? "1 save" : `${backup.saves} saves`, copiedWhen(backup)]
+    detail.textContent = [formatSize(backup.bytes), plural(backup.saves, "1 save", "{n} saves"), copiedWhen(backup, emulator)]
       .filter(Boolean)
       .join(" · ");
     left.append(when, detail);
@@ -153,41 +204,41 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
 
     const restore = document.createElement("button");
     restore.className = "small-btn";
-    restore.textContent = "Put it back";
-    asksFirst(restore, "Replace saves?", "Putting it back…", async () => {
+    restore.textContent = t("Put it back");
+    asksFirst(restore, t("Replace saves?"), t("Putting it back…"), async () => {
       if (busy) return;
       busy = true;
       try {
         await restoreSaves(titleId, backup.made);
         busy = false;
         onChanged();
-        await show("Saves put back. What was there was copied aside first.");
+        await show(t("Saves put back. What was there was copied aside first."));
       } catch (err) {
         busy = false;
-        await show(typeof err === "string" ? err : "Couldn't put that copy back.");
+        await show(typeof err === "string" ? err : t("Couldn't put that copy back."));
       }
     });
 
     const takeOut = document.createElement("button");
     takeOut.className = "small-btn";
-    takeOut.textContent = "Copy to a folder";
+    takeOut.textContent = t("Copy to a folder");
     takeOut.onclick = async () => {
-      const folder = await open({ directory: true, multiple: false, title: "Choose where to put the copy" });
+      const folder = await open({ directory: true, multiple: false, title: t("Choose where to put the copy") });
       if (typeof folder !== "string") return;
       takeOut.disabled = true;
-      takeOut.textContent = "Copying…";
+      takeOut.textContent = t("Copying…");
       try {
         const name = await takeOutBackup(titleId, backup.made, folder);
-        await show(`Copied to a folder called "${name}". Bring in a copy takes it back, here or on another PC.`);
+        await show(t("Copied to a folder called \"{name}\". Bring in a copy takes it back, here or on another PC.", { name }));
       } catch (err) {
-        await show(typeof err === "string" ? err : "Couldn't copy the saves there.");
+        await show(typeof err === "string" ? err : t("Couldn't copy the saves there."));
       }
     };
 
     const forget = document.createElement("button");
     forget.className = "link-btn";
-    forget.textContent = "Delete";
-    asksFirst(forget, "Delete this copy?", "Deleting…", async () => {
+    forget.textContent = t("Delete ## remove for good");
+    asksFirst(forget, t("Delete this copy?"), t("Deleting…"), async () => {
       if (busy) return;
       busy = true;
       try {
@@ -197,15 +248,15 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
         await show();
       } catch (err) {
         busy = false;
-        await show(typeof err === "string" ? err : "Couldn't delete that copy.");
+        await show(typeof err === "string" ? err : t("Couldn't delete that copy."));
       }
     });
 
     if (backup.automatic) {
       const keep = document.createElement("button");
       keep.className = "small-btn";
-      keep.textContent = "Keep";
-      keep.title = "Omoio never removes it then";
+      keep.textContent = t("Keep");
+      keep.title = t("Omoio never removes it then");
       keep.onclick = async () => {
         if (busy) return;
         keep.disabled = true;
@@ -213,26 +264,26 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
           await keepBackup(titleId, backup.made);
           await show();
         } catch (err) {
-          await show(typeof err === "string" ? err : "Couldn't keep that copy.");
+          await show(typeof err === "string" ? err : t("Couldn't keep that copy."));
         }
       };
       right.append(keep);
     }
     right.append(restore, takeOut, forget);
-    row.append(left, right);
-    return row;
+    line.append(left, right);
+    return line;
   }
 
   bringIn.onclick = async () => {
-    const folder = await open({ directory: true, multiple: false, title: "Choose a folder Copy to a folder made" });
+    const folder = await open({ directory: true, multiple: false, title: t("Choose a folder Copy to a folder made") });
     if (typeof folder !== "string") return;
     bringIn.disabled = true;
     try {
       await bringInBackup(titleId, folder);
       onChanged();
-      await show("The copy is in the list. Put it back to have it in the game.");
+      await show(t("The copy is in the list. Put it back to have it in the game."));
     } catch (err) {
-      await show(typeof err === "string" ? err : "Couldn't bring that copy in.");
+      await show(typeof err === "string" ? err : t("Couldn't bring that copy in."));
     } finally {
       bringIn.disabled = false;
     }
@@ -240,15 +291,15 @@ export async function openSaves(game: Game, onChanged: () => void): Promise<void
 
   backUp.onclick = async () => {
     backUp.disabled = true;
-    backUp.textContent = "Backing up…";
+    backUp.textContent = t("Backing up…");
     try {
       const made = await backUpSaves(titleId);
       onChanged();
-      await show(made ? "Copy taken." : "This game hasn't saved anything yet.");
+      await show(made ? t("Copy taken.") : t("Omoio found no saves of this game yet."));
     } catch (err) {
-      await show(typeof err === "string" ? err : "Couldn't copy the saves.");
+      await show(typeof err === "string" ? err : t("Couldn't copy the saves."));
     } finally {
-      backUp.textContent = "Back up now";
+      backUp.textContent = t("Back up now");
       backUp.disabled = false;
     }
   };

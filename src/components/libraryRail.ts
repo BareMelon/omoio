@@ -5,9 +5,11 @@ import { keepFocus } from "./place";
 import { rawgCredit } from "./rawgCredit";
 import { moveWithArrows } from "./sidebar";
 import { openJoin } from "../coop/screen";
-import { JOIN } from "../coop/words";
+import { follow, isAway, session } from "../coop/session";
+import { JOIN, JOIN_AGAIN } from "../coop/words";
 import { byPlay, LIBRARY_SORTS, type LibrarySort } from "../playTime";
 import { store } from "../state";
+import { t } from "../language";
 
 /// The library as it is narrowed down and sorted, for the rail and the grid.
 export function libraryGames(): { consoles: Console[]; only: Console | null; shown: Game[] } {
@@ -36,14 +38,14 @@ export function libraryGames(): { consoles: Console[]; only: Console | null; sho
 export function renderLibraryRail(): HTMLElement {
   const rail = document.createElement("nav");
   rail.className = "rail";
-  rail.setAttribute("aria-label", "Library");
+  rail.setAttribute("aria-label", t("Library"));
   rail.innerHTML = `
     <div class="rail-head">
-      <div class="search">${icon("search")}<input type="text" placeholder="Search your games" aria-label="Search your games" /></div>
-      <select class="select" aria-label="Sort">
+      <div class="search">${icon("search")}<input type="text" placeholder="${t("Search your games")}" aria-label="${t("Search your games")}" /></div>
+      <select class="select" aria-label="${t("Sort")}">
         ${LIBRARY_SORTS.map(({ value, label }) => `<option value="${value}">${label}</option>`).join("")}
       </select>
-      <div class="seg" role="group" aria-label="Console"></div>
+      <div class="seg" role="group" aria-label="${t("Console")}"></div>
     </div>
     <div class="rail-list"></div>
     <div class="rail-foot"></div>
@@ -57,6 +59,12 @@ export function renderLibraryRail(): HTMLElement {
   sort.onchange = () => store.setLibrarySort(sort.value as LibrarySort);
   moveWithArrows(list);
   foot.append(rawgCredit());
+
+  const joinWords = () => (isAway() && session().side === "friend" ? JOIN_AGAIN : JOIN);
+  follow(() => {
+    const words = list.querySelector('[data-key="join"] .rail-name');
+    if (words) words.textContent = joinWords();
+  });
 
   let drawn: unknown[] = [];
   let shownGame: string | undefined;
@@ -75,7 +83,7 @@ export function renderLibraryRail(): HTMLElement {
       showConsoles(seg, consoles, only);
       foot.classList.toggle("gone", !games.some((game) => game.cover_source === "rawg"));
 
-      const every = item(null, "All games");
+      const every = item(null, t("All games"));
       every.insertAdjacentHTML("afterbegin", icon("layout-grid"));
       const count = document.createElement("span");
       count.className = "rail-n";
@@ -84,11 +92,11 @@ export function renderLibraryRail(): HTMLElement {
       const join = document.createElement("button");
       join.className = "rail-item";
       join.dataset.key = "join";
-      join.innerHTML = `${icon("user-round")}<span class="rail-name">${JOIN}</span>`;
+      join.innerHTML = `${icon("user-round")}<span class="rail-name">${joinWords()}</span>`;
       join.onclick = openJoin;
       const heading = document.createElement("div");
       heading.className = "rail-h";
-      heading.textContent = games.length > 0 && shown.length === 0 ? "No match" : "Your games";
+      heading.textContent = games.length > 0 && shown.length === 0 ? t("No match") : t("Your games");
       if (games.length === 0) heading.classList.add("gone");
       const twice = ownedTwice(games);
       keepFocus(list, () =>
@@ -124,7 +132,7 @@ function showConsoles(seg: HTMLElement, consoles: Console[], only: Console | nul
       ...kinds.map((kind) => {
         const button = document.createElement("button");
         button.dataset.console = kind ?? "";
-        button.textContent = kind ? CONSOLE_SHORT[kind] : "All";
+        button.textContent = kind ? CONSOLE_SHORT[kind] : t("All");
         button.onclick = () => store.setLibraryConsole(kind);
         return button;
       })

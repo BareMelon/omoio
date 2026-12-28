@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{channel, sync_channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::{Duration, Instant};
-use windows::core::{factory, Interface};
+use windows::core::{factory, Error, Interface};
 use windows::Foundation::{TimeSpan, TypedEventHandler};
 use windows::Graphics::Capture::{Direct3D11CaptureFrame, Direct3D11CaptureFramePool, GraphicsCaptureItem, GraphicsCaptureSession};
 use windows::Graphics::DirectX::Direct3D11::IDirect3DDevice;
@@ -35,7 +35,10 @@ use windows::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THR
 use windows::Win32::System::WinRT::Direct3D11::{CreateDirect3D11DeviceFromDXGIDevice, IDirect3DDxgiInterfaceAccess};
 use windows::Win32::System::WinRT::Graphics::Capture::IGraphicsCaptureItemInterop;
 use windows::Win32::UI::HiDpi::{SetThreadDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2};
-use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetClientRect, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetWindowLongPtrW, GWL_EXSTYLE,
+    WS_EX_APPWINDOW,
+};
 
 /// Pictures a second. Windows' own encoder works on the processor, which the
 /// game needs more.
@@ -50,8 +53,13 @@ const STILL: Duration = Duration::from_millis(100);
 /// the rest.
 const WHOLE: Duration = Duration::from_millis(300);
 
-/// An encoder that has had pictures this long and given none has hung.
+/// An encoder has hung when it has had pictures this long and given none, takes
+/// none for this long, or doesn't finish what is in it in this time.
 const HUNG: Duration = Duration::from_secs(2);
+
+/// How long a new one may take before it asks for its first picture. How long
+/// they really take hasn't been measured.
+const STARTS: Duration = Duration::from_secs(5);
 
 /// One that worked this long before it failed is tried again before the next.
 const WORKED: Duration = Duration::from_secs(30);
@@ -60,6 +68,34 @@ const WORKED: Duration = Duration::from_secs(30);
 const CLOSES: Duration = Duration::from_millis(500);
 
 pub use super::events::View;
+
+/// Why an encoder is replaced.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Change {
+    Failed,
+    Hung,
+    /// The picture is to have another size.
+    Size,
+}
+
+/// Whether the same encoder is started anew, after it worked this long and
+/// did or didn't finish what was in it. Never one that has hung: starting it
+/// shuts down the one before, which may hang or crash Omoio.
+fn same_again(why: Change, worked: Duration, finished: bool) -> bool {
+    match why {
+        Change::Hung => false,
+        Change::Size => finished,
+        Change::Failed => finished && worked >= WORKED,
+    }
+}
+
+/// Whether an encoder has hung. `owing` is since when it has had pictures
+/// without giving one back, `starved` whether it takes none while there is one
+/// to give, and `silent` since when it has said nothing and been given nothing.
+fn has_hung(now: Instant, owing: Option<Instant>, starved: bool, silent: Instant) -> bool {
+    let long = |since: Instant| now.saturating_duration_since(since) > HUNG;
+    owing.is_some_and(long) || starved && long(silent)
+}
 
 /// Sends the picture of `window` to `out` as `setting` says, which may change
 /// meanwhile. The window must be process `pid`'s, the emulator's.
@@ -206,6 +242,9 @@ struct Work {
     ready: usize,
     /// Since when it has had pictures without giving one back.
     owing: Option<Instant>,
+    /// Since when it has said nothing and been given nothing. Later than now
+    /// for one that has only just begun, which may take longer.
+    silent: Instant,
     waiting: Option<Shot>,
     last: Option<Last>,
     /// The time the last picture went out with. The next has a later one.
@@ -258,6 +297,7 @@ impl Work {
             encoder_began: now,
             ready: 0,
             owing: None,
+            silent: now + (STARTS - HUNG),
             waiting: None,
             last: None,
             sent_us: 0,
@@ -266,6 +306,7 @@ impl Work {
             whole_wanted: false,
             view: None,
         };
+        crate::omoio_log::line(&format!("a friend's picture: begins with {}", encoder_name(&work.maker)));
         work.look()?;
         Ok(work)
     }
@@ -287,22 +328,37 @@ impl Work {
         if self.ready > 0 && self.waiting.is_some() {
             wait = wait.min(self.soonest().saturating_duration_since(Instant::now()));
         }
-        match self.woken.recv_timeout(wait) {
-            Ok(Wake::Frame) => match self.grab.newest() {
-                Ok(newest) => self.waiting = newest.or(self.waiting.take()),
-                Err(_) => self.begin_again()?,
-            },
-            Ok(Wake::Closed) => return Err(Trouble::GameClosed),
-            Ok(Wake::Ready(turn)) if turn == self.turn => self.ready += 1,
-            Ok(Wake::Made(turn)) if turn == self.turn => self.owing = None,
-            Ok(Wake::Failed(turn)) if turn == self.turn => self.change_encoder()?,
-            Ok(Wake::Ready(_) | Wake::Made(_) | Wake::Failed(_)) => {}
-            Err(_) => self.look()?,
-        }
-        if self.owing.is_some_and(|since| since.elapsed() > HUNG) {
-            self.change_encoder()?;
+        let wake = self.woken.recv_timeout(wait).ok();
+        self.hear(wake)?;
+        while has_hung(Instant::now(), self.owing, self.ready == 0 && (self.waiting.is_some() || self.last.is_some()), self.silent) {
+            // What it said may wait behind something else when this thread was
+            // held up.
+            match self.woken.try_recv() {
+                Ok(wake) => self.hear(Some(wake))?,
+                Err(_) => self.start_encoder(Change::Hung)?,
+            }
         }
         self.feed()
+    }
+
+    /// Hears what woke the thread, or with `None` that nothing did.
+    fn hear(&mut self, wake: Option<Wake>) -> Result<(), Trouble> {
+        match wake {
+            Some(Wake::Frame) => match self.grab.newest() {
+                Ok(newest) => self.waiting = newest.or(self.waiting.take()),
+                Err(why) => {
+                    failed("the next picture")(why);
+                    self.begin_again()?
+                }
+            },
+            Some(Wake::Closed) => return Err(Trouble::GameClosed),
+            Some(Wake::Ready(turn)) if turn == self.turn => (self.ready, self.silent) = (self.ready + 1, Instant::now()),
+            Some(Wake::Made(turn)) if turn == self.turn => (self.owing, self.silent) = (None, Instant::now()),
+            Some(Wake::Failed(turn)) if turn == self.turn => self.start_encoder(Change::Failed)?,
+            Some(Wake::Ready(_) | Wake::Made(_) | Wake::Failed(_)) => {}
+            None => self.look()?,
+        }
+        Ok(())
     }
 
     /// Sees whether the window is still the game's, and whether it is shown.
@@ -344,14 +400,17 @@ impl Work {
         let setting = self.links.setting();
         let shape = shape(setting.height, self.maker.card);
         let Some(encoder) = self.encoder.as_mut().filter(|encoder| encoder.shape() == shape) else {
-            return self.start_encoder(false);
+            return self.start_encoder(Change::Size);
         };
         encoder.rate(setting.video_kbps);
 
         let (next, at_us) = match self.waiting.take() {
             Some(shot) => match self.grab.read(&shot, shape) {
                 Ok(picture) => (Last { picture, given: now, shot }, None),
-                Err(_) => return self.begin_again(),
+                Err(why) => {
+                    failed("turning a picture for the video")(why);
+                    return self.begin_again();
+                }
             },
             // The window stands still, so its last picture is still right.
             None => match self.last.take() {
@@ -367,9 +426,9 @@ impl Work {
         let given = encoder.give(&next.picture, self.sent_us, whole);
         self.last = Some(next);
         if given.is_err() {
-            return self.change_encoder();
+            return self.start_encoder(Change::Failed);
         }
-        self.ready -= 1;
+        (self.ready, self.silent) = (self.ready - 1, now);
         self.owing.get_or_insert(now);
         // Counted on from when this one was due, since a game's pictures don't
         // come quite evenly and each small delay would otherwise cost one.
@@ -403,31 +462,47 @@ impl Work {
         Err(Trouble::NoCapture)
     }
 
-    /// Goes on with the next encoder after this one failed, or with the same
-    /// when it had worked for a while.
-    fn change_encoder(&mut self) -> Result<(), Trouble> {
-        self.start_encoder(self.encoder_began.elapsed() < WORKED)
-    }
-
-    /// Starts this encoder anew, or the next one, with `other` or when this
-    /// one won't start.
-    fn start_encoder(&mut self, other: bool) -> Result<(), Trouble> {
+    /// Starts this encoder anew, or the next one when this one may not be or
+    /// won't start.
+    fn start_encoder(&mut self, why: Change) -> Result<(), Trouble> {
+        let (worked, before) = (self.encoder_began.elapsed(), encoder_name(&self.maker));
+        let log = |then: &str| crate::omoio_log::line(&format!("a friend's picture: {before} {then}, {why:?} after {} s", worked.as_secs()));
         // The one before it has to be gone: both would be the same one.
-        self.encoder = None;
+        let finished = match self.encoder.take() {
+            Some(encoder) if why == Change::Hung => {
+                encoder.leave();
+                false
+            }
+            Some(encoder) => encoder.end(HUNG),
+            None => true,
+        };
         self.turn += 1;
-        self.encoder = if other { None } else { self.links.start(&self.maker, self.turn) };
+        self.encoder = if same_again(why, worked, finished) { self.links.start(&self.maker, self.turn) } else { None };
+        if self.encoder.is_some() {
+            log("started again");
+        }
         while self.encoder.is_none() {
-            self.maker = self.makers.next().ok_or(Trouble::NoEncoder)?;
+            let Some(next) = self.makers.next() else {
+                log("stopped and no other is left");
+                return Err(Trouble::NoEncoder);
+            };
+            self.maker = next;
             self.encoder = self.links.start(&self.maker, self.turn);
+            log(&format!("gave way to {}{}", encoder_name(&self.maker), if self.encoder.is_some() { "" } else { ", which didn't start" }));
         }
         let now = Instant::now();
-        (self.ready, self.owing, self.encoder_began) = (0, None, now);
+        (self.ready, self.owing, self.silent, self.encoder_began) = (0, None, now + (STARTS - HUNG), now);
         // Its first picture is a whole one. A window that stands still gives
         // no other, so what was last seen of it goes again.
         self.whole_at = Some(now);
         self.waiting = self.waiting.take().or(self.last.take().map(|last| last.shot));
         self.look()
     }
+}
+
+/// What the log calls an encoder. A PC with two graphics cards has one of each.
+fn encoder_name(maker: &Maker) -> String {
+    format!("{} encoder ({})", if maker.card { "a graphics card's" } else { "Windows' own" }, maker.name)
 }
 
 fn shape(height: u16, card: bool) -> Shape {
@@ -473,10 +548,37 @@ const POOL: i32 = 4;
 
 type Made<T> = windows::core::Result<T>;
 
+/// Writes down which step of a capture Windows turned down, and with what.
+fn failed(step: &'static str) -> impl FnOnce(Error) -> Error {
+    move |why| {
+        crate::omoio_log::line(&format!("a friend's picture: {step} failed: {why}"));
+        why
+    }
+}
+
+/// `window` as something to capture.
+///
+/// Windows Server 2022, close to Windows 10, and Server 2025 turn down a window
+/// that another owns with E_INVALIDARG, and Omoio owns the game's
+/// (`overlay::attach`). Not one marked for the taskbar, and it is only looked
+/// at in this call: the pictures go on once the mark is gone again.
+fn capturable(window: isize) -> Made<GraphicsCaptureItem> {
+    let window = HWND(window as *mut _);
+    let windows = factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?;
+    let ask = || unsafe { windows.CreateForWindow(window) };
+    ask().or_else(|_| unsafe {
+        let style = GetWindowLongPtrW(window, GWL_EXSTYLE);
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style | WS_EX_APPWINDOW.0 as isize);
+        let item = ask();
+        SetWindowLongPtrW(window, GWL_EXSTYLE, style);
+        item
+    })
+}
+
 impl Grab {
     fn start(window: isize, wake: Sender<Wake>) -> Made<Grab> {
-        if !GraphicsCaptureSession::IsSupported()? {
-            return Err(E_FAIL.into());
+        if !GraphicsCaptureSession::IsSupported().map_err(failed("asking for capture"))? {
+            return Err(failed("finding capture in this Windows")(E_FAIL.into()));
         }
         // The size of a window is otherwise told as it would be on a screen
         // at 100%, and its picture isn't that size.
@@ -493,38 +595,50 @@ impl Grab {
                 Some(&mut device),
                 None,
                 Some(&mut context),
-            )?
+            )
+            .map_err(failed("opening the graphics card"))?
         };
         let (device, context): (ID3D11Device, ID3D11DeviceContext) = (device.ok_or(E_FAIL)?, context.ok_or(E_FAIL)?);
         // Capture draws into its pictures from a thread of its own.
-        let _ = unsafe { device.cast::<ID3D11Multithread>()?.SetMultithreadProtected(true) };
-        let for_capture: IDirect3DDevice =
-            unsafe { CreateDirect3D11DeviceFromDXGIDevice(&device.cast::<IDXGIDevice>()?)? }.cast()?;
+        let threads: ID3D11Multithread = device.cast().map_err(failed("sharing the graphics card between threads"))?;
+        let _ = unsafe { threads.SetMultithreadProtected(true) };
+        let for_capture: IDirect3DDevice = device
+            .cast::<IDXGIDevice>()
+            .and_then(|card| unsafe { CreateDirect3D11DeviceFromDXGIDevice(&card) }?.cast())
+            .map_err(failed("lending the graphics card"))?;
 
-        let item: GraphicsCaptureItem = unsafe {
-            factory::<GraphicsCaptureItem, IGraphicsCaptureItemInterop>()?.CreateForWindow(HWND(window as *mut _))?
-        };
-        let size = item.Size()?;
-        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&for_capture, FORMAT, POOL, size)?;
+        let item = capturable(window).map_err(failed("asking for the game's window"))?;
+        let mut size = item.Size().map_err(failed("asking for the window's size"))?;
+        // Windows can say 0 by 0 of a window it has yet to draw, which is no
+        // size for a picture. `newest` puts right what is off in this one.
+        if size.Width < 1 || size.Height < 1 {
+            let mut whole = RECT::default();
+            let _ = unsafe { GetWindowRect(HWND(window as *mut _), &mut whole) };
+            size = SizeInt32 { Width: (whole.right - whole.left).max(1), Height: (whole.bottom - whole.top).max(1) };
+        }
+        let pool = Direct3D11CaptureFramePool::CreateFreeThreaded(&for_capture, FORMAT, POOL, size).map_err(failed("making room for pictures"))?;
         let frame = Mutex::new(wake.clone());
         pool.FrameArrived(&TypedEventHandler::new(move |_, _| {
             let _ = frame.lock().unwrap_or_else(PoisonError::into_inner).send(Wake::Frame);
             Ok(())
-        }))?;
+        }))
+        .map_err(failed("waiting for pictures"))?;
         let closed = Mutex::new(wake);
         item.Closed(&TypedEventHandler::new(move |_, _| {
             let _ = closed.lock().unwrap_or_else(PoisonError::into_inner).send(Wake::Closed);
             Ok(())
-        }))?;
+        }))
+        .map_err(failed("waiting for the window to close"))?;
 
-        let session = pool.CreateCaptureSession(&item)?;
-        session.SetIsCursorCaptureEnabled(false)?;
-        // Newer than Windows 10. Without the first there is a yellow border
-        // around the game, and without the second Windows leaves out some
-        // pictures of a game at 60 a second.
+        let session = pool.CreateCaptureSession(&item).map_err(failed("making the capture"))?;
+        // Each fails on a Windows older than it is, which captures all the
+        // same: with the mouse pointer in the picture before Windows 10 2004,
+        // with a yellow border around the game before Windows 11, and later
+        // without some pictures of a game at 60 a second.
+        let _ = session.SetIsCursorCaptureEnabled(false);
         let _ = session.SetIsBorderRequired(false);
         let _ = session.SetMinUpdateInterval(TimeSpan { Duration: 10_000 });
-        session.StartCapture()?;
+        session.StartCapture().map_err(failed("starting the capture"))?;
         Ok(Grab { window, device, context, for_capture, pool, session, _item: item, size, turner: None })
     }
 
@@ -811,6 +925,32 @@ mod tests {
         assert_eq!(cut(None, (640, 480)), rect(0, 0, 640, 480));
     }
 
+    #[test]
+    fn an_encoder_that_hung_is_never_started_again() {
+        let long = WORKED * 10;
+        for why in [Change::Failed, Change::Hung, Change::Size] {
+            assert!(!same_again(why, long, false), "{why:?}, and left with a picture in it");
+        }
+        assert!(!same_again(Change::Hung, long, true));
+        assert!(same_again(Change::Failed, long, true), "one that worked for long gets another try");
+        assert!(!same_again(Change::Failed, WORKED / 2, true));
+        assert!(same_again(Change::Size, Duration::ZERO, true));
+    }
+
+    #[test]
+    fn an_encoder_has_hung_when_it_gives_or_takes_nothing_for_long() {
+        let began = Instant::now();
+        let at = |ms| began + Duration::from_millis(ms);
+        assert!(!has_hung(at(2_000), Some(began), false, at(1_900)));
+        assert!(has_hung(at(2_001), Some(began), false, at(1_900)), "it gives none back");
+        // It gave one back, still has another and never asks again.
+        assert!(!has_hung(at(2_000), None, true, began));
+        assert!(has_hung(at(2_001), None, true, began), "it takes none");
+        assert!(!has_hung(at(60_000), None, false, began), "there was nothing to give it");
+        let new = began + (STARTS - HUNG);
+        assert!(!has_hung(at(5_000), None, true, new) && has_hung(at(5_001), None, true, new), "a new one may take longer");
+    }
+
     /// Keeps what a capture sends.
     #[derive(Default)]
     struct Kept {
@@ -1073,6 +1213,35 @@ mod tests {
         assert_eq!(kept.count(), count);
         drop(running);
         assert_eq!(kept.views(), [View::Sent, View::Hidden, View::Sent, View::Ended(Trouble::GameClosed)]);
+    }
+
+    /// Omoio owns the game's window (`overlay::attach`), and some versions of
+    /// Windows capture no owned window. The other scenes here have no owner,
+    /// so none of them showed it.
+    #[test]
+    #[ignore = "opens windows"]
+    fn a_game_that_omoio_owns_is_captured_and_left_as_it_was() {
+        let omoio = Scene::open(LOOK, || 0);
+        let game = Scene::open(Look { framed: false, ..LOOK }, || 0xFFFF_0000);
+        let window = HWND(game.window as *mut _);
+        crate::backends::rpcs3::overlay::attach(game.window, omoio.window);
+        let is = || unsafe { (GetWindowLongPtrW(window, GWL_EXSTYLE), GetWindow(window, GW_OWNER).unwrap().0 as isize) };
+        let before = is();
+        assert_eq!(before.1, omoio.window);
+        let (wake, woken) = channel();
+        let mut grab = Grab::start(game.window, wake).unwrap();
+        assert_eq!(is(), before);
+        let picture = shot(&mut grab, 3);
+        assert_eq!((picture.part.right - picture.part.left, picture.part.bottom - picture.part.top), LOOK.size);
+        // GitHub's PCs have no graphics card to turn its colours.
+        match grab.device.cast::<ID3D11VideoDevice>() {
+            Ok(_) => patches_are_right(&grab.read(&picture, SHAPE).unwrap().read()),
+            Err(_) => println!("no graphics card, so the colours weren't looked at"),
+        }
+        drop(picture);
+        assert!(!woken.try_iter().any(|wake| matches!(wake, Wake::Closed)), "Windows went on with the capture");
+        // The owner goes with its windows, so the game's goes first.
+        drop((grab, game));
     }
 
     /// A minimised window is a title bar to Windows, and drawing that brings

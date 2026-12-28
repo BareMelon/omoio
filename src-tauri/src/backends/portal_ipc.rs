@@ -15,6 +15,7 @@
 
 use std::io::{BufRead, Read, Write};
 use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 /// A refused connection on this machine can take Windows a second or more to
@@ -30,6 +31,29 @@ const ANSWER_WAIT: Duration = Duration::from_secs(2);
 /// November 2026). A read ends as soon as the server has closed, so the room
 /// costs a short answer such as `status` nothing.
 const LONGEST_ANSWER: u64 = 64 * 1024;
+
+/// How long the portal is left alone after a figure came off. The game asks
+/// what is on about every 22 ms, and hears of a figure leaving over two
+/// answers. The emulators mark a slot filled again at once, so a write the
+/// game had begun for the figure that left would land in the next one's file
+/// (Cemu's `SkylanderUSB::LoadSkylander`, `WriteBlock` and `GetStatus`;
+/// RPCS3's portal is the same). A trap or a vehicle swapped by the menu is
+/// only milliseconds behind the one before it.
+pub const SETTLE: Duration = Duration::from_millis(200);
+
+/// Whether a figure came off whose file couldn't be written, since this was
+/// last looked at. Kept apart from the answer, since the figure is off all
+/// the same and the slot free.
+static NOT_SAVED: AtomicBool = AtomicBool::new(false);
+
+/// Runs an errand that takes a figure off, and says whether its file was
+/// saved too.
+pub fn noting_saved<T>(errand: impl FnOnce() -> T) -> (T, bool) {
+    // Only this figure's, not that of one taken off before.
+    NOT_SAVED.store(false, Ordering::Relaxed);
+    let done = errand();
+    (done, !NOT_SAVED.swap(false, Ordering::Relaxed))
+}
 
 /// Why a command didn't do what it asked.
 #[derive(Debug, PartialEq, Eq)]
@@ -83,6 +107,19 @@ impl Server {
         loaded_slot(&self.ask(&format!("load {slot} {file}"))?, self.slots).ok_or(Failed::NoAnswer)
     }
 
+    /// `load`, taking off what the slot holds first, as the emulators' own
+    /// windows do. The game is given time to hear of that figure leaving.
+    pub fn load_over(&self, slot: usize, file: &str) -> Result<usize, Failed> {
+        match self.load(slot, file) {
+            Err(Failed::Refused(why)) if why == "no free slot" => {
+                self.remove(slot)?;
+                std::thread::sleep(SETTLE);
+                self.load(slot, file)
+            }
+            other => other,
+        }
+    }
+
     /// Takes the figure in `slot` off; "slot empty" when there was none
     /// (`SkylanderPortalIPC.cpp` lines 95 to 104).
     pub fn remove(&self, slot: usize) -> Result<(), Failed> {
@@ -91,6 +128,12 @@ impl Server {
 
     /// Sends one command on a connection of its own and gives back the
     /// server's answer, up to and with its last line.
+    ///
+    /// Omoio's Cemu from v2.6-4 ends its answer with "not saved" when a
+    /// figure is off and its file couldn't be written: "ok not saved", and
+    /// for a figure put over another on the Infinity Base, after what went
+    /// on, "ok 1000001 1 not saved". That is noted here (`noting_saved`),
+    /// since each toy takes its figures off with a command of its own.
     ///
     /// Omoio ends its side first, once the command is sent, and reads until
     /// the server has closed. A server bound for itself alone can't bind its
@@ -126,7 +169,12 @@ impl Server {
         let mut answer = Vec::new();
         // A read that waits out its time after the answer came still has it.
         let _ = stream.take(LONGEST_ANSWER).read_to_end(&mut answer);
-        reply(&answer)
+        let lines = reply(&answer)?;
+        if lines.last().is_some_and(|last| last.ends_with(" not saved")) {
+            NOT_SAVED.store(true, Ordering::Relaxed);
+            crate::omoio_log::line(&format!("portal: \"{command}\" took the figure off, but its file couldn't be saved"));
+        }
+        Ok(lines)
     }
 }
 
@@ -292,6 +340,50 @@ mod tests {
         assert_eq!(lines.len(), 323);
         assert_eq!(lines[321], "figure 1000322 1 Figure number 322");
         assert_eq!(lines[322], "ok");
+    }
+
+    #[test]
+    fn a_figure_put_over_another_waits_until_the_game_has_seen_that_one_leave() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            ["error no free slot\n", "ok\n", "ok 2\n"].map(|answer| {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+                let heard = std::time::Instant::now();
+                stream.write_all(answer.as_bytes()).unwrap();
+                (line, heard)
+            })
+        });
+        assert_eq!(Server::new(port, 8).load_over(2, "C:\\Spyro.sky"), Ok(2));
+        let [(first, _), (off, came_off), (again, went_on)] = server.join().unwrap();
+        assert_eq!([first.as_str(), &off, &again], ["load 2 C:\\Spyro.sky\n", "remove 2\n", "load 2 C:\\Spyro.sky\n"]);
+        assert!(went_on - came_off >= SETTLE);
+    }
+
+    #[test]
+    fn a_figure_that_came_off_unsaved_is_off_and_noted() {
+        let listener = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let server = std::thread::spawn(move || {
+            for answer in ["ok\n", "ok not saved\n", "ok not saved\n", "ok\n", "ok 1000001 1 not saved\n"] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut line = String::new();
+                std::io::BufReader::new(&stream).read_line(&mut line).unwrap();
+                stream.write_all(answer.as_bytes()).unwrap();
+            }
+        });
+        let portal = Server::new(port, 16);
+        assert_eq!(noting_saved(|| portal.remove(0)), (Ok(()), true));
+        assert_eq!(noting_saved(|| portal.remove(0)), (Ok(()), false));
+        // The Toy Pad's and the base's commands are heard the same way, and
+        // one that wasn't saved isn't held against the next.
+        assert_eq!(noting_saved(|| portal.ask("toypad remove 3").is_ok()), (true, false));
+        assert_eq!(noting_saved(|| portal.ask("infinity remove 3").is_ok()), (true, true));
+        // The base takes the old figure off as it puts the new one on.
+        assert_eq!(noting_saved(|| portal.ask("infinity load 3 C:\\Stitch.bin").is_ok()), (true, false));
+        server.join().unwrap();
     }
 
     #[test]

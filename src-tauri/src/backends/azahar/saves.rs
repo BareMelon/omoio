@@ -10,17 +10,21 @@
 //! number of its own that its program gives (`ctr::Game::extra_data`).
 
 use crate::backends::SaveFolder;
+use crate::core::console::Console;
 use crate::core::ctr;
+use crate::core::library::Game;
 use std::path::{Path, PathBuf};
 
 const SAVE: &str = "save";
 /// What the game's save is called in its title's folder.
 const DATA: &str = "data";
-const EXTRA_DATA: &str = "extra data";
+/// Two games can name the same, as Pokémon X and Y do.
+pub(super) const EXTRA_DATA: &str = "extra data";
 
-fn card(user: &Path) -> PathBuf {
+/// The console's part of the SD card in `sdmc`.
+pub(super) fn card(sdmc: &Path) -> PathBuf {
     let zeros = "0".repeat(32);
-    user.join("sdmc").join("Nintendo 3DS").join(&zeros).join(&zeros)
+    sdmc.join("Nintendo 3DS").join(&zeros).join(&zeros)
 }
 
 /// The title id's two halves, as the card's folders are named.
@@ -41,7 +45,20 @@ fn extra_data(game: &Path) -> Option<u64> {
     ctr::read(&mut std::fs::File::open(game).ok()?).ok()?.extra_data
 }
 
-fn has_files(dir: &Path) -> bool {
+/// Whether another 3DS game in `library` names the same extra data. One whose
+/// file can't be read, as on a drive that is away, may.
+pub(super) fn is_shared(game: &Game, library: &[Game]) -> bool {
+    let Some(id) = extra_data(&game.path) else {
+        return false;
+    };
+    let others = library.iter().filter(|other| {
+        other.console == Console::N3ds && other.is_set_up() && other.title_id != game.title_id && has_title(&other.title_id)
+    });
+    let read = |path: &Path| ctr::read(&mut std::fs::File::open(path).ok()?).ok();
+    others.map(|other| read(&other.path)).any(|other| other.is_none_or(|other| other.extra_data == Some(id)))
+}
+
+pub(super) fn has_files(dir: &Path) -> bool {
     std::fs::read_dir(dir).into_iter().flatten().flatten().any(|entry| {
         let path = entry.path();
         path.is_file() || (path.is_dir() && has_files(&path))
@@ -49,14 +66,19 @@ fn has_files(dir: &Path) -> bool {
 }
 
 pub fn folders(user: &Path, library_id: &str, game: &Path) -> Vec<SaveFolder> {
+    folders_on(&card(&user.join("sdmc")), library_id, game)
+}
+
+/// The same on any `card`.
+pub(super) fn folders_on(card: &Path, library_id: &str, game: &Path) -> Vec<SaveFolder> {
     let kept = |kept_as: &str, path: Option<PathBuf>, inside: Option<String>| {
         let path = path?;
         let saves = path.join(inside?);
         has_files(&saves).then(|| SaveFolder { kept_as: kept_as.to_string(), path, saves: vec![saves] })
     };
     [
-        kept(SAVE, folder(user, library_id, game, SAVE), Some(DATA.to_string())),
-        kept(EXTRA_DATA, folder(user, library_id, game, EXTRA_DATA), extra_data(game).map(|id| halves(id).1)),
+        kept(SAVE, folder_on(card, library_id, game, SAVE), Some(DATA.to_string())),
+        kept(EXTRA_DATA, folder_on(card, library_id, game, EXTRA_DATA), extra_data(game).map(|id| halves(id).1)),
     ]
     .into_iter()
     .flatten()
@@ -66,12 +88,16 @@ pub fn folders(user: &Path, library_id: &str, game: &Path) -> Vec<SaveFolder> {
 /// The folder a backup's part goes back into. The extra data's number is
 /// read from the game, so its folder is known only while the game is there.
 pub fn folder(user: &Path, library_id: &str, game: &Path, kept_as: &str) -> Option<PathBuf> {
+    folder_on(&card(&user.join("sdmc")), library_id, game, kept_as)
+}
+
+fn folder_on(card: &Path, library_id: &str, game: &Path, kept_as: &str) -> Option<PathBuf> {
     match kept_as {
         SAVE => {
             let (upper, lower) = halves(title_id(library_id)?);
-            Some(card(user).join("title").join(upper).join(lower))
+            Some(card.join("title").join(upper).join(lower))
         }
-        EXTRA_DATA => Some(card(user).join("extdata").join(halves(extra_data(game)?).0)),
+        EXTRA_DATA => Some(card.join("extdata").join(halves(extra_data(game)?).0)),
         _ => None,
     }
 }
@@ -91,6 +117,25 @@ pub fn is_save_of(game: &Path, kept_as: &str, save: &Path) -> bool {
 mod tests {
     use super::*;
     use crate::core::ctr::tests::{program, TITLE};
+
+    #[test]
+    fn extra_data_another_game_names_is_shared() {
+        let dir = std::env::temp_dir().join(format!("omoio-azahar-shared-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let game = |id: u64, file: &str| Game { path: dir.join(file), ..Game::not_set_up(Console::N3ds, format!("{id:016X}"), file.into()) };
+        let (one, other) = (game(TITLE, "one.cxi"), game(TITLE + 1, "other.cxi"));
+        std::fs::write(&one.path, program(TITLE)).unwrap();
+        assert!(!is_shared(&one, &[one.clone()]));
+        assert!(!is_shared(&one, &[one.clone(), Game::not_set_up(Console::N3ds, other.title_id.clone(), "noted".into())]));
+        assert!(is_shared(&one, &[one.clone(), other.clone()]), "its file is away");
+        // The made up programs all name the same.
+        std::fs::write(&other.path, program(TITLE + 1)).unwrap();
+        assert!(is_shared(&one, &[one.clone(), other]));
+        let elsewhere = Game { console: Console::WiiU, ..game(TITLE + 2, "away") };
+        assert!(!is_shared(&one, &[elsewhere]), "another console's");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn a_save_and_its_extra_data_are_found_once_there_are_any() {

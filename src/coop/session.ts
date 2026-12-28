@@ -1,5 +1,6 @@
 import {
   controllerView,
+  coopAgain,
   coopCancel,
   coopCheck,
   coopCode,
@@ -9,9 +10,12 @@ import {
   coopJoin,
   coopLeave,
   coopLetIn,
+  coopMakeRoom,
   coopName,
+  coopNotNow,
   coopPasteReply,
   coopRemove,
+  coopRestarts,
   coopSeated,
   coopSetName,
   coopState,
@@ -29,6 +33,7 @@ import {
 import { store } from "../state";
 import type { CoopState, Driver, Place, Seat, Turn, Way } from "./types";
 import { goneLine, visitedLine } from "./words";
+import { saidAs, t } from "../language";
 
 /// Playing with a friend as the desktop and Big Picture both show it: what
 /// Rust says of the session, and what the player has chosen on the way there.
@@ -54,6 +59,8 @@ export interface Hosting {
   /// Null for a game that needs none, and until it has been looked for.
   driver: Driver | null;
   place: Place;
+  /// The game runs, and has to start again before a friend can join it.
+  restarts: boolean;
   /// Invite was pressed. Nothing is sent before the name is known.
   inviting: boolean;
 }
@@ -74,6 +81,8 @@ let morePads = false;
 let visitedSince: number | undefined;
 let visited = "";
 let gone = "";
+/// The friend has left a game, or asks to come back into it.
+let comesBack = false;
 let waits = "";
 /// The running game that keeps a place for a friend, by its id.
 let seated: string | null = null;
@@ -88,6 +97,9 @@ let problemOf: CoopState["side"] = null;
 let problemInGame = false;
 
 export const session = (): CoopState => now;
+/// The same for one side's screen, which knows nothing of a game somebody has
+/// left on the other side.
+export const sessionOf = (mine: "host" | "friend"): CoopState => (now.side && now.side !== mine ? NONE : now);
 export const hostingNow = (): Hosting | null => hosting;
 export const ownName = (): string | null | undefined => myName;
 /// What went wrong with the last press, in words.
@@ -103,11 +115,18 @@ export const waitsSaid = (): string => waits;
 /// The friend has gone while the host's game goes on.
 export const goneSaid = (): string => (gone && waits ? `${gone} ${waits}` : gone);
 
-/// Whether a friend can be invited into the game that runs: it has a place
-/// for one, and nobody is in it or on the way.
-export function canComeBack(): boolean {
-  return seated !== null && seated === store.get().playing?.title_id && !isOn();
+/// Whether a friend can be invited into the game that runs: nobody is in it
+/// or on the way.
+export function canInvite(): boolean {
+  const { playing } = store.get();
+  return playing !== null && Boolean(gameOf(playing.title_id)?.friend) && !isOn();
 }
+
+/// Whether the friend in either game has gone, and may ask to come back.
+export const isAway = (): boolean => now.step === "away";
+
+/// Whether that friend was in this PC's game.
+export const friendIsAway = (): boolean => isAway() && now.side === "host";
 
 /// Whether the host has a code out, or someone is on their way in.
 export function isInviting(): boolean {
@@ -117,12 +136,13 @@ export function isInviting(): boolean {
 /// What Rust says went wrong, until it is put away.
 export function problem(): CoopState["problem"] {
   if (now.problem?.text === putAway || (problemOf && problemOf !== side())) return undefined;
-  return now.problem;
+  return now.problem && { ...now.problem, text: saidAs(now.problem.text, "person") };
 }
 
-/// Whether a session is on or on its way.
+/// Whether a session is on or on its way. One that somebody has left for now
+/// keeps nobody from another.
 export function isOn(): boolean {
-  return now.side !== null && now.step !== "idle";
+  return now.side !== null && now.step !== "idle" && now.step !== "away";
 }
 
 /// Whether the session this PC hosts, or is about to, is in `game`.
@@ -175,8 +195,16 @@ function take(next: CoopState): void {
   if (next.friendPad) pressed.friend = true;
   if (next.step === "ready" && was.step !== "ready") void lookAtPads();
 
-  if (next.side === "friend" && next.step === "playing") visitedSince ??= Date.now();
-  if (visitedSince !== undefined && next.step === "idle") {
+  if (next.step === "away") {
+    comesBack = true;
+    // The way back is what is shown first.
+    if (was.step !== "away" && next.side === "friend") joinOpen = true;
+  } else if (next.step !== "asked" && next.step !== "connecting") comesBack = false;
+  if (next.side === "friend" && next.step === "playing") {
+    visitedSince ??= Date.now();
+    visited = "";
+  }
+  if (visitedSince !== undefined && (next.step === "idle" || next.step === "away")) {
     if (was.title && was.name) visited = visitedLine(was.title, was.name, Math.floor((Date.now() - visitedSince) / 60_000));
     visitedSince = undefined;
     typed.code = "";
@@ -186,7 +214,7 @@ function take(next: CoopState): void {
   }
   if (next.step === "inviting" || inGame(next)) gone = "";
   // However it ended, no code is on its way any more.
-  if (next.step === "idle" && was.step !== "idle" && hosting && !making) hosting.inviting = false;
+  if (next.step !== was.step && (next.step === "idle" || next.step === "away") && hosting && !making) hosting.inviting = false;
   if (next.step !== was.step) {
     void lookAtSeat();
     void lookAtWaits();
@@ -209,17 +237,24 @@ async function lookAtWaits(): Promise<void> {
 
 async function lookAtSeat(): Promise<void> {
   const found = await coopSeated().catch(() => null);
-  if (found === seated) return;
-  seated = found;
-  tell();
+  if (found !== seated) {
+    seated = found;
+    tell();
+  }
+  inviteAfterRestart();
 }
 
 let played: string | undefined;
-store.subscribe(({ playing }) => {
-  if (playing?.title_id === played) return;
+let known: Game[] | null | undefined;
+store.subscribe(({ playing, games }) => {
+  // Which games are for two may come in after one was started.
+  const listed = games !== known && playing !== null;
+  known = games;
+  if (playing?.title_id === played) return void (listed && tell());
   played = playing?.title_id;
+  if (restarted && !playing) restarted.stopped = true;
   void lookAtSeat();
-  if (playing) return;
+  if (playing) return void tell();
   gone = "";
   if (problemInGame) putAway = now.problem?.text ?? "";
   tell();
@@ -234,7 +269,7 @@ async function lookAtPads(): Promise<void> {
   const found = await padsConnected().catch(() => null);
   if (!found) return;
   let next: typeof holds = found.length > 0 ? "pad" : "none";
-  if (now.side === "friend") {
+  if (side() === "friend") {
     const hands = await coopHands().catch(() => null);
     next = hands === "keyboard" ? "keys" : hands ? "pad" : "none";
   } else if (hosting) {
@@ -283,23 +318,27 @@ export function lastWay(game: Game): Way {
 
 /// Opens the host's side for `game`. A session that is on keeps its own.
 export function host(game: Game): void {
-  if (now.side === "host" && now.step !== "idle" && hosting) return;
+  if (isHosting(game) && hosting) return;
   void readName();
   void lookAtPads();
   joinOpen = false;
   said = "";
   if (hosting?.titleId !== game.title_id) {
-    putAway = now.problem?.text ?? "";
-    hosting = { titleId: game.title_id, way: null, seat: null, refused: "", driver: null, place: "elsewhere", inviting: false };
+    if (!isAway()) putAway = now.problem?.text ?? "";
+    hosting = { titleId: game.title_id, way: null, seat: null, refused: "", driver: null, place: "elsewhere", restarts: false, inviting: false };
+  } else {
+    // Whether it has to restart is another matter once it runs.
+    hosting = { ...hosting, seat: null, refused: "", inviting: false };
   }
   // Nothing to choose between.
   if (!hosting.way && game.friend?.ways.length === 1) return void chooseWay(game.friend.ways[0]);
   tell();
+  if (hosting.way) void look();
 }
 
 export function chooseWay(way: Way): void {
   if (!hosting) return;
-  hosting = { ...hosting, way, seat: null, refused: "", driver: null, inviting: false };
+  hosting = { ...hosting, way, seat: null, refused: "", driver: null, restarts: false, inviting: false };
   localStorage.setItem(wayKey(hosting.titleId), way);
   said = "";
   tell();
@@ -308,7 +347,7 @@ export function chooseWay(way: Way): void {
 
 /// Back to the choice between the two ways.
 export async function changeWay(): Promise<void> {
-  if (now.side === "host" && now.step !== "idle") await cancel();
+  if (now.side === "host" && isOn()) await cancel();
   if (hosting) hosting = { ...hosting, way: null, inviting: false };
   putAway = now.problem?.text ?? "";
   said = "";
@@ -331,12 +370,13 @@ async function look(): Promise<void> {
       asked.driver = driver;
       if (driver.state !== "ready") return tell();
     }
-    const seat = await coopCheck(asked.titleId, asked.way);
+    const [seat, restarts] = await Promise.all([coopCheck(asked.titleId, asked.way), coopRestarts(asked.titleId, asked.way)]);
     if (hosting !== asked) return;
+    asked.restarts = restarts;
     asked.seat = seat;
   } catch (err) {
     if (hosting !== asked) return;
-    asked.refused = typeof err === "string" ? err : "Omoio couldn't see what your friend would play with.";
+    asked.refused = typeof err === "string" ? err : t("Omoio couldn't see what your friend would play with.");
   }
   tell();
 }
@@ -357,8 +397,33 @@ export async function invite(kind: "short" | "long" = "short"): Promise<void> {
   making = true;
   // The code there is stops working before there is another.
   if (isInviting()) await coopCancel().catch(() => {});
-  await run(() => (kind === "long" ? coopInvite : coopCode)(titleId, way, place), "Couldn't make a code. Try again.");
+  await run(() => (kind === "long" ? coopInvite : coopCode)(titleId, way, place), t("Couldn't make a code. Try again."));
   making = false;
+}
+
+/// The game that was stopped to make a place for a friend, who is invited
+/// once it runs again.
+let restarted: { titleId: string; stopped: boolean } | null = null;
+
+/// Keeps a place in the game's next start. Stopping it and starting it again
+/// comes after.
+export async function makeRoom(): Promise<boolean> {
+  const plan = hosting;
+  if (!plan?.way) return false;
+  const { titleId, way } = plan;
+  const kept = await run(() => coopMakeRoom(titleId, way), t("Couldn't get the game ready for a friend. Try again."));
+  restarted = kept ? { titleId, stopped: !store.get().playing } : null;
+  return kept;
+}
+
+function inviteAfterRestart(): void {
+  // Until it has stopped, it is still the game without a place.
+  if (!restarted?.stopped || seated !== restarted.titleId || store.get().playing?.title_id !== seated) return;
+  const { titleId } = restarted;
+  restarted = null;
+  // That start came to nothing, and this one is with a friend who is in.
+  if (isOn() || making) return;
+  if (hosting?.titleId === titleId) void invite();
 }
 
 export function inviteOver(place: Place): Promise<void> {
@@ -370,19 +435,19 @@ export function inviteOver(place: Place): Promise<void> {
 export function keepName(name: string): Promise<boolean> {
   return run(async () => {
     myName = await coopSetName(name.trim());
-  }, "Couldn't keep that name. Try another.");
+  }, t("Couldn't keep that name. Try another."));
 }
 
 export function pasteReply(): Promise<boolean> {
-  return run(coopPasteReply, "Couldn't read the code. Copy it once more, then paste it here.");
+  return run(coopPasteReply, t("Couldn't read the code. Copy it once more, then paste it here."));
 }
 
 export function letIn(): Promise<boolean> {
-  return run(coopLetIn, "Couldn't let your friend in. Try again.");
+  return run(coopLetIn, t("Couldn't let your friend in. Try again."));
 }
 
 export function dontLetIn(): Promise<boolean> {
-  return run(coopDont, "That didn't work. Try again.");
+  return run(coopDont, t("That didn't work. Try again."));
 }
 
 /// Ends a code, or a try to join, and goes back a step.
@@ -390,16 +455,17 @@ export async function cancel(): Promise<void> {
   if (hosting) hosting.inviting = false;
   putAway = now.problem?.text ?? "";
   said = "";
-  await coopCancel().catch(() => {});
+  // Nothing was begun, and the way back for whoever has gone stays.
+  if (!isAway() || making) await coopCancel().catch(() => {});
   tell();
 }
 
 export function pass(to: Turn): Promise<boolean> {
-  return run(() => coopTurn(to), "Couldn't pass the controller. Try again.");
+  return run(() => coopTurn(to), t("Couldn't pass the controller. Try again."));
 }
 
 export function remove(): Promise<boolean> {
-  return run(coopRemove, "Couldn't remove your friend. Stop the game to end it.");
+  return run(coopRemove, t("Couldn't remove your friend. Stop the game to end it."));
 }
 
 // ---- the driver ----
@@ -428,11 +494,11 @@ window.setInterval(async () => {
 }, 3000);
 
 export function getDriver(): Promise<boolean> {
-  return run(driverInstall, "Couldn't start the download. Try again.");
+  return run(driverInstall, t("Couldn't start the download. Try again."));
 }
 
 export function stopDriver(): Promise<boolean> {
-  return run(driverCancel, "Couldn't stop the download.");
+  return run(driverCancel, t("Couldn't stop the download."));
 }
 
 // ---- the friend ----
@@ -447,7 +513,9 @@ export function openJoin(): void {
 
 /// Which side the friend screen shows.
 export function side(): "host" | "friend" | null {
-  return (now.step !== "idle" ? now.side : null) ?? (joinOpen ? "friend" : hosting ? "host" : null);
+  // Somebody who has gone keeps nobody from the other side.
+  if (now.side && now.step !== "idle" && !isAway()) return now.side;
+  return joinOpen ? "friend" : hosting ? "host" : isAway() ? now.side : null;
 }
 
 export function join(): Promise<boolean> {
@@ -458,11 +526,24 @@ export function join(): Promise<boolean> {
       throw "This webview can't join a game. It needs WebRTC with certificate support.";
     }
     await coopJoin(typed.code.trim());
-  }, "Couldn't join. Try again.");
+  }, t("Couldn't join. Try again."));
 }
 
+/// Asks the host to be let in to the game this player left.
+export function joinAgain(): Promise<boolean> {
+  return run(coopAgain, t("Couldn't ask. Try again."));
+}
+
+/// Stops asking. It can be asked again.
+export function notNow(): Promise<boolean> {
+  return run(coopNotNow, t("That didn't work. Try again."));
+}
+
+/// Whether this player waits to come back into a friend's game.
+export const isComingBack = (): boolean => comesBack && now.side === "friend";
+
 export function leave(): Promise<boolean> {
-  return run(coopLeave, "Couldn't leave. Close the game's window.");
+  return run(coopLeave, t("Couldn't leave. Close the game's window."));
 }
 
 export function closeVisit(): void {
@@ -483,14 +564,15 @@ export function hostStep(): HostStep {
     if (now.step === "inviting") return "invite";
   }
   if (!hosting?.way) return "way";
-  if (problem()) return "invite";
+  if (problem() && !isAway()) return "invite";
   return hosting.inviting ? "invite" : "seat";
 }
 
-export type FriendStep = "code" | "joining" | "waiting" | "connecting" | "ready" | "playing" | "after";
+export type FriendStep = "away" | "code" | "joining" | "waiting" | "connecting" | "ready" | "playing" | "after";
 
 export function friendStep(): FriendStep {
   if (now.side === "friend") {
+    if (now.step === "away") return "away";
     if (now.step === "ready") return "ready";
     // The code to send back, which the host's PC waits for.
     if (now.code) return "connecting";

@@ -1,4 +1,4 @@
-import type { Console, FigureElement, PadFamily } from "../api";
+import type { Console, FigureElement, PadFamily, Terrain } from "../api";
 
 /// The friend is player 2, or the two pass player 1's controller between
 /// them. `Way` in src-tauri/src/core/coop/turns.rs.
@@ -33,7 +33,7 @@ export type Driver =
 /// same as in src-tauri/src/core/coop/state.rs.
 export interface CoopState {
   side: "host" | "friend" | null;
-  step: "idle" | "inviting" | "asked" | "connecting" | "ready" | "playing" | "waiting" | "ending";
+  step: "idle" | "inviting" | "asked" | "connecting" | "ready" | "playing" | "waiting" | "away" | "ending";
   /// Set on the host from the start, on the friend once the host has said.
   way?: Way;
   /// The other player's name.
@@ -108,6 +108,7 @@ export type FromFriend =
   | { t: "delay"; ms: number }
   | { t: "duel"; b: string }
   | { t: "swap"; code: string }
+  | { t: "keeps" }
   | { t: "bye" };
 
 export type FromHost =
@@ -126,6 +127,7 @@ export type FromHost =
   | { t: "made"; ask: number; figure: string }
   | { t: "duel"; b: string }
   | { t: "swap"; code: string }
+  | { t: "keeps" }
   | { t: "bye"; why: Why };
 
 /// What Rust tells the friend's page over its channel.
@@ -142,6 +144,12 @@ export type ToPage =
   /// here: without a slot while on the way in, `leaving` on the way home.
   /// `said` is what came of the last thing asked.
   | { t: "figures"; on: Slot[]; mine: { path: string; slot: number | null; leaving: boolean }[]; said: string | null }
+  /// A line that is gone is waited for this long from now on, and the player
+  /// can come back after it without a new code.
+  | { t: "waits"; seconds: number }
+  /// The player has gone for now. Nothing is left of the visit but this page,
+  /// out of sight, for when they come back.
+  | { t: "rest" }
   /// The duel this player is in, at each change, or none.
   | { t: "duel"; now: Duel | null };
 
@@ -161,7 +169,7 @@ export type DuelAnswer = "won" | "lost" | "draw";
 /// src-tauri/src/core/coop/state.rs with `Shown` in duel_table.rs. Every pair
 /// is the host's, then the friend's.
 export interface Duel {
-  game: "spyro" | "giants" | "swapforce";
+  game: "spyro" | "giants" | "swapforce" | "superchargers" | "imaginators";
   format: "two-random" | "one-of-three";
   /// This player's place in the pairs.
   me: number;
@@ -176,6 +184,8 @@ export interface Duel {
   banned: boolean[];
   bans: (FigureElement | null)[] | null;
   hands: DuelCard[][] | null;
+  /// What both drive in this match, in a game with races.
+  vehicle: { name: string; terrain: Terrain } | null;
   picked: boolean[];
   fighters: (DuelCard | null)[];
   answers: (DuelAnswer | null)[];

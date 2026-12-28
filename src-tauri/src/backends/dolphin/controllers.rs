@@ -97,9 +97,9 @@ pub const GAMECUBE: [(&str, &str); 20] = [
 /// and a shake opens a lock too. The push is Dolphin's swing forward: a
 /// quick 50 cm jab, then a slow way back that no game takes for a second
 /// move (`EmulateSwing`, Core/HW/WiimoteEmu/Dynamics.cpp). The home button
-/// stays Omoio's, for the portal menu, and the Wii's Home is left off: on a
-/// stick's press it came up whenever a player leant on the pointer, stopping
-/// the game.
+/// stays Omoio's, for the portal menu, and the Wii's Home is on both sticks
+/// pressed at once (`home`): on one stick's press it came up whenever a player
+/// leant on the pointer, stopping the game.
 pub const WII: [(&str, &str); 23] = [
     ("South", "A"),
     ("East", "B"),
@@ -366,6 +366,17 @@ fn expression(player: &Player, places: &[&str]) -> String {
         .join(" | ")
 }
 
+/// The Wii's Home: both sticks pressed at once, which no player does by
+/// leaning on one (`TOK_AND`, the smaller of the two, in the same parser).
+/// Nothing for a player with no key for one of them.
+fn home(player: &Player) -> String {
+    let (left, right) = (expression(player, &["LS"]), expression(player, &["RS"]));
+    if left.is_empty() || right.is_empty() {
+        return String::new();
+    }
+    format!("({left}) & ({right})")
+}
+
 /// Dolphin's device for the keyboard and mouse together.
 const KEYBOARD_MOUSE: &str = "DInput/0/Keyboard Mouse";
 
@@ -549,12 +560,15 @@ fn pointer(key: &str) -> Option<&'static str> {
 }
 
 /// SDL's name for a pad by its USB vendor and product ids, for the pads its
-/// own drivers name (SDL 3, as Dolphin 2609a builds it).
+/// own drivers name (SDL 3, as Dolphin 2609a builds it). A DualShock 4 on
+/// Sony's wireless adapter, 0BA0, is named as one on a cable: SDL calls every
+/// pad with Sony's own vendor id that (`HIDAPI_DriverPS4_InitDevice`,
+/// src/joystick/hidapi/SDL_hidapi_ps4.c).
 fn sdl_name(vendor: u16, product: u16) -> Option<&'static str> {
     Some(match (vendor, product) {
         (0x054C, 0x0CE6) => "DualSense Wireless Controller",
         (0x054C, 0x0DF2) => "DualSense Edge Wireless Controller",
-        (0x054C, 0x05C4 | 0x09CC) => "PS4 Controller",
+        (0x054C, 0x05C4 | 0x09CC | 0x0BA0) => "PS4 Controller",
         (0x057E, 0x2009) => "Nintendo Switch Pro Controller",
         _ => return None,
     })
@@ -629,6 +643,9 @@ fn lines(console: Console, player: &Player, device: Option<&str>, emulated: bool
         };
         lines.push(format!("{key} = {bound}"));
     }
+    if console == Console::Wii {
+        lines.push(format!("Buttons/Home = {}", home(player)));
+    }
     match console {
         Console::GameCube => {
             // As Dolphin's own gamepad profile has them, so a stick reaches
@@ -657,6 +674,13 @@ fn lines(console: Console, player: &Player, device: Option<&str>, emulated: bool
             // goes out of sight when the mouse is left alone, as with a pad.
             let relative = if keyboard { "False" } else { "True" };
             lines.push(format!("IR/Relative Input = {relative}"));
+            // The stick's push is added to the place the pointer has, so one
+            // that rests a little off the middle, as a worn one does, would
+            // carry it away by itself (`Cursor::UpdateState`, Cursor.cpp, and
+            // the setting's name in ControlGroup.cpp, in percent up to 50).
+            if !keyboard {
+                lines.push("IR/Dead Zone = 15.00".to_string());
+            }
             lines.push("IR/Auto-Hide = True".to_string());
         }
     }
@@ -1347,9 +1371,11 @@ mod tests {
              Nunchuk/Stick/Down = `Left Y-`\r\n\
              Nunchuk/Stick/Left = `Left X-`\r\n\
              Nunchuk/Stick/Right = `Left X+`\r\n\
+             Buttons/Home = (`Thumb L`) & (`Thumb R`)\r\n\
              Source = 1\r\n\
              Extension = Nunchuk\r\n\
              IR/Relative Input = True\r\n\
+             IR/Dead Zone = 15.00\r\n\
              IR/Auto-Hide = True\r\n\
              Rumble/Motor = `Motor L` | `Motor R`\r\n"
         );
@@ -1587,6 +1613,7 @@ mod tests {
              Nunchuk/Stick/Down = `S`\r\n\
              Nunchuk/Stick/Left = `A`\r\n\
              Nunchuk/Stick/Right = `D`\r\n\
+             Buttons/Home = (`LSHIFT`) & (`C`)\r\n\
              Source = 1\r\n\
              Extension = Nunchuk\r\n\
              IR/Relative Input = False\r\n\
@@ -1687,6 +1714,17 @@ mod tests {
         let mut disconnected = pad.clone();
         disconnected.handler = "Null".into();
         assert_eq!(device(&disconnected, &|_| None), None);
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn every_sony_pad_omoio_reads_has_a_name_in_dolphin() {
+        for product in 0..=u16::MAX {
+            if crate::sony_pad::reads(Some(0x054C), Some(product)).is_some() {
+                assert!(sdl_name(0x054C, product).is_some(), "{product:04X}");
+            }
+        }
+        assert_eq!(sdl_name(0x054C, 0x0BA0), Some("PS4 Controller"), "a DualShock 4 on Sony's adapter");
     }
 
     #[test]
@@ -1793,9 +1831,11 @@ mod tests {
              Nunchuk/Stick/Down = `Left Y-`\r\n\
              Nunchuk/Stick/Left = `Left X-`\r\n\
              Nunchuk/Stick/Right = `Left X+`\r\n\
+             Buttons/Home = (`L3`) & (`R3`)\r\n\
              Source = 1\r\n\
              Extension = Nunchuk\r\n\
              IR/Relative Input = True\r\n\
+             IR/Dead Zone = 15.00\r\n\
              IR/Auto-Hide = True\r\n"
         );
     }

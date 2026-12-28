@@ -89,12 +89,14 @@ const CURATED: &[Curated] = &[
     choice("Video", "Renderer", "Renderer", "Vulkan suits nearly everything. OpenGL is worth trying when a game will not draw.", &["Vulkan", "OpenGL", "Null"]),
     number("Video", "Resolution Scale", "Resolution scale", "Percent of native. Above 100 sharpens the picture and costs GPU. If a game is as slow at 50, the processor is what holds it back.", 50, 300),
     choice("Video", "Frame limit", "Frame limit", "Some games misbehave when they run faster than they expect.", &["Off", "30", "50", "60", "120", "Display", "Auto", "PS3 Native", "Infinite"]),
-    choice("Video", "VSync Mode", "VSync", "Stops tearing at the cost of a little latency.", &["Disabled", "Adaptive", "Full"]),
+    choice("Video", "VSync Mode", "VSync", "Full stops the picture tearing, with a little more delay, and can slow a game that runs below full speed. Adaptive keeps the speed better but can still tear.", &["Disabled", "Adaptive", "Full"]),
     choice("Video", "Aspect ratio", "Aspect ratio", "What the game is told the screen shape is.", &["16:9", "4:3"]),
     choice("Video", "Shader Mode", "Shader mode", "The interpreter variants stutter less on first run and cost speed.", &["Async Recompiler with Shader Interpreter", "Async Recompiler (multi-threaded)", "Legacy Recompiler (single-threaded)", "Shader Interpreter only"]),
     choice("Video", "Output Scaling Mode", "Output scaling", "How the picture is stretched to your window.", &["FidelityFX Super Resolution", "Bilinear", "Nearest"]),
     choice("Video", "MSAA", "Anti-aliasing", "Smooths edges. Turn off if a game shows artefacts.", &["Auto", "Disabled"]),
-    number("Video", "Anisotropic Filter Override", "Anisotropic filtering", "Sharpens textures seen at an angle. 0 leaves it to the game.", 0, 16),
+    // The only values RPCS3 acts on. Any other leaves it to the game, as 0
+    // does (Emu/RSX/RSXTexture.cpp, `max_aniso`, read 25 December 2026).
+    choice("Video", "Anisotropic Filter Override", "Anisotropic filtering", "Sharpens textures seen at an angle. 0 leaves it to the game.", &["0", "1", "2", "4", "6", "8", "10", "12", "16"]),
     switch("Video", "Write Color Buffers", "Write colour buffers", "Needed by some games for effects to appear. Costs speed."),
     switch("Video", "Read Color Buffers", "Read colour buffers", "Needed by some games whose effects read back the picture. Costs speed."),
     switch("Video", "Strict Rendering Mode", "Strict rendering", "Slow, but fixes games that render wrongly otherwise."),
@@ -179,8 +181,8 @@ pub fn catalogue(app: &AppHandle) -> Vec<Setting> {
 }
 
 /// How large this game is drawn, as one choice over the scale. `None` before
-/// RPCS3 has written its settings, for a game whose scale Omoio sets to fix
-/// it, and where the screen and the card leave nothing to choose.
+/// RPCS3 has written its settings, and for a game whose scale Omoio sets to
+/// fix it.
 pub fn picture(app: &AppHandle, title_id: &str, screen: &Screen) -> Option<Picture> {
     if super::fixes::setting_reasons(title_id).iter().any(|(key, _)| *key == RESOLUTION) {
         return None;
@@ -200,7 +202,8 @@ fn picture_of(standard: String, own: Option<String>, screen: &Screen) -> Option<
         standard,
         now,
         now_size: format!("{} x {}", size.width, size.height),
-        choices: super::graphics::sizes(screen).choices()?,
+        choices: super::graphics::sizes(screen).choices(),
+        to_original: None,
     })
 }
 
@@ -345,9 +348,14 @@ fn unquote(value: &str) -> String {
 /// Writes what was chosen, over what RPCS3's database has for the game, or
 /// had when the file was last written if the database can't be read. An empty
 /// set removes the file entirely, so the game goes back to being run
-/// exactly as RPCS3 would run it.
+/// exactly as RPCS3 would run it, unless the player made a list in RPCS3
+/// itself, which Omoio never shows and so never takes away.
 pub fn write(app: &AppHandle, title_id: &str, chosen: &Chosen) -> Result<(), String> {
     let path = config_path(app, title_id)?;
+    // Read before it is replaced, so one that can't be opened is left alone.
+    let held = crate::core::files::read_text(&path).map_err(|_| "Couldn't read this game's settings.".to_string())?;
+    let (own, copied) = split(&held);
+    let chosen = with_lists(own, chosen);
 
     if chosen.is_empty() {
         if path.exists() {
@@ -355,11 +363,16 @@ pub fn write(app: &AppHandle, title_id: &str, chosen: &Chosen) -> Result<(), Str
         }
         return Ok(());
     }
+    let database = database(app, title_id).or(copied).unwrap_or_default();
+    crate::core::files::replace(&path, joined(database, &chosen)?).map_err(|e| e.to_string())
+}
 
-    // Read before it is replaced, so one that can't be opened is left alone.
-    let held = crate::core::files::read_text(&path).map_err(|_| "Couldn't read this game's settings.".to_string())?;
-    let database = database(app, title_id).or_else(|| split(&held).1).unwrap_or_default();
-    crate::core::files::replace(&path, joined(database, chosen)?).map_err(|e| e.to_string())
+/// What was chosen, with the lists among the player's `own` settings, which
+/// `read` leaves out.
+fn with_lists(mut own: Chosen, chosen: &Chosen) -> Chosen {
+    own.retain(|_, value| value.starts_with('\n'));
+    own.extend(chosen.clone());
+    own
 }
 
 fn render(chosen: &Chosen) -> String {
@@ -548,6 +561,23 @@ mod tests {
     }
 
     #[test]
+    fn a_list_made_in_rpcs3_outlives_a_change_in_omoio() {
+        let list = ("Core\nLibraries Control", "\n    - libvdec.sprx:lle\n    - libdmux.sprx:lle");
+        // RPCS3's own file, and the one Omoio then makes of it.
+        let theirs = render(&chosen(&[list, ("Video\nRenderer", "OpenGL")]));
+        let ours = joined(Chosen::new(), &split(&theirs).0).unwrap();
+        for held in [theirs, ours] {
+            let scale = ("Video\nResolution Scale", "150");
+            assert_eq!(with_lists(split(&held).0, &chosen(&[scale])), chosen(&[list, scale]));
+            assert_eq!(with_lists(split(&held).0, &Chosen::new()), chosen(&[list]), "everything reset");
+        }
+        // One that came from RPCS3's database is no choice, so it doesn't
+        // hold the file there.
+        let from_database = joined(chosen(&[list]), &chosen(&[("Video\nRenderer", "OpenGL")])).unwrap();
+        assert!(with_lists(split(&from_database).0, &Chosen::new()).is_empty());
+    }
+
+    #[test]
     fn a_scale_picked_before_stays_what_it_was() {
         let screen = Screen { width: 2560, height: 1440, graphics_memory: 20 << 30 };
         let picture = |own: Option<&str>| picture_of("200".to_string(), own.map(str::to_string), &screen).unwrap();
@@ -560,6 +590,11 @@ mod tests {
         assert_eq!(picture(Some("50")).now_size, "640 x 360");
         assert_eq!(is(&picture(Some("300"))), Some("best"));
         assert_eq!(picture_of("not a number".to_string(), None, &screen), None);
+        // A card with nothing larger to choose still says what is set, for
+        // "Runs slowly?" to make lighter.
+        let small = Screen { graphics_memory: 2 << 30, ..screen };
+        let large = picture_of("100".to_string(), Some("200".to_string()), &small).unwrap();
+        assert_eq!((large.now_size.as_str(), large.choices.len()), ("2560 x 1440", 1));
     }
 
     #[test]

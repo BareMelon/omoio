@@ -2,6 +2,7 @@
 // over it: they would replace this fork. Emulator updates still work.
 import { openUrl } from "@tauri-apps/plugin-opener";
 import { platform } from "../platform";
+export function missedUpdate(): string | null { return null; }
 export function readyUpdate(): { version: string } | null { return null; }
 export function onUpdateChange(_listener: () => void): () => void { return () => {}; }
 export async function restartToUpdate(): Promise<string | null> { return null; }

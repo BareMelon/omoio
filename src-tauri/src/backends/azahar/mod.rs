@@ -10,6 +10,7 @@
 
 pub mod controllers;
 pub mod install;
+pub(crate) mod old;
 pub mod release;
 pub mod saves;
 pub mod settings;
@@ -20,13 +21,14 @@ pub use install::install;
 
 use crate::core::console::{Console, Features};
 use crate::core::ctr;
-use crate::core::library::Game;
+use crate::core::library::{Game, Library};
 use crate::core::pad_layout::{Pad, Player};
 use crate::prepared_graphics::{files_where, Prepared};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::SystemTime;
-use tauri::AppHandle;
+use tauri::{AppHandle, Manager};
 
 pub struct Azahar;
 
@@ -162,12 +164,12 @@ impl super::EmulatorBackend for Azahar {
         "Azahar"
     }
 
-    fn newest_version(&self) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
+    fn newest_version(&self, _app: &AppHandle) -> futures_util::future::BoxFuture<'static, Result<String, String>> {
         Box::pin(async { Ok(release::VERSION.to_string()) })
     }
 
-    fn is_running(&self, app: &AppHandle) -> bool {
-        install::running(app)
+    fn exe(&self, app: &AppHandle) -> Result<PathBuf, String> {
+        install::exe_path(app)
     }
 
     /// Azahar has no emulated toy portal, and its list of games and how they
@@ -233,12 +235,11 @@ impl super::EmulatorBackend for Azahar {
 
     /// Settings that can't be written stop the start: the game would come up
     /// behind Azahar's own questions, and couldn't be paused.
-    fn prepare(&self, app: &AppHandle, _game: &Game) -> Result<(), String> {
+    fn prepare(&self, app: &AppHandle, _game: &Game, _screen_rate: Option<u32>) -> Result<(), String> {
         let exe = install::exe_path(app)?;
         if !exe.is_file() {
             return Ok(());
         }
-        install::end_running(&exe);
         settings::prepare(&install::user_dir(app)?)
             .map_err(|_| "Couldn't change Azahar's settings, so the game can't start. Try again in a moment.".to_string())
     }
@@ -257,6 +258,24 @@ impl super::EmulatorBackend for Azahar {
 
     fn is_save_of(&self, game: &Game, kept_as: &str, save: &Path) -> bool {
         saves::is_save_of(&game.path, kept_as, save)
+    }
+
+    fn shares_saves(&self, game: &Game, library: &[Game]) -> Option<&'static str> {
+        saves::is_shared(game, library).then_some(saves::EXTRA_DATA)
+    }
+
+    fn old_copies(&self, app: &AppHandle) -> Vec<super::OldCopy> {
+        old::copies(app)
+    }
+
+    fn old_copy(&self, app: &AppHandle, picked: &Path) -> Option<Result<super::OldCopy, String>> {
+        old::picked(picked, app.path().data_dir().ok().as_deref())
+    }
+
+    fn look_through(&self, app: &AppHandle, old: &super::OldCopy, cancel: &AtomicBool) -> Result<super::Holds, String> {
+        let library = Library::load(&crate::commands::library_path(app)?);
+        let games = library.games().iter().filter(|game| game.console == Console::N3ds).map(|game| game.path.clone());
+        old::look(old, &games.collect::<Vec<_>>(), cancel)
     }
 
     fn missing_file(&self, game: &Game) -> Option<String> {
@@ -332,10 +351,6 @@ impl super::EmulatorBackend for Azahar {
 
     /// Azahar writes its settings and how long the game was played as it
     /// closes, and shuts the game down first (`GMainWindow::closeEvent`).
-    fn closes_when_asked(&self) -> bool {
-        true
-    }
-
     fn ask_to_close(&self, pid: u32) -> bool {
         #[cfg(windows)]
         { window::ask_to_close(pid) }
@@ -359,6 +374,11 @@ impl super::EmulatorBackend for Azahar {
     #[cfg(windows)]
     fn tidy_window(&self, pid: u32, game: isize) {
         window::tidy(pid, game);
+    }
+
+    #[cfg(windows)]
+    fn close_after_game(&self, pid: u32) -> bool {
+        window::ask_to_close(pid)
     }
 
     /// Azahar starts its log afresh each time, so one written since the start

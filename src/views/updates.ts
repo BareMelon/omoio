@@ -2,13 +2,14 @@ import { pendingUpdates, refreshCompatibility, type PendingUpdate } from "../api
 import { button, factRow, section } from "../components/settingRow";
 import { store } from "../state";
 import { emptyState, type View } from "./view";
+import { plural, t } from "../language";
 
 function updateRow(update: PendingUpdate): HTMLElement {
-  const { row: line, right } = factRow(update.title, `${update.title_id} · ${update.installed} to ${update.newest}`);
+  const { row: line, right } = factRow(update.title, `${update.title_id} · ${t("{installed} to {newest}", { installed: update.installed, newest: update.newest })}`);
   // Installing happens on the game's own page, where its saves and settings
   // are, rather than in a second place that does the same thing differently.
   right.append(
-    button("Open the game", () => {
+    button(t("Open the game"), () => {
       store.setView("library");
       store.setSelected(update.title_id);
     })
@@ -16,39 +17,53 @@ function updateRow(update: PendingUpdate): HTMLElement {
   return line;
 }
 
+/// The page can be left or drawn again while the list is fetched, so what it
+/// says of that is kept here.
+let getting = false;
+let failed = false;
+
+async function getList(): Promise<void> {
+  getting = true;
+  failed = false;
+  redraw();
+  try {
+    await refreshCompatibility();
+  } catch {
+    failed = true;
+  }
+  getting = false;
+  redraw();
+}
+
+/// Left alone when another page is up, which it tells nothing.
+function redraw(): void {
+  if (store.get().view === "updates") store.redraw();
+}
+
 export async function renderUpdates(): Promise<View> {
   const [haveList, waiting] = await pendingUpdates();
 
   if (!haveList) {
     const content = emptyState(
-      "Nothing checked yet",
-      "Omoio checks your games against the list RPCS3 publishes. Get it once and this works offline."
+      t("Nothing checked yet"),
+      t("Omoio checks your games against the list RPCS3 publishes. Get it once and this works offline.")
     );
     const get = document.createElement("button");
     get.className = "small-btn";
-    get.textContent = "Get the list";
-    get.onclick = async () => {
-      get.disabled = true;
-      get.textContent = "Getting…";
-      try {
-        await refreshCompatibility();
-        store.setView("updates");
-      } catch {
-        get.textContent = "Couldn't get it";
-        get.disabled = false;
-      }
-    };
+    get.textContent = getting ? t("Getting…") : failed ? t("Couldn't get it. Try again") : t("Get the list");
+    get.disabled = getting;
+    get.onclick = () => void getList();
     content.appendChild(get);
-    return { title: "Game updates", subtitle: "No list yet", content };
+    return { title: t("Game updates"), subtitle: t("No list yet"), content };
   }
 
   if (waiting.length === 0) {
     return {
-      title: "Game updates",
-      subtitle: "Nothing waiting",
+      title: t("Game updates"),
+      subtitle: t("Nothing waiting"),
       content: emptyState(
-        "Everything is up to date",
-        "None of your games has a newer version published."
+        t("Everything is up to date"),
+        t("None of your games has a newer version published.")
       ),
     };
   }
@@ -58,8 +73,8 @@ export async function renderUpdates(): Promise<View> {
   content.append(section(null, ...waiting.map(updateRow)));
 
   return {
-    title: "Game updates",
-    subtitle: waiting.length === 1 ? "1 game" : `${waiting.length} games`,
+    title: t("Game updates"),
+    subtitle: plural(waiting.length, "1 game", "{n} games"),
     content,
   };
 }

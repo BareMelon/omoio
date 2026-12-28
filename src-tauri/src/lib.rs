@@ -3,6 +3,7 @@ pub mod covers;
 mod auto_saves;
 mod backends;
 mod big_picture;
+mod bring_over;
 mod collection;
 mod commands;
 mod controllers;
@@ -20,10 +21,12 @@ mod keyboard_pad;
 mod leftovers;
 mod omoio_log;
 mod own_folders;
+mod own_language;
 mod own_portal;
 mod prepared_graphics;
 pub mod import;
 mod import_room;
+mod game_extras;
 mod net;
 mod pad_battery;
 #[cfg(windows)]
@@ -46,12 +49,20 @@ mod portal_menu;
 mod process_watch;
 #[cfg_attr(unix, path = "raw_input_unix.rs")]
 mod raw_input;
+#[cfg(windows)]
+mod page_watch;
+#[cfg_attr(unix, path = "real_portal_unix.rs")]
+mod real_portal;
+#[cfg(windows)]
+pub use real_portal::asked_to_change;
 mod report;
 mod runs;
 mod saves;
+mod self_update;
 pub mod session;
 #[cfg(windows)]
 mod signed;
+mod slow;
 mod sony_pad;
 mod start_game;
 mod switch_pro;
@@ -82,7 +93,7 @@ pub fn run() {
     tauri::Builder::default()
         // Before everything else, so a second Omoio ends before it touches
         // anything the first one is using.
-        .plugin(tauri_plugin_single_instance::init(|app, args, _| start_game::again(app, &args)))
+        .plugin(tauri_plugin_single_instance::init(|app, args, from| start_game::again(app, &args, &from)))
         .plugin(omoio_log::starting())
         .manage(commands::InstallState::default())
         .manage(session::Session::default())
@@ -121,7 +132,7 @@ pub fn run() {
                 WindowEvent::CloseRequested { api, .. }
                     if window.label() == "main"
                         && (session.playing().is_some()
-                            || coop::is_on(app)
+                            || coop::has_to_end(app)
                             || app.state::<commands::InstallState>().is_moving_saves()) =>
                 {
                     api.prevent_close();
@@ -153,9 +164,13 @@ pub fn run() {
                 // Its session is written here and now: Omoio ends right
                 // after. A close asked for over a game was seen to above.
                 WindowEvent::Destroyed if window.label() == "main" => {
-                    coop::close(app);
-                    session::end_game(app);
-                    session::finish_keeping();
+                    session::end_with_omoio(app);
+                }
+                WindowEvent::CloseRequested { api, .. }
+                    if window.label() == coop::VISIT && coop::leaves_before_closing(app) =>
+                {
+                    api.prevent_close();
+                    let _ = window.hide();
                 }
                 WindowEvent::Destroyed if window.label() == coop::VISIT => coop::visit_closed(app),
                 // Omoio's window came to the front, as Alt+Tab back to Omoio
@@ -188,12 +203,29 @@ pub fn run() {
         })
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_opener::init())
+        .on_page_load(|webview, load| {
+            #[cfg(windows)]
+            use tauri::Manager;
+            if webview.label() == "main" && load.event() == tauri::webview::PageLoadEvent::Finished {
+                omoio_log::opened();
+                #[cfg(windows)]
+                page_watch::start(webview.app_handle());
+            }
+        })
+        // The window is there before this runs (`setup`, tauri 2.11.5,
+        // app.rs), and shows nothing until it is done.
         .setup(|app| {
-            omoio_log::opened();
+            omoio_log::window_made();
             // First, so Big Picture fills the screen Omoio was on.
             #[cfg(windows)]
             window_place::restore(app.handle());
+            // In the log, the last of these says how far a start came that
+            // ended without a word.
+            omoio_log::line("Starting: the window is placed");
             big_picture::start(app.handle());
+            #[cfg(windows)]
+            real_portal::watch(app.handle());
+            omoio_log::line("Starting: the controllers are listened to");
             figure_pictures::tidy(app.handle());
             commands::tidy_unpacking(app.handle());
             commands::count_missed_sessions(app.handle());
@@ -203,6 +235,7 @@ pub fn run() {
             coop::visitors::tidy_left(app.handle());
             coop::away::take_in(app.handle());
             controllers::put_back_left_behind(app.handle());
+            omoio_log::line("Starting: all is tidied up");
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -214,12 +247,14 @@ pub fn run() {
             commands::previous_rpcs3,
             commands::go_back_rpcs3,
             commands::get_firmware_version,
+            commands::look_for_firmware,
             commands::install_firmware,
             commands::list_games,
             commands::library_notice,
             commands::import_game,
             commands::find_game,
             commands::import_check,
+            commands::import_console,
             commands::game_warning,
             commands::launch_game,
             commands::launch_warning,
@@ -229,6 +264,10 @@ pub fn run() {
             commands::set_game_settings,
             commands::set_picture,
             commands::set_smooth,
+            commands::own_textures,
+            commands::open_own_textures,
+            slow::slow_steps,
+            slow::slow_change,
             coop::commands::coop_state,
             coop::commands::coop_waits,
             coop::commands::coop_check,
@@ -247,6 +286,12 @@ pub fn run() {
             coop::commands::coop_start_game,
             coop::commands::coop_join,
             coop::commands::coop_joining,
+            coop::commands::coop_restarts,
+            coop::commands::coop_for_friends,
+            coop::commands::coop_make_room,
+            coop::commands::coop_open_invite,
+            coop::commands::coop_again,
+            coop::commands::coop_not_now,
             coop::commands::coop_leave,
             coop::commands::coop_turn,
             coop::commands::coop_card,
@@ -272,6 +317,16 @@ pub fn run() {
             pad_driver::driver_install,
             #[cfg(windows)]
             pad_driver::driver_cancel,
+            #[cfg(windows)]
+            real_portal::real_portal,
+            #[cfg(windows)]
+            real_portal::get_portal_ready,
+            #[cfg(windows)]
+            real_portal::put_portal_back,
+            #[cfg(windows)]
+            real_portal::ask_about_portal,
+            own_portal::own_portal_games,
+            own_portal::set_own_portal_games,
             commands::stop_game,
             commands::playing_game,
             commands::first_start,
@@ -287,8 +342,17 @@ pub fn run() {
             commands::community_packs,
             commands::set_community_pack,
             commands::refresh_community,
+            commands::dropped_pack,
+            commands::add_community_pack,
+            commands::remove_community_pack,
+            commands::open_kept_packs,
+            commands::kept_packs_told,
             commands::cancel_community,
             commands::scan_folder,
+            bring_over::old_emulators,
+            bring_over::choose_old_emulator,
+            bring_over::look_over,
+            bring_over::bring_over,
             commands::game_updates,
             commands::install_update,
             commands::cancel_update,
@@ -296,6 +360,7 @@ pub fn run() {
             commands::game_trophies,
             commands::back_up_saves,
             commands::restore_saves,
+            commands::start_saves_over,
             commands::forget_backup,
             commands::keep_backup,
             commands::prepared_graphics,
@@ -310,10 +375,14 @@ pub fn run() {
             commands::set_game_language,
             whats_new::whats_new_due,
             whats_new::whats_new_seen,
+            self_update::note_update,
+            self_update::update_starts,
+            self_update::update_missed,
             commands::needs_setup,
             commands::finish_setup,
             commands::pending_updates,
             commands::catalogue,
+            commands::toy_versions,
             commands::add_to_library,
             commands::installed_packages,
             commands::install_package,
@@ -323,6 +392,7 @@ pub fn run() {
             commands::controller_view,
             commands::set_up_controller,
             commands::save_controller,
+            commands::undo_controllers,
             commands::forget_controller,
             commands::set_covers,
             commands::set_rawg_key,
@@ -341,9 +411,6 @@ pub fn run() {
             commands::cemu_keys,
             commands::add_cemu_keys,
             commands::use_opengl,
-            commands::look_at_own_cemu,
-            commands::bring_own_cemu,
-            commands::replace_with_own_save,
             commands::emulator_updates,
             commands::pad_input,
             commands::portal_figures,
@@ -353,6 +420,7 @@ pub fn run() {
             commands::skylanders_collection,
             commands::skylander_upgrades,
             runs::game_modes,
+            runs::set_mode_on,
             runs::start_modes,
             runs::modes_opening,
             runs::modes_setup,
@@ -375,6 +443,7 @@ pub fn run() {
             commands::used_skylanders,
             commands::figures,
             commands::villains,
+            commands::run_traps,
             commands::add_figures,
             commands::delete_figure,
             commands::figure_copies,
@@ -425,13 +494,22 @@ pub fn run() {
             commands::cancel_import,
             commands::begin_import,
             import_room::import_room,
+            game_extras::extras_last,
+            game_extras::extras_there,
+            game_extras::remove_extras,
             commands::restart_blocked,
+            own_language::language,
+            own_language::language_offer,
+            own_language::set_language,
             commands::big_picture,
             commands::set_big_picture,
             commands::resume_game,
             commands::set_start_in_big_picture,
             commands::set_big_picture_text,
             commands::set_hide_menu_from_capture,
+            commands::set_own_figures_only,
+            commands::set_hide_special_editions,
+            commands::support_offer,
             commands::set_toy_guide_seen,
             commands::set_auto_update,
             commands::set_auto_update_emulators,
@@ -439,6 +517,7 @@ pub fn run() {
             commands::set_show_skylanders,
             commands::shows_skylanders,
             commands::pads_connected,
+            commands::pads_to_press,
             pad_battery::pad_batteries,
         ])
         .run(app_context())

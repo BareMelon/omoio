@@ -10,7 +10,7 @@
 //! the lists it was drawn from (core/draws.rs, core/roster.rs).
 
 use crate::core::draws::{self, DailyRule, Drawn, Part, Stream};
-use crate::core::figures::{class, element, reads, Class, Element, Game};
+use crate::core::figures::{class, element, reads, Character, Class, Element, Game};
 use crate::core::roster::{self, family};
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
@@ -104,8 +104,10 @@ impl Setup {
         }
     }
 
-    fn seats(&self) -> usize {
-        if self.players == Players::One { 1 } else { 2 }
+    /// The setup of a one-player run once a second player is in it. In a
+    /// Surprise each has a Skylander of their own, in the rest one team.
+    fn for_two(&self) -> Self {
+        Self { players: Players::OneTeam, ..self.clone() }.tidy()
     }
 
     pub fn title(&self) -> &'static str {
@@ -185,6 +187,61 @@ pub struct Run {
     pub kept: bool,
     #[serde(default)]
     pub steps: Vec<Step>,
+    /// The versions of its Skylanders it has been played with, the one picked
+    /// last at the end. Empty while only plain ones have been.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub versions: Vec<Version>,
+}
+
+/// A figure a run has of a Skylander in it, or of half a swapper. What is
+/// drawn is a Skylander; which version of it plays, such as its second
+/// series, is the player's to pick.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Version {
+    /// The figure's id as it was drawn.
+    pub of: u16,
+    /// `None` for the emulator's plain figure of it.
+    pub figure: Option<Character>,
+}
+
+/// What tells one version from another. Emulators name the same one apart.
+fn numbers(figure: Option<&Character>) -> Option<(u16, u16)> {
+    figure.map(|one| (one.id, one.variant))
+}
+
+/// The version of `of` that goes on: the one picked last of those `game`
+/// reads, and `None` for the plain one.
+pub fn version(run: &Run, of: u16, game: Game) -> Option<&Character> {
+    let reads = |one: &&Version| one.figure.as_ref().is_none_or(|figure| reads(game, figure.id, figure.variant));
+    run.versions.iter().rev().filter(|one| one.of == of).find(reads)?.figure.as_ref()
+}
+
+/// Every version of `of` the run has been played with, once it has been.
+pub fn versions_played(run: &Run, of: u16) -> Vec<Option<&Character>> {
+    let played: Vec<_> = run.versions.iter().filter(|one| one.of == of).map(|one| one.figure.as_ref()).collect();
+    if played.is_empty() { vec![None] } else { played }
+}
+
+/// Whether `figure` of `of` has been on, `of` being the Skylander `id` or
+/// half of it.
+pub fn had_on(run: &Run, id: u16, of: u16, figure: Option<&Character>) -> bool {
+    run.steps.iter().any(|step| matches!(step.did, Did::On { id: on, .. } if on == id))
+        && versions_played(run, of).into_iter().any(|played| numbers(played) == numbers(figure))
+}
+
+/// Notes which version of `of` goes on now. Before the step that it is on.
+pub fn goes_on_as(run: &mut Run, id: u16, of: u16, figure: Option<Character>) {
+    if !run.versions.iter().any(|one| one.of == of) {
+        if figure.is_none() {
+            return;
+        }
+        // On before any version was picked, so it was the plain one.
+        if had_on(run, id, of, None) {
+            run.versions.push(Version { of, figure: None });
+        }
+    }
+    run.versions.retain(|one| one.of != of || numbers(one.figure.as_ref()) != numbers(figure.as_ref()));
+    run.versions.push(Version { of, figure });
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -216,6 +273,9 @@ pub enum Did {
     /// read the one before.
     Swapped(Member),
     Guest { id: u16 },
+    /// A second player came into a run for one, with the Skylander they
+    /// start on in a Surprise.
+    Joined { member: Option<Member> },
     Moved { title_id: String, game: Game },
     Ended(How),
 }
@@ -241,6 +301,8 @@ pub enum Action {
     On { id: u16, seat: u8 },
     Off { id: u16 },
     Guest { id: u16 },
+    /// Two play on in a run set up for one.
+    ForTwo,
     Pause,
     End(How),
 }
@@ -377,12 +439,17 @@ struct Now {
     guests: usize,
     last: Option<u16>,
     game: Game,
-    /// How many play at once.
-    seats: usize,
+    /// For how many it is, which a second player can change on the way.
+    players: Players,
     ended: Option<How>,
 }
 
 impl Now {
+    /// How many play at once.
+    fn seats(&self) -> usize {
+        if self.players == Players::One { 1 } else { 2 }
+    }
+
     fn slot(&mut self, id: u16) -> Option<&mut Slot> {
         self.slots.iter_mut().find(|slot| slot.member.id == id)
     }
@@ -406,7 +473,7 @@ impl Now {
 
     /// With too few left for everyone to play, those resting come back.
     fn enough_to_play(&mut self) -> bool {
-        let stuck = self.ready() < self.seats
+        let stuck = self.ready() < self.seats()
             && self.slots.iter().any(|slot| slot.state == State::Rests && plays(self.game, &slot.member));
         if stuck {
             self.come_back();
@@ -433,7 +500,7 @@ fn now(run: &Run) -> Now {
         guests: 0,
         last: None,
         game: run.setup.game,
-        seats: run.setup.seats(),
+        players: run.setup.players,
         ended: None,
     };
     for step in run.steps.iter().filter(|step| !step.undone) {
@@ -457,7 +524,7 @@ fn now(run: &Run) -> Now {
                     let last = now.last.filter(|_| !now.slots.iter().any(|slot| slot.on));
                     // With two playing, as many sit out as leaves two, those
                     // first whose last time is longest ago.
-                    let spare = now.ready().saturating_sub(now.seats);
+                    let spare = now.ready().saturating_sub(now.seats());
                     let mut played: Vec<&mut Slot> = now
                         .slots
                         .iter_mut()
@@ -477,10 +544,11 @@ fn now(run: &Run) -> Now {
                 }
             }
             Did::Picked { id, .. } => {
+                let seats = now.seats();
                 let Some(pack) = &mut now.pack else { continue };
                 let Some(&card) = pack.cards.iter().find(|card| card.id == *id) else { continue };
                 pack.picked.push(*id);
-                if pack.picked.len() >= run.setup.seats().min(pack.cards.len()) {
+                if pack.picked.len() >= seats.min(pack.cards.len()) {
                     now.pack = None;
                 }
                 if !now.slots.iter().any(|slot| slot.member.id == *id) {
@@ -509,7 +577,7 @@ fn now(run: &Run) -> Now {
                 }
                 // Coming off alone costs nobody their turn, as for a pause or
                 // when the next one doesn't load. Another in its place does.
-                if rule == Some(DailyRule::NoGoingBack) && now.slots.iter().filter(|slot| slot.on).count() >= now.seats {
+                if rule == Some(DailyRule::NoGoingBack) && now.slots.iter().filter(|slot| slot.on).count() >= now.seats() {
                     for slot in now.slots.iter_mut().filter(|slot| slot.left && slot.state == State::Ready) {
                         slot.state = State::Rests;
                     }
@@ -533,6 +601,14 @@ fn now(run: &Run) -> Now {
                 now.add(*member);
             }
             Did::Guest { .. } => now.guests += 1,
+            Did::Joined { member } => {
+                now.players = run.setup.for_two().players;
+                if let &Some(member) = member {
+                    now.slots.iter_mut().for_each(|slot| slot.member.seat = Some(0));
+                    now.add(member);
+                }
+                now.enough_to_play();
+            }
             Did::Moved { game, .. } => {
                 now.game = *game;
                 now.enough_to_play();
@@ -543,7 +619,8 @@ fn now(run: &Run) -> Now {
     // In order, only the first of those still in, or the first two for two.
     if matches!(rule, Some(DailyRule::InOrder | DailyRule::Blind)) {
         let later = if rule == Some(DailyRule::Blind) { State::Hidden } else { State::Later };
-        for slot in now.slots.iter_mut().filter(|slot| slot.state == State::Ready).skip(run.setup.seats()) {
+        let seats = now.seats();
+        for slot in now.slots.iter_mut().filter(|slot| slot.state == State::Ready).skip(seats) {
             slot.state = later;
         }
     }
@@ -786,13 +863,13 @@ fn undo(run: &mut Run, at: u64) -> Result<(), &'static str> {
 pub fn act(run: &mut Run, action: Action, at: u64) -> Result<(), &'static str> {
     let now = now(run);
     if now.ended.is_some() && !matches!(action, Action::Undo | Action::Off { .. } | Action::Pause) {
-        return Err("This run is over.");
+        return Err("This game mode is over.");
     }
     let state = |id: u16| now.slots.iter().find(|slot| slot.member.id == id).map(|slot| slot.state);
     let mode = run.setup.mode;
     match action {
         Action::Again { id } => {
-            let old = now.slots.iter().find(|slot| slot.member.id == id).ok_or("That Skylander isn't in this run.")?;
+            let old = now.slots.iter().find(|slot| slot.member.id == id).ok_or("That Skylander isn't in this game mode.")?;
             if mode != Mode::LastStanding || now.redrawn || now.chapters > 0 || now.falls > 0 {
                 return Err("One Skylander can be drawn again, once, before the first chapter is done.");
             }
@@ -815,12 +892,12 @@ pub fn act(run: &mut Run, action: Action, at: u64) -> Result<(), &'static str> {
             if !pack.cards.iter().any(|card| card.id == id) || pack.picked.contains(&id) {
                 return Err("That card isn't there to pick.");
             }
-            let seat = picker(run, &now, pack.picked.len());
+            let seat = picker(&now, pack.picked.len());
             push(run, Did::Picked { id, seat }, at);
         }
         Action::Fell { id } => {
             if mode != Mode::Surprise && run.setup.falls == Falls::Nothing {
-                return Err("Nothing happens to those who fall in this run.");
+                return Err("Nothing happens to those who fall in this game mode.");
             }
             if state(id) != Some(State::Ready) {
                 return Err("That Skylander isn't playing.");
@@ -847,24 +924,35 @@ pub fn act(run: &mut Run, action: Action, at: u64) -> Result<(), &'static str> {
         }
         Action::Guest { id } => {
             if !run.guests {
-                return Err("This run takes no guests.");
+                return Err("This game mode takes no guests.");
             }
             push(run, Did::Guest { id }, at);
+        }
+        Action::ForTwo => {
+            if now.players != Players::One {
+                return Err("This game mode is for two players already.");
+            }
+            let member = if mode == Mode::Surprise {
+                Some(next_for(run, Some(1), |_| true).ok_or("There is nobody else to draw.")?)
+            } else {
+                None
+            };
+            push(run, Did::Joined { member }, at);
         }
         Action::Pause => {
             emptied(run, at);
             run.on_in = None;
         }
         Action::End(how @ (How::Finished | How::Stopped)) => push(run, Did::Ended(how), at),
-        Action::End(_) => return Err("A run can't be ended like that."),
+        Action::End(_) => return Err("A game mode can't be ended like that."),
     }
     Ok(())
 }
 
 /// Whose pick it is, with `picked` cards gone from the pack: who picks first
 /// changes with each pack.
-fn picker(run: &Run, now: &Now, picked: usize) -> u8 {
-    ((now.packs.saturating_sub(1) + picked) % run.setup.seats()) as u8
+fn picker(now: &Now, picked: usize) -> u8 {
+    ((now.packs.saturating_sub(1) + picked) % now.seats()) as u8
 }
 
 fn chapter(run: &mut Run, before: &Now, at: u64) -> Result<(), &'static str> {
@@ -881,12 +969,12 @@ fn chapter(run: &mut Run, before: &Now, at: u64) -> Result<(), &'static str> {
     if run.picks == Picks::Luck && !cards.is_empty() {
         let mut luck = Stream::new(run.setup.seed, Part::Luck);
         let mut left = cards;
-        for _ in 0..before.packs * run.setup.seats() {
+        for _ in 0..before.packs * before.seats() {
             luck.below(PACK);
         }
-        for picked in 0..run.setup.seats().min(left.len()) {
+        for picked in 0..before.seats().min(left.len()) {
             let card = left.remove(luck.below(left.len()));
-            let seat = ((before.packs + picked) % run.setup.seats()) as u8;
+            let seat = ((before.packs + picked) % before.seats()) as u8;
             push(run, Did::Picked { id: card.id, seat }, at);
         }
     }
@@ -971,15 +1059,16 @@ pub fn view(run: &Run) -> RunView {
     let pack = now.pack.as_ref().map(|pack| PackView {
         cards: pack.cards.iter().map(|&card| show(card, State::Ready, 0, false, None)).collect(),
         picked: pack.picked.clone(),
-        seat: picker(run, &now, pack.picked.len()),
+        seat: picker(&now, pack.picked.len()),
     });
     let over = now.ended.is_some();
+    let setup = if now.players == run.setup.players { run.setup.clone() } else { run.setup.for_two() };
     RunView {
         id: run.id.clone(),
         title: run.setup.title(),
         count,
-        code: if run.own && needs_saved(&run.setup).is_some() { None } else { draws::code(&run.setup) },
-        setup: run.setup.clone(),
+        code: if run.own && needs_saved(&run.setup).is_some() { None } else { draws::code(&setup) },
+        setup,
         day: run.day,
         rule: rule(run),
         picks: run.picks,
@@ -1028,7 +1117,40 @@ mod tests {
             seconds: 0,
             kept: false,
             steps: Vec::new(),
+            versions: Vec::new(),
         }
+    }
+
+    #[test]
+    fn the_version_picked_last_is_the_one_that_goes_on() {
+        let mut run = started(setup(Mode::Unboxing, Game::Giants));
+        let id = ids(&run)[0];
+        let series_2 = Character { name: "Series 2".to_string(), id, variant: 0x1801 };
+        let drawn = run.steps.clone();
+        put_on(&mut run, id);
+        assert_eq!(version(&run, id, Game::Giants), None);
+        assert!(had_on(&run, id, id, None) && !had_on(&run, id, id, Some(&series_2)));
+
+        goes_on_as(&mut run, id, id, Some(series_2.clone()));
+        put_on(&mut run, id);
+        assert_eq!(version(&run, id, Game::Giants), Some(&series_2));
+        assert_eq!(versions_played(&run, id), [None, Some(&series_2)], "the plain one was played with first");
+        assert_eq!(version(&run, id, Game::Spyro), None, "Spyro's Adventure doesn't read the second series");
+        assert_eq!(run.steps[..drawn.len()], drawn[..], "nobody else is drawn for it");
+
+        goes_on_as(&mut run, id, id, None);
+        assert_eq!(version(&run, id, Game::Giants), None);
+        assert_eq!(run.versions.len(), 2);
+    }
+
+    #[test]
+    fn a_run_with_only_plain_figures_is_kept_as_before() {
+        let mut run = started(setup(Mode::Unboxing, Game::Giants));
+        let id = ids(&run)[0];
+        goes_on_as(&mut run, id, id, None);
+        put_on(&mut run, id);
+        assert!(serde_json::to_value(&run).unwrap().get("versions").is_none());
+        assert_eq!(versions_played(&run, id), [None]);
     }
 
     fn started(setup: Setup) -> Run {
@@ -1069,6 +1191,64 @@ mod tests {
     }
 
     #[test]
+    fn a_run_for_one_goes_on_for_two_with_the_same_skylanders() {
+        for mode in [Mode::Unboxing, Mode::LastStanding, Mode::OneElement] {
+            let mut run = started(Setup { falls: Falls::Rests, ..setup(mode, Game::TrapTeam) });
+            let before = ids(&run);
+            act(&mut run, Action::On { id: before[0], seat: 0 }, 0).unwrap();
+            act(&mut run, Action::ForTwo, 0).unwrap();
+            act(&mut run, Action::On { id: before[1], seat: 1 }, 0).unwrap();
+            let now = view(&run);
+            assert_eq!(now.setup.players, Players::OneTeam, "{mode:?}");
+            assert_eq!(ids(&run), before, "{mode:?}");
+            assert_eq!(now.members.iter().filter(|one| one.on).count(), 2, "{mode:?}");
+            assert_eq!(draws::read_code(&now.code.unwrap()).unwrap(), now.setup, "{mode:?}");
+            assert!(act(&mut run, Action::ForTwo, 0).is_err(), "only once");
+            let kept: Run = serde_json::from_str(&serde_json::to_string(&run).unwrap()).unwrap();
+            assert_eq!(view(&kept), view(&run), "read back from its file");
+        }
+    }
+
+    #[test]
+    fn a_pack_opened_for_one_stays_picked_once_two_play() {
+        let mut run = started(Setup { falls: Falls::Rests, ..setup(Mode::Unboxing, Game::TrapTeam) });
+        act(&mut run, Action::Chapter, 0).unwrap();
+        let first = view(&run).pack.unwrap().cards[0].member.id;
+        act(&mut run, Action::Pick { id: first }, 0).unwrap();
+        act(&mut run, Action::ForTwo, 0).unwrap();
+        assert!(view(&run).pack.is_none(), "the pack before was for one");
+        act(&mut run, Action::Chapter, 0).unwrap();
+        for _ in 0..2 {
+            let pack = view(&run).pack.expect("each picks one");
+            let next = pack.cards.iter().map(|card| card.member.id).find(|id| !pack.picked.contains(id)).unwrap();
+            act(&mut run, Action::Pick { id: next }, 0).unwrap();
+        }
+        assert!(view(&run).pack.is_none());
+        assert_eq!(ids(&run).len(), 6);
+    }
+
+    #[test]
+    fn a_surprise_for_one_draws_the_second_player_their_own() {
+        let mut run = started(setup(Mode::Surprise, Game::TrapTeam));
+        let first = ids(&run)[0];
+        act(&mut run, Action::Fell { id: first }, 0).unwrap();
+        act(&mut run, Action::ForTwo, 0).unwrap();
+        let ready = |run: &Run| -> Vec<(u16, Option<u8>)> {
+            let members = view(run).members.into_iter().filter(|one| one.state == State::Ready);
+            members.map(|one| (one.member.id, one.member.seat)).collect()
+        };
+        let [(one, Some(0)), (two, Some(1))] = ready(&run)[..] else { panic!("{:?}", ready(&run)) };
+        act(&mut run, Action::Fell { id: one }, 0).unwrap();
+        assert_eq!(ready(&run).len(), 2);
+        assert!(ready(&run).contains(&(two, Some(1))), "a fall changes only the one who fell");
+        // The fall from before the second player came can be undone too, and
+        // they stay.
+        act(&mut run, Action::Undo, 0).unwrap();
+        act(&mut run, Action::Undo, 0).unwrap();
+        assert_eq!(ready(&run), [(first, Some(0)), (two, Some(1))]);
+    }
+
+    #[test]
     fn who_falls_is_out_until_it_is_undone() {
         let mut run = started(setup(Mode::LastStanding, Game::TrapTeam));
         let team = ids(&run);
@@ -1099,7 +1279,7 @@ mod tests {
             does(&mut run, Action::Fell { id });
         }
         assert_eq!(all(&run).ended, Some(How::NobodyLeft));
-        assert_eq!(act(&mut run, Action::Chapter, 0), Err("This run is over."));
+        assert_eq!(act(&mut run, Action::Chapter, 0), Err("This game mode is over."));
         does(&mut run, Action::Undo);
         assert_eq!((all(&run).ended, all(&run).count.as_str()), (None, "1 of 3 left"));
         does(&mut run, Action::End(How::Finished));

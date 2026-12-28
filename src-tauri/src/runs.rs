@@ -10,13 +10,14 @@
 //! stays as the game left it.
 
 use crate::backends::EmulatorBackend;
-use crate::commands::{game_and_emulator, note_portal, running_emulator};
+use crate::commands::{game_and_emulator, note_portal, running_emulator, take_off};
 use crate::core::community::Check;
 use crate::core::draws::{self, DailyRule};
 use crate::core::figure_data;
 use crate::core::figures::{self, half, Character, Element, Game, Half};
 use crate::core::roster;
 use crate::core::runs::{self, Action, Member, Mode, Picks, PlayedIn, Run, RunView, Setup, State};
+use crate::own_portal;
 use crate::portal_lock;
 use crate::portal_menu;
 use crate::session::Session;
@@ -66,7 +67,7 @@ fn run_dir(runs: &Path, id: &str) -> Result<PathBuf, String> {
     Ok(runs.join(id))
 }
 
-const GONE: &str = "That run isn't there any more.";
+const GONE: &str = "That game mode isn't there any more.";
 
 /// A run's file, the one being written, and the one before it.
 const FILE: &str = "run.json";
@@ -126,7 +127,7 @@ fn save(runs: &Path, run: &Run) -> Result<(), String> {
         let _ = std::fs::rename(dir.join(FILE), dir.join(OLD));
         std::fs::rename(dir.join(NEW), dir.join(FILE))
     };
-    written().map_err(|_| "Couldn't save the run. Check that the drive has room.".to_string())
+    written().map_err(|_| "Couldn't save the game mode. Check that the drive has room.".to_string())
 }
 
 /// Reads a run, changes it and saves it, with nobody else in between.
@@ -164,6 +165,14 @@ pub struct Here {
     others: Vec<RunView>,
     /// How many runs there are whose file can't be read.
     unread: usize,
+    /// Whether two play now, as far as Omoio can tell.
+    two: bool,
+}
+
+/// Whether a friend plays along as player 2, or a second controller was given
+/// to a player as the game started and is still here.
+fn two_play(app: &AppHandle) -> bool {
+    crate::coop::plays_along(app) || crate::pads::several_play()
 }
 
 fn playing(app: &AppHandle) -> Result<(crate::session::Playing, Game), String> {
@@ -179,7 +188,7 @@ fn here(app: &AppHandle) -> Result<Here, String> {
     let (on, others): (Vec<&Run>, Vec<&Run>) = all.iter().partition(|run| run.on_in.as_deref() == Some(&title_id));
     let run = on.first().map(|run| shown(run, &all));
     let slots = if run.is_some() { hold(&PLACED).iter().map(|one| (one.slot, one.id, one.name.clone())).collect() } else { Vec::new() };
-    Ok(Here { run, slots, others: others.into_iter().map(|run| shown(run, &all)).collect(), unread })
+    Ok(Here { run, slots, others: others.into_iter().map(|run| shown(run, &all)).collect(), unread, two: two_play(app) })
 }
 
 /// Runs work that reads files or waits on an emulator off the interface
@@ -201,7 +210,24 @@ async fn after_a_swap<T: Send + 'static>(work: impl FnOnce() -> Result<T, String
 #[derive(Serialize)]
 pub struct Modes {
     offered: bool,
+    /// The one the game starts in. One that has ended decides nothing more.
     on: Option<RunView>,
+    /// With none on, the one left last in this game, to go back to.
+    paused: Option<RunView>,
+}
+
+/// Which run the game `title_id` starts in, or else the one left last in it.
+fn on_or_paused(runs: &Path, title_id: &str) -> (Option<Run>, Option<Run>) {
+    let goes_on = |run: &Run| runs::view(run).ended.is_none();
+    let all = all(runs);
+    if let Some(on) = all.iter().find(|&run| run.on_in.as_deref() == Some(title_id) && goes_on(run)) {
+        return (Some(on.clone()), None);
+    }
+    // Leaving one writes its file, so the newest file is the one left last.
+    // When that one is over, an older one isn't brought up in its place.
+    let left_at = |run: &Run| std::fs::metadata(runs.join(&run.id).join(FILE)).and_then(|file| file.modified()).ok();
+    let here = all.into_iter().filter(|run| run.games.last().is_some_and(|played| played.title_id == title_id));
+    (None, here.max_by_key(left_at).filter(goes_on))
 }
 
 #[tauri::command]
@@ -209,18 +235,59 @@ pub async fn game_modes(app: AppHandle, title_id: String) -> Result<Modes, Strin
     aside(move || {
         let (backend, game) = game_and_emulator(&app, &title_id)?;
         let offered = cfg!(windows) && figures::offers_portal_menu(backend.features(), game.console, &game.title)
-            && figures::game_from_title(&game.title).is_some();
+            && figures::has_game_modes(game.console, &game.title);
+        // A mode needs the portal menu. One that is on waits, untouched,
+        // until the game is on Omoio's portal again.
+        if own_portal::runs_on_it(&app, &title_id).unwrap_or_else(|| own_portal::picked(&app, &title_id)) {
+            return Ok(Modes { offered: false, on: None, paused: None });
+        }
         let _held = hold(&FILES);
-        let all = all(&dir(&app)?);
-        Ok(Modes { offered, on: all.iter().find(|run| run.on_in.as_deref() == Some(&title_id)).map(|run| shown(run, &all)) })
+        let runs = dir(&app)?;
+        let all = all(&runs);
+        let (on, paused) = on_or_paused(&runs, &title_id);
+        let shown = |run: Option<Run>| run.map(|run| shown(&run, &all));
+        Ok(Modes { offered, on: shown(on), paused: shown(paused) })
     })
     .await
+}
+
+/// Leaves the run a game would start in, or goes back to the one left last,
+/// from the game's page. While the game runs, the portal menu does it, since
+/// the run's figures have to come off the portal.
+#[tauri::command]
+pub async fn set_mode_on(app: AppHandle, title_id: String, on: bool) -> Result<(), String> {
+    after_a_swap(move || {
+        if app.state::<Session>().playing().is_some_and(|playing| playing.title_id == title_id) {
+            return Err("The game is running. Do this in the portal menu, under Game modes.".to_string());
+        }
+        // A mode picked before this doesn't open the menu after it.
+        *hold(&ASKED) = None;
+        let _held = hold(&FILES);
+        switch(&dir(&app)?, &title_id, on)
+    })
+    .await
+}
+
+fn switch(runs: &Path, title_id: &str, on: bool) -> Result<(), String> {
+    if !on {
+        return pause_others(runs, title_id, "");
+    }
+    if let (_, Some(mut run)) = on_or_paused(runs, title_id) {
+        // Back in the game it was left in, so nobody new joins it.
+        let (game, pool) = run.games.last().map(|played| (played.clone(), played.game)).ok_or(GONE)?;
+        runs::go_on_in(&mut run, game, pool, now());
+        save(runs, &run)?;
+        pause_others(runs, title_id, &run.id)?;
+    }
+    Ok(())
 }
 
 /// A mode picked on a game's page, to be opened once the game is up.
 struct Asked {
     title_id: String,
     mode: Option<Mode>,
+    /// Asked about leaving the run that is on.
+    leave: bool,
     at: Instant,
     opened: bool,
 }
@@ -232,14 +299,15 @@ static ASKED: Mutex<Option<Asked>> = Mutex::new(None);
 /// the menu mustn't open by itself another day.
 const ASKED_FOR: Duration = Duration::from_secs(10 * 60);
 
-/// Opens the menu at `mode`, or at the run that is on, when the game runs.
+/// Opens the menu at `mode`, or at the run that is on, when the game runs, and
+/// with `leave` at the question about leaving that run.
 /// `false` when it doesn't: the page starts it, and the menu opens by itself
 /// once the game's window is up.
 #[tauri::command]
-pub async fn start_modes(app: AppHandle, title_id: String, mode: Option<Mode>) -> Result<bool, String> {
+pub async fn start_modes(app: AppHandle, title_id: String, mode: Option<Mode>, leave: bool) -> Result<bool, String> {
     aside(move || {
         let runs_now = app.state::<Session>().playing().is_some_and(|playing| playing.title_id == title_id);
-        *hold(&ASKED) = Some(Asked { title_id, mode, at: Instant::now(), opened: runs_now });
+        *hold(&ASKED) = Some(Asked { title_id, mode, leave, at: Instant::now(), opened: runs_now });
         if runs_now {
             portal_menu::open_by_button(&app)?;
         }
@@ -264,20 +332,25 @@ pub fn opened_for() {
 #[derive(Serialize)]
 pub struct Opening {
     mode: Option<Mode>,
+    leave: bool,
 }
 
 #[tauri::command]
 pub fn modes_opening(app: AppHandle) -> Option<Opening> {
     let playing = app.state::<Session>().playing()?;
     let asked = hold(&ASKED).take()?;
-    (asked.title_id == playing.title_id && asked.at.elapsed() < ASKED_FOR).then_some(Opening { mode: asked.mode })
+    (asked.title_id == playing.title_id && asked.at.elapsed() < ASKED_FOR).then_some(Opening { mode: asked.mode, leave: asked.leave })
 }
 
 /// The game whose Skylanders a new run in the running game can draw: its
 /// own, but for Imaginators, whose Senseis go in only with the pack that
-/// lets made figures through.
+/// lets made figures through, and never on the PS3.
 fn pool_game(app: &AppHandle, backend: &dyn EmulatorBackend, title: &str, game: Game) -> Game {
-    if game == Game::Imaginators && !matches!(backend.made_figures(app, title).check, Check::None | Check::Passed) {
+    pool_with(game, backend.made_figures(app, title).check)
+}
+
+fn pool_with(game: Game, check: Check) -> Game {
+    if game == Game::Imaginators && !matches!(check, Check::None | Check::Passed) {
         return Game::SuperChargers;
     }
     game
@@ -308,13 +381,17 @@ pub struct Daily {
 #[derive(Serialize)]
 pub struct Facts {
     game: Game,
-    /// Imaginators without its Senseis, which need the Signature Patch.
+    /// Imaginators without its Senseis, which need the Signature Patch, or
+    /// with `never_senseis` don't work on this console at all.
     without_senseis: bool,
+    never_senseis: bool,
     elements: &'static [Element],
     /// How many can be drawn from the player's saved figures.
     saved: usize,
     /// Whether Surprise can bring someone new by itself.
     timed: bool,
+    /// `Here::two`.
+    two: bool,
     daily: Daily,
 }
 
@@ -334,9 +411,11 @@ pub async fn modes_setup(app: AppHandle) -> Result<Facts, String> {
         Ok(Facts {
             game,
             without_senseis: game != running,
+            never_senseis: figures::turns_away_made(playing.console, Some(running)),
             elements: draws::elements(game),
             saved: runs::drawable(&saved_ids(&app), game),
             timed: backend.portal_is_quiet(pid),
+            two: two_play(&app),
             daily: Daily {
                 day,
                 rule,
@@ -364,6 +443,9 @@ pub async fn run_read_code(app: AppHandle, text: String) -> Result<Setup, String
             return Err(format!("This code needs {} or a later game.", setup.game.name()));
         }
         if setup.game > pool_game(&app, backend, &playing.title, game) {
+            if figures::turns_away_made(playing.console, Some(game)) {
+                return Err("This code can draw Senseis, and those made in an emulator don't work in the PS3 version.".to_string());
+            }
             return Err("This code can draw Senseis, which need the Signature Patch. See Community packs.".to_string());
         }
         Ok(setup)
@@ -404,6 +486,7 @@ pub async fn run_start(app: AppHandle, setup: Setup, picks: Picks, own: bool, gu
             seconds: 0,
             kept: false,
             steps: Vec::new(),
+            versions: Vec::new(),
         };
         let title_id = playing.title_id.clone();
         let run = runs::start(run, PlayedIn { title_id: playing.title_id, title: playing.title, game }, at)?;
@@ -502,6 +585,42 @@ fn figure_file(folder: &Path, id: u16) -> PathBuf {
     folder.join("figures").join(format!("{id} {}.sky", figures::file_safe(&figure_name(id))))
 }
 
+/// A figure of a run's that isn't a plain Skylander, by both its numbers.
+fn character_file(folder: &Path, character: &Character) -> PathBuf {
+    let Character { id, variant, name } = character;
+    folder.join("figures").join(format!("{id} {variant:04x} {}.sky", figures::file_safe(name)))
+}
+
+/// The file of a version of `of` (`runs::version`). The plain one's is the
+/// same whichever emulator made it.
+fn version_file(folder: &Path, of: u16, version: Option<&Character>) -> PathBuf {
+    version.map_or_else(|| figure_file(folder, of), |figure| character_file(folder, figure))
+}
+
+/// A version of `of` ready to go on (`kept_file`).
+fn kept_version(folder: &Path, of: u16, version: Option<&Character>) -> Option<PathBuf> {
+    kept_file(folder, version_file(folder, of, version), version.map_or(of, |figure| figure.id))
+}
+
+/// The version of `of` among the figures the player `picked`, `None` inside
+/// for the plain one, and `None` when they picked none that `game` reads.
+fn picked_version(folder: &Path, of: u16, picked: &[Character], game: Game) -> Option<Option<Character>> {
+    let fits = |one: &&Character| {
+        roster::family(one.id) == roster::family(of) && half(one.id) == half(of) && figures::reads(game, one.id, one.variant)
+    };
+    let picked = picked.iter().find(fits)?;
+    // A Skylander of which there are only variants, such as a Sensei, has one
+    // of those as its plain figure.
+    let made_so = || kept_figure(folder, of).and_then(|file| variant_of(&file)) == Some(picked.variant);
+    let plain = picked.id == of && (figures::is_plain(of, picked.variant) || made_so());
+    Some((!plain).then(|| picked.clone()))
+}
+
+fn variant_of(file: &Path) -> Option<u16> {
+    let bytes = std::fs::read(file).ok()?;
+    <[u8; figure_data::SIZE]>::try_from(bytes).ok().map(|figure| figure_data::variant(&figure))
+}
+
 /// Whether a file is still a figure of `id`, as the emulator wrote it.
 fn is_whole(file: &Path, id: u16) -> bool {
     std::fs::read(file)
@@ -553,9 +672,11 @@ fn character(app: &AppHandle, backend: &dyn EmulatorBackend, pid: u32, id: u16) 
         .ok_or_else(|| format!("{} can't make {}.", backend.name(), roster::name(id)))
 }
 
-/// Puts a run's Skylander on (`put_file`), the emulator's plain figure of it.
-fn put_figure(app: &AppHandle, folder: &Path, id: u16, slot: usize) -> Result<(Vec<String>, bool), String> {
-    put_file(app, folder, figure_file(folder, id), id, slot, |backend, pid| character(app, backend, pid, id))
+/// Puts a run's Skylander on (`put_file`), in the version the run has.
+fn put_figure(app: &AppHandle, folder: &Path, of: u16, version: Option<&Character>, slot: usize) -> Result<(Vec<String>, bool), String> {
+    let file = version_file(folder, of, version);
+    let id = version.map_or(of, |figure| figure.id);
+    put_file(app, folder, file, id, slot, |backend, pid| version.map_or_else(|| character(app, backend, pid, of), |figure| Ok(figure.clone())))
 }
 
 /// Puts a run's figure on, or has the emulator make `character` there.
@@ -584,6 +705,24 @@ fn put_file(
     Ok((names?, true))
 }
 
+/// The figures of every run with figures of its own, and whether each is of
+/// the one on now in the running game, for the villains in its traps.
+pub fn figures_of_runs(app: &AppHandle) -> Vec<(PathBuf, bool)> {
+    let title_id = app.state::<Session>().playing().map(|playing| playing.title_id);
+    dir(app).map(|runs| figures_in(&runs, title_id.as_deref())).unwrap_or_default()
+}
+
+fn figures_in(runs: &Path, title_id: Option<&str>) -> Vec<(PathBuf, bool)> {
+    let _held = hold(&FILES);
+    let mut found = Vec::new();
+    for run in all(runs) {
+        let on = title_id.is_some() && run.on_in.as_deref() == title_id;
+        let files = std::fs::read_dir(runs.join(&run.id).join("figures")).into_iter().flatten().flatten();
+        found.extend(files.map(|file| (file.path(), on)));
+    }
+    found
+}
+
 /// The file a new Skylander of a run is made into.
 fn new_file(folder: &Path, id: u16) -> Result<PathBuf, String> {
     let file = figure_file(folder, id);
@@ -603,7 +742,7 @@ fn make_room(folder: &Path, file: &Path) -> Result<(), String> {
         }
         Ok(())
     };
-    making().map_err(|_| "Couldn't make room for the run's figure.".to_string())
+    making().map_err(|_| "Couldn't make room for the figure.".to_string())
 }
 
 #[derive(Serialize)]
@@ -614,9 +753,10 @@ pub struct PutOn {
     note: Option<String>,
 }
 
-/// Puts a run's Skylander on in `slots`, a swapper's two halves in two.
+/// Puts a run's Skylander on in `slots`, a swapper's two halves in two. The
+/// figures `picked` say in which version, and with none it is the last one.
 #[tauri::command]
-pub async fn run_put_on(app: AppHandle, run: String, id: u16, seat: u8, slots: Vec<usize>) -> Result<PutOn, String> {
+pub async fn run_put_on(app: AppHandle, run: String, id: u16, seat: u8, slots: Vec<usize>, picked: Vec<Character>) -> Result<PutOn, String> {
     let handle = app.clone();
     let done = after_a_swap(move || {
         let runs = dir(&app)?;
@@ -633,12 +773,19 @@ pub async fn run_put_on(app: AppHandle, run: String, id: u16, seat: u8, slots: V
         if ids.len() != slots.len() {
             return Err("The portal is full. Take a figure off first.".to_string());
         }
-        let played = read.steps.iter().any(|step| matches!(step.did, runs::Did::On { id: on, .. } if on == id));
+        let game = playing(&app)?.1;
+        let versions: Vec<(u16, Option<Character>)> = ids
+            .iter()
+            .map(|&of| (of, picked_version(&folder, of, &picked, game).unwrap_or_else(|| runs::version(&read, of, game).cloned())))
+            .collect();
         let mut names = Vec::new();
-        let mut made = false;
-        for (at, (&figure, &slot)) in ids.iter().zip(&slots).enumerate() {
-            match put_figure(&app, &folder, figure, slot) {
-                Ok((now, new)) => (names, made) = (now, made || new),
+        let mut made_again = false;
+        for (at, ((of, version), &slot)) in versions.iter().zip(&slots).enumerate() {
+            match put_figure(&app, &folder, *of, version.as_ref(), slot) {
+                Ok((now, new)) => {
+                    names = now;
+                    made_again |= new && runs::had_on(&read, id, *of, version.as_ref());
+                }
                 Err(why) => {
                     // Half a swapper is nobody.
                     let (backend, pid) = running_emulator(&app)?;
@@ -649,9 +796,14 @@ pub async fn run_put_on(app: AppHandle, run: String, id: u16, seat: u8, slots: V
                 }
             }
         }
-        change(&runs, &run, |run| Ok(runs::act(run, Action::On { id, seat }, now())?))?;
+        change(&runs, &run, |run| {
+            for (of, version) in versions {
+                runs::goes_on_as(run, id, of, version);
+            }
+            Ok(runs::act(run, Action::On { id, seat }, now())?)
+        })?;
         remember(id, &slots, &names);
-        let note = (made && played).then(|| format!("{} starts again at level 1. Its figure's file was gone.", member.name()));
+        let note = made_again.then(|| format!("{} starts again at level 1. Its figure's file was gone.", member.name()));
         Ok(PutOn { names: portal_lock::as_shown(names), here: here(&app)?, note })
     })
     .await;
@@ -670,8 +822,8 @@ pub async fn run_put_other(app: AppHandle, run: String, character: Character, sl
         let runs = dir(&app)?;
         let folder = run_dir(&runs, &run)?;
         read(&runs, &run)?;
-        let Character { id, variant, .. } = character;
-        let file = folder.join("figures").join(format!("{id} {variant:04x} {}.sky", figures::file_safe(&character.name)));
+        let id = character.id;
+        let file = character_file(&folder, &character);
         let (names, _) = put_file(&app, &folder, file, id, slot, |_, _| Ok(character))?;
         remember(id, &[slot], &names);
         Ok(PutOn { names: portal_lock::as_shown(names), here: here(&app)?, note: None })
@@ -715,7 +867,7 @@ pub async fn run_make_ahead(app: AppHandle, run: String, slot: usize) -> Result<
             let numbers = Some([character.id, character.variant]);
             portal_lock::host_puts(pid, slot, &file, numbers, || backend.portal_create(pid, slot, &character, &file))?;
             // Long enough for the game to have seen it, so it is told of
-            // the figure leaving too (commands.rs, `SETTLE`).
+            // the figure leaving too (portal_ipc.rs, `SETTLE`).
             std::thread::sleep(Duration::from_millis(300));
             portal_lock::clears(pid, slot, || backend.portal_clear(pid, slot))?;
         }
@@ -738,22 +890,20 @@ pub async fn run_keep(app: AppHandle, run: String) -> Result<usize, String> {
             if run.own || run.kept {
                 return Err("These Skylanders are among your saved ones already.".to_string());
             }
-            for id in played_with(run) {
-                let Some(file) = kept_figure(&folder, id) else {
-                    if is_held(&figure_file(&folder, id)) {
+            let played: &Run = run;
+            for (of, version) in played_with(played).into_iter().flat_map(|of| runs::versions_played(played, of).into_iter().map(move |version| (of, version))) {
+                let Some(file) = kept_version(&folder, of, version) else {
+                    if is_held(&version_file(&folder, of, version)) {
                         return Err("Take the Skylanders off the portal first, then keep them.".to_string());
                     }
                     continue;
                 };
                 crate::duel_loans::turn_away(&file)?;
-                let name = figure_name(id);
+                let (id, name) = version.map_or_else(|| (of, figure_name(of)), |figure| (figure.id, figure.name.clone()));
                 let copy = portal_menu::new_figure(&app, &name)?;
                 copies.push(copy.clone());
                 std::fs::copy(&file, &copy).map_err(|_| "Couldn't copy the figures. Check that the drive has room.".to_string())?;
-                let variant = std::fs::read(&copy)
-                    .ok()
-                    .and_then(|bytes| <[u8; figure_data::SIZE]>::try_from(bytes).ok())
-                    .map_or(0, |figure| figure_data::variant(&figure));
+                let variant = variant_of(&copy).unwrap_or(0);
                 portal_menu::made(&app, &copy, &Character { name, id, variant });
             }
             run.kept = !copies.is_empty();
@@ -778,6 +928,7 @@ fn played_with(run: &Run) -> Vec<u16> {
         let members: Vec<Member> = match &step.did {
             runs::Did::Drew(members) | runs::Did::Chapter { pack: members } => members.clone(),
             runs::Did::Again { member, .. } | runs::Did::Next(member) | runs::Did::Swapped(member) => vec![*member],
+            runs::Did::Joined { member } => member.iter().copied().collect(),
             _ => continue,
         };
         for id in members.iter().filter(|member| on(member.id)).flat_map(Member::figures) {
@@ -794,7 +945,7 @@ pub async fn run_delete(app: AppHandle, run: String) -> Result<(), String> {
     aside(move || {
         let _held = hold(&FILES);
         let folder = run_dir(&dir(&app)?, &run)?;
-        portal_menu::to_recycle_bin(&folder).map_err(|_| "Couldn't move that run to the Recycle Bin.".to_string())
+        portal_menu::to_recycle_bin(&folder).map_err(|_| "Couldn't move that to the Recycle Bin.".to_string())
     })
     .await
 }
@@ -816,7 +967,7 @@ pub async fn run_save_picture(app: AppHandle, request: tauri::ipc::Request<'_>) 
     let png = png.clone();
     aside(move || {
         let folder = app.path().picture_dir().map_err(|e| e.to_string())?.join("Omoio");
-        let name = format!("Omoio run {}.png", now() / 1000);
+        let name = format!("Omoio game mode {}.png", now() / 1000);
         std::fs::create_dir_all(&folder)
             .and_then(|()| std::fs::write(folder.join(&name), png))
             .map_err(|_| "Couldn't save the picture in your Pictures folder.".to_string())?;
@@ -911,8 +1062,13 @@ const TRY_AGAIN: Duration = Duration::from_secs(3 * 60);
 /// While a Skylanders game runs, counts the time of the run that is on in it
 /// and brings someone new when a Surprise with a timer says so. The portal
 /// starts and ends empty, which the run is told without anybody counting as
-/// taken off.
+/// taken off. On the player's own portal nothing of the run is in the game,
+/// so it waits, and a mode picked before the start is forgotten.
 pub fn watch(app: AppHandle, pid: u32) {
+    if own_portal::note_in_this_game().is_some() {
+        *hold(&ASKED) = None;
+        return;
+    }
     let Ok((playing, _)) = playing(&app) else { return };
     let Ok(runs) = dir(&app) else { return };
     let title_id = playing.title_id;
@@ -1002,24 +1158,33 @@ fn bring_someone_new(app: &AppHandle, runs: &Path, title_id: &str, pid: u32) -> 
         }
         let run = read(runs, &run.id)?;
         let whole = |one: &draws::Drawn| one.bottom.is_none();
-        let made = |one: &draws::Drawn| whole(one) && kept_figure(&folder, one.id).is_some();
+        let game = playing(app)?.1;
+        let version = |id: u16| runs::version(&run, id, game);
+        let made = |one: &draws::Drawn| whole(one) && kept_version(&folder, one.id, version(one.id)).is_some();
         // The next one drawn, where it can be made unseen, else one that is
         // made already.
         let mut next = runs::next_for(&run, old.member.seat, whole);
-        if let Some(wanted) = next.filter(|next| kept_figure(&folder, next.id).is_none()) {
-            let character = character(app, backend, pid, wanted.id)?;
-            if !backend.portal_make(pid, &character, &new_file(&folder, wanted.id)?)? {
+        if let Some(wanted) = next.filter(|next| kept_version(&folder, next.id, version(next.id)).is_none()) {
+            let picked = version(wanted.id);
+            let character = picked.map_or_else(|| character(app, backend, pid, wanted.id), |figure| Ok(figure.clone()))?;
+            let file = version_file(&folder, wanted.id, picked);
+            make_room(&folder, &file)?;
+            if !backend.portal_make(pid, &character, &file)? {
                 next = runs::next_for(&run, old.member.seat, made);
             }
         }
         let Some(next) = next else { continue };
         for one in &placed {
             let asked = Instant::now();
-            let names = portal_lock::clears(pid, one.slot, || backend.portal_clear(pid, one.slot));
-            note_portal(app, &format!("took slot {} off for a run", one.slot), asked, &names);
+            let (names, saved) = take_off(backend, pid, one.slot);
+            note_portal(app, &format!("took slot {} off for a run{}", one.slot, if saved { "" } else { ", not saved" }), asked, &names);
+            if !saved {
+                // The menu is away, so it is said where a missing pad is.
+                let _ = app.emit("pad-not-found", format!("Couldn't save {}'s figure. Check the drive it's on.", old.member.name()));
+            }
             names?;
         }
-        match put_figure(app, &folder, next.id, slot) {
+        match put_figure(app, &folder, next.id, version(next.id), slot) {
             Ok((names, _)) => {
                 change(runs, &run.id, |run| {
                     let at = now();
@@ -1032,7 +1197,7 @@ fn bring_someone_new(app: &AppHandle, runs: &Path, title_id: &str, pid: u32) -> 
                 remember(next.id, &[slot], &names);
             }
             Err(why) => {
-                let back = old.member.figures().into_iter().zip(&placed).all(|(id, one)| put_figure(app, &folder, id, one.slot).is_ok());
+                let back = old.member.figures().into_iter().zip(&placed).all(|(id, one)| put_figure(app, &folder, id, version(id), one.slot).is_ok());
                 if !back {
                     hold(&PLACED).retain(|one| one.id != old.member.id);
                     change(runs, &run.id, |run| Ok(runs::emptied(run, now())))?;
@@ -1051,7 +1216,7 @@ mod tests {
 
     #[test]
     fn a_mode_picked_on_a_page_waits_until_the_menu_opens_for_it() {
-        *hold(&ASKED) = Some(Asked { title_id: "BLES01689".into(), mode: None, at: Instant::now(), opened: false });
+        *hold(&ASKED) = Some(Asked { title_id: "BLES01689".into(), mode: None, leave: false, at: Instant::now(), opened: false });
         assert!(!asked_for("BLES01272"), "another game");
         assert!(asked_for("BLES01689"));
         assert!(asked_for("BLES01689"), "still waiting, as the player may be in another program");
@@ -1060,6 +1225,24 @@ mod tests {
         *hold(&ASKED) = None;
     }
     use crate::core::runs::{Falls, Players};
+
+    #[test]
+    fn a_runs_figures_say_whether_it_is_on_in_the_game_played() {
+        let runs = Folder::new("figures-of");
+        for (id, on_in) in [("1000", Some("WIIU-TT")), ("2000", None)] {
+            save(&runs.0, &Run { on_in: on_in.map(str::to_string), ..run(id, Mode::Surprise, None) }).unwrap();
+            std::fs::create_dir_all(runs.0.join(id).join("figures")).unwrap();
+            std::fs::write(runs.0.join(id).join("figures").join("211 300b Aqua Axe.sky"), "x").unwrap();
+        }
+        let on = |title: Option<&str>| {
+            let mut found: Vec<_> = figures_in(&runs.0, title).into_iter().map(|(file, on)| (file.starts_with(runs.0.join("1000")), on)).collect();
+            found.sort_unstable();
+            found
+        };
+        assert_eq!(on(Some("WIIU-TT")), [(false, false), (true, true)]);
+        assert_eq!(on(Some("BLES01689")), [(false, false), (true, false)]);
+        assert_eq!(on(None), [(false, false), (true, false)]);
+    }
 
     /// A folder of its own for one test, gone when the test is.
     struct Folder(PathBuf);
@@ -1103,6 +1286,7 @@ mod tests {
             seconds: 0,
             kept: false,
             steps: Vec::new(),
+            versions: Vec::new(),
         };
         let game = PlayedIn { title_id: "BLES01689".to_string(), title: "Skylanders Giants".to_string(), game: Game::Giants };
         runs::start(run, game, 0).unwrap()
@@ -1193,6 +1377,36 @@ mod tests {
         assert_eq!(on, [Some("BLES01689".to_string()), None]);
     }
 
+    #[test]
+    fn a_mode_is_left_from_the_games_page_and_gone_back_to() {
+        let folder = Folder::new("page");
+        for id in ["1000", "2000", "3000"] {
+            save(&folder.0, &run(id, Mode::LastStanding, None)).unwrap();
+            // The files' times tell which was left last.
+            std::thread::sleep(Duration::from_millis(30));
+            switch(&folder.0, "BLES01689", false).unwrap();
+        }
+        let now = |title_id: &str| {
+            let (on, paused) = on_or_paused(&folder.0, title_id);
+            (on.map(|run| run.id), paused.map(|run| run.id))
+        };
+        let id = |id: &str| Some(id.to_string());
+        assert_eq!(now("BLES01689"), (None, id("3000")));
+        assert_eq!(now("BLES01272"), (None, None), "left in another game");
+        let before = all(&folder.0)[0].steps.clone();
+        switch(&folder.0, "BLES01689", true).unwrap();
+        assert_eq!(now("BLES01689"), (id("3000"), None));
+        assert_eq!(all(&folder.0)[0].steps, before, "nothing in it is lost or changed");
+        // One that has ended starts nothing and is nothing to go back to, and
+        // the one before it isn't offered in its place.
+        change(&folder.0, "3000", |run| Ok(runs::act(run, Action::End(runs::How::Stopped), 0)?)).unwrap();
+        assert_eq!(now("BLES01689"), (None, None));
+        switch(&folder.0, "BLES01689", false).unwrap();
+        switch(&folder.0, "BLES01689", true).unwrap();
+        assert_eq!(now("BLES01689"), (None, None));
+        assert!(all(&folder.0).iter().all(|run| run.on_in.is_none()));
+    }
+
     /// As Dolphin has it on the portal, which must not read as a figure nobody
     /// played with.
     #[cfg(windows)]
@@ -1233,6 +1447,44 @@ mod tests {
         let made = new_file(&folder.0, 9).unwrap();
         assert!(!made.exists());
         assert_eq!(portal_menu::copies_in(&folder.0.join("Backups").join("9 Eruptor.sky")).len(), 1);
+    }
+
+    fn figure_of(id: u16, variant: u16) -> Vec<u8> {
+        let mut bytes = figure(id);
+        bytes[0x1C..0x1E].copy_from_slice(&variant.to_le_bytes());
+        let number = figure_data::crc16(&bytes[..0x1E]).to_le_bytes();
+        bytes[0x1E..0x20].copy_from_slice(&number);
+        bytes
+    }
+
+    #[test]
+    fn a_picked_series_has_a_figure_of_its_own_and_the_plain_one_keeps_its_file() {
+        let folder = Folder::new("series");
+        let character = |name: &str, id, variant| Character { name: name.to_string(), id, variant };
+        let series_2 = character("Series 2 Spyro", 16, 0x1801);
+        let version = |of, picked: &[Character], game| picked_version(&folder.0, of, picked, game);
+        assert_eq!(version(16, &[], Game::Giants), None, "nothing picked");
+        assert_eq!(version(16, &[character("Spyro", 16, 0)], Game::Giants), Some(None));
+        assert_eq!(version(16, &[series_2.clone()], Game::Giants), Some(Some(series_2.clone())));
+        assert_eq!(version(16, &[series_2.clone()], Game::Spyro), None, "a game that doesn't read it");
+        assert_eq!(version(9, &[series_2.clone()], Game::Giants), None, "another Skylander");
+        // A rerelease with an id of its own is a version of the same one.
+        let legendary = character("Legendary Bash", 404, 0);
+        assert_eq!(version(4, &[legendary.clone()], Game::Giants), Some(Some(legendary)));
+        // Each half of a swapper is picked by itself.
+        let halves = [character("Fire Kraken (Top)", 2005, 0x2000), character("Jade Fire Kraken (Bottom)", 1005, 0x2402)];
+        assert_eq!(version(2005, &halves, Game::SwapForce), Some(None));
+        assert_eq!(version(1005, &halves, Game::SwapForce), Some(Some(halves[1].clone())));
+
+        assert_eq!(version_file(&folder.0, 16, None), figure_file(&folder.0, 16));
+        assert_eq!(version_file(&folder.0, 16, Some(&series_2)).file_name().unwrap(), "16 1801 Series 2 Spyro.sky");
+        // A Sensei the run has already goes on as that figure, not a new one.
+        let sensei = character("King Pen", 601, 0x5000);
+        assert_eq!(version(601, &[sensei.clone()], Game::Imaginators), Some(Some(sensei.clone())));
+        let file = figure_file(&folder.0, 601);
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, figure_of(601, 0x5000)).unwrap();
+        assert_eq!(version(601, &[sensei], Game::Imaginators), Some(None));
     }
 
     #[test]
@@ -1281,6 +1533,18 @@ mod tests {
             runs::act(&mut run, Action::On { id, seat: 0 }, 0).unwrap();
         }
         assert_eq!(played_with(&run), [other, 2004, 1015]);
+    }
+
+    #[test]
+    fn senseis_are_drawn_only_where_the_game_takes_made_ones() {
+        assert_eq!(pool_with(Game::Imaginators, Check::Passed), Game::Imaginators);
+        for check in [Check::Off, Check::Missing, Check::Never] {
+            assert_eq!(pool_with(Game::Imaginators, check), Game::SuperChargers);
+        }
+        assert_eq!(pool_with(Game::Giants, Check::None), Game::Giants);
+        // Everyone drawn on the PS3 is one the menu can make there.
+        let every = crate::core::roster::pool(pool_with(Game::Imaginators, Check::Never));
+        assert!(every.iter().all(|one| crate::core::imaginators::sensei(one.id).is_none()));
     }
 
     #[test]

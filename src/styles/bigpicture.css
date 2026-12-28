@@ -2,7 +2,7 @@
    with a pad. Everything is sized in em from the root below, which grows
    with the screen, so a TV and a monitor show the same layout. */
 
-body.bp-on .titlebar,
+body.bp-on .top,
 body.bp-on .shell {
   display: none;
 }
@@ -611,6 +611,11 @@ body.bp-on .bp {
 .bp-page-note {
   color: var(--ink);
 }
+.bp-page-mode {
+  max-width: 34em;
+  margin-top: 0.9em;
+  line-height: 1.5;
+}
 .bp-page-quiet {
   font-weight: 600;
 }
@@ -843,6 +848,10 @@ body.bp-on .bp {
   box-shadow: 0 2em 5em -1.5em rgb(var(--shadow) / 0.9);
   animation: bp-pop 220ms var(--ease-out) both;
 }
+/* Room for three answers in a longer language. */
+.bp-dialog-card:has([data-key="question:third"]) {
+  width: min(36em, 86vw);
+}
 .bp-dialog-title {
   font-size: 1.45em;
   font-weight: 750;
@@ -854,8 +863,12 @@ body.bp-on .bp {
   color: var(--mute);
   line-height: 1.5;
 }
+.bp-dialog-text > p + p {
+  margin-top: 0.5em;
+}
 .bp-dialog-actions {
   display: flex;
+  flex-wrap: wrap;
   gap: 0.9em;
   margin-top: 1.8em;
 }
@@ -916,6 +929,8 @@ body.bp-on .bp {
   letter-spacing: -0.02em;
 }
 .bp-starting-note {
+  max-width: 44em;
+  line-height: 1.5;
   color: var(--mute);
 }
 .bp-starting .bp-chord {

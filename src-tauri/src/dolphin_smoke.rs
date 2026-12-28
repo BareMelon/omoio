@@ -48,7 +48,7 @@ pub async fn check(app: &tauri::AppHandle) -> Result<(), String> {
         crate::session::kill(pid);
         return Err("Dolphin's running-instance detection failed".into());
     }
-    let closed = backends::close(&dolphin::WII, pid);
+    let closed = backends::close(&dolphin::WII, pid, Duration::MAX);
     if !closed {
         crate::session::kill(pid);
         return Err("Dolphin's native graceful-close check failed".into());

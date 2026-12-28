@@ -34,9 +34,10 @@ use tauri::{AppHandle, Emitter, Manager};
 const FOLDER: &str = "visitors";
 
 /// No more of a friend's figures than this at a time, which is every slot of
-/// the largest portal, and no more often than this.
+/// the largest portal, and no more often than this. Two put on one after the
+/// other by hand are further apart, and each takes the game a moment.
 const MOST: usize = 16;
-const APART: Duration = Duration::from_secs(1);
+const APART: Duration = Duration::from_millis(250);
 
 /// A friend is owed no more than this at once. The rest is asked for the next
 /// time.
@@ -144,12 +145,14 @@ pub(super) struct Visitors<P> {
     /// Counts up over every figure.
     versions: u32,
     last_put: Option<Instant>,
-    told: Vec<Slot>,
+    /// What the friend knows is on the portal. `None` before anything was said
+    /// on this connection, since they may still have what was said on the last.
+    told: Option<Vec<Slot>>,
 }
 
 impl<P: Portal> Visitors<P> {
     pub fn new(portal: P, folder: PathBuf, friend: String, say: Box<dyn Fn(&FromHost) + Send>) -> Visitors<P> {
-        Visitors { portal, folder, friend, say, all: Vec::new(), versions: 0, last_put: None, told: Vec::new() }
+        Visitors { portal, folder, friend, say, all: Vec::new(), versions: 0, last_put: None, told: None }
     }
 
     pub fn put(&mut self, ask: u32, trip: Bytes16, figure: Bytes1024, now: Instant) {
@@ -298,7 +301,7 @@ impl<P: Portal> Visitors<P> {
                 (self.say)(&one.version());
             }
         }
-        self.told.clear();
+        self.told = None;
         self.tell_portal();
     }
 
@@ -398,9 +401,9 @@ impl<P: Portal> Visitors<P> {
 
     fn tell_portal(&mut self) {
         let slots = self.portal.all();
-        if slots != self.told {
+        if self.told.as_ref() != Some(&slots) {
             (self.say)(&FromHost::Portal { slots: slots.clone() });
-            self.told = slots;
+            self.told = Some(slots);
         }
     }
 }

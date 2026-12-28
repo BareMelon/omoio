@@ -37,6 +37,19 @@ SDL controller profiles, compatibility entries and bundled patches/graphics
 mods are integrated. For Skylanders, use **Tools > Emulated USB Devices >
 Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only.
 
+## Omoio 0.6.0
+
+- In **Settings → Emulators**, bring over games, saves, trophies and figures
+  from an existing emulator. Close that emulator first. Omoio checks common
+  XDG and Flatpak data folders and also lets you select a folder.
+  Review the items before copying. The original files stay in place.
+- Choose one of six languages in **Settings → General**. Game settings now
+  include custom Cemu packs and frame rates where supported, plus CPU speed
+  and texture options for Dolphin. Starting a game over backs up saves first.
+- This port uses the official native Cemu. The experimental Windows build
+  and automatic USB driver installation are unavailable here. Set up physical
+  devices through the emulator and the operating system.
+
 ## Omoio 0.5.0
 
 - Import supported, decrypted 3DS dumps for [Azahar 2127.1.1](https://github.com/azahar-emu/azahar/releases/tag/2127.1.1).
@@ -62,8 +75,8 @@ Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only
 - Games open in separate emulator windows on Linux. Use the emulator's own
   fullscreen shortcut. Omoio's start-in-fullscreen option and games launched
   from Big Picture request fullscreen when starting the emulator.
-- Stop asks Dolphin or Azahar to close its window so it can flush saves.
-  Other emulators and unresponsive processes are stopped as a process group.
+- Stop asks the emulator to close its window so it can flush saves.
+  Unresponsive processes are stopped as a process group.
   Omoio reaps child processes,
   detects normal exits, and keeps session logs.
 - Big Picture works as a controller-driven library while Omoio is focused.

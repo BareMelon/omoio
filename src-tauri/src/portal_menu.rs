@@ -26,8 +26,8 @@ use crate::session::Session;
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
-use std::time::Duration;
+use std::sync::{Mutex, PoisonError};
+use std::time::{Duration, Instant};
 use tauri::{AppHandle, Emitter, Manager, WebviewUrl, WebviewWindow, WebviewWindowBuilder};
 #[cfg(windows)]
 use windows::Win32::UI::Input::KeyboardAndMouse::{
@@ -118,14 +118,16 @@ const SECOND_MENU_KEY: VIRTUAL_KEY = VK_TAB;
 /// the note. The note isn't relied on alone, since another program asking
 /// can take it (`GetAsyncKeyState`, Microsoft's documentation, Remarks). Once
 /// the key has been seen down, nothing counts again until it has been seen
-/// up, so holding it never opens and closes the menu over and over.
+/// up, so holding it never opens and closes the menu over and over. F11 is
+/// read the same way (`session::watch`), every 400 ms, where most taps are
+/// only in the note.
 fn key_went_down(was: bool, down: bool, tapped: bool) -> bool {
     !was && (down || tapped)
 }
 
 /// Reads `key`, remembering in `was` whether it was down.
 #[cfg(windows)]
-fn menu_key_pressed(key: VIRTUAL_KEY, was: &mut bool) -> bool {
+pub(crate) fn menu_key_pressed(key: VIRTUAL_KEY, was: &mut bool) -> bool {
     let state = unsafe { GetAsyncKeyState(i32::from(key.0)) } as u16;
     let down = state & 0x8000 != 0;
     let pressed = key_went_down(*was, down, state & 0x0001 != 0);
@@ -226,6 +228,8 @@ pub struct Figure {
     /// figure Omoio knows.
     pub id: Option<u16>,
     pub variant: Option<u16>,
+    /// The game it was made for (`figures::own_game`), `None` as with `id`.
+    pub game: Option<figures::Game>,
     /// A file the user brought. Listed in every game, but for a Creation
     /// Crystal, whether or not the game reads it.
     pub brought: bool,
@@ -247,28 +251,60 @@ pub struct Figure {
     pub casing: Option<Casing>,
     /// The villain a trap holds, read from the data the game wrote to it.
     pub holds: Option<Trapped>,
+    /// A trap known to hold no villain. `false` for one that can't be read
+    /// now, which may hold one.
+    pub empty: bool,
     /// Starred by the player.
     pub favourite: bool,
     /// On the running game's portal at some time since the game started.
     pub been_on: bool,
 }
 
-/// The villain in a trap file. Only a trap is opened, and only read.
-fn held(path: &Path, id: Option<u16>) -> Option<Trapped> {
+/// The villain in a trap file, and whether the trap is known to be empty.
+/// Only a trap is opened, and only read. One that is on Dolphin's portal is
+/// read as it was when it went on (`as_it_was`), so a villain caught since
+/// shows once the trap is off, and until then it doesn't count as empty.
+fn held(path: &Path, id: Option<u16>) -> (Option<Trapped>, bool) {
     if !id.is_some_and(figure_data::is_trap) {
-        return None;
+        return (None, false);
     }
-    let bytes = std::fs::read(path).ok()?;
-    figure_data::trapped(&<[u8; figure_data::SIZE]>::try_from(bytes.as_slice()).ok()?)
+    let read = std::fs::read(path).map_err(|e| format!("couldn't be read: {e}"));
+    let figure = read.and_then(|bytes| {
+        <[u8; figure_data::SIZE]>::try_from(bytes.as_slice()).map_err(|_| format!("is {} bytes, not a figure's size", bytes.len()))
+    });
+    let empty = figure.as_ref().is_ok_and(figure_data::is_empty_trap);
+    let (said, figure) = match figure {
+        Ok(figure) => (figure_data::trap_in_log(&figure), Some(figure)),
+        Err(why) => match as_it_was(path) {
+            Some(copy) => (format!("{why}. Its newest copy: {}", figure_data::trap_in_log(&copy)), Some(copy)),
+            None => (why, None),
+        },
+    };
+    say_once(path, id, said);
+    (figure.and_then(|figure| figure_data::trapped(&figure)), empty)
+}
+
+/// Writes in Omoio's log what a trap's file said, once until it says
+/// something else: the menu reads every trap twice each time it opens. A
+/// player's villain wasn't listed though the game had it in the trap
+/// (Discord, 25 December 2026), and nothing told whether it was in the file.
+fn say_once(path: &Path, id: Option<u16>, said: String) {
+    static SAID: Mutex<BTreeMap<PathBuf, String>> = Mutex::new(BTreeMap::new());
+    let mut last = SAID.lock().unwrap_or_else(PoisonError::into_inner);
+    if last.get(path) != Some(&said) {
+        crate::omoio_log::line(&format!("Trap {}: {said}", id.unwrap_or_default()));
+        last.insert(path.to_path_buf(), said);
+    }
 }
 
 /// The id and variant of the figure in a file the user brought. A file that
-/// isn't a figure's size isn't opened.
+/// isn't a figure's size isn't opened, and one Dolphin has on the portal is
+/// told by its newest copy (`as_it_was`).
 fn brought(path: &Path) -> Option<[u16; 2]> {
     if path.metadata().ok()?.len() != figure_data::SIZE as u64 {
         return None;
     }
-    figure_in(&std::fs::read(path).ok()?)
+    figure_in(&as_it_was(path)?)
 }
 
 /// A figure's id and variant, read from its first two blocks, which no game
@@ -297,10 +333,21 @@ pub(crate) fn made_list(app: &AppHandle) -> Numbers {
     made_file(app).ok().and_then(|file| read_list(&file).ok()).unwrap_or_default()
 }
 
+/// Which character Omoio had `figure` made as, by the list of them. `None`
+/// when the file itself says it is another: the player has put a figure of
+/// their own there under the name. One that can't be read, as while Dolphin
+/// has it on the portal, is what the list says. So is one Omoio made with a
+/// wrong variant, put back from a copy taken before `correct`.
+pub(crate) fn made_as(made: &Numbers, figure: &Path) -> Option<[u16; 2]> {
+    let noted = *made.get(figure.file_name()?.to_string_lossy().as_ref())?;
+    let own = std::fs::read(figure).ok().and_then(|bytes| figure_in(&bytes));
+    own.is_none_or(|[id, variant]| noted == [id, variant] || noted == [id, figures::right_variant(id, variant).unwrap_or(variant)])
+        .then_some(noted)
+}
+
 /// Which character a saved figure is, as `list` tells it.
 pub(crate) fn character_of(app: &AppHandle, figure: &Path) -> Option<[u16; 2]> {
-    let file = figure.file_name()?.to_string_lossy();
-    made_list(app).get(file.as_ref()).copied().or_else(|| brought(figure))
+    made_as(&made_list(app), figure).or_else(|| brought(figure))
 }
 
 /// A saved figure as a log names it: by its number, since its file's name
@@ -312,6 +359,7 @@ pub(crate) fn in_log(character: Option<[u16; 2]>) -> String {
 /// Remembers which character a new figure is, so the menu files it under
 /// its element and uses it again rather than making another.
 pub fn made(app: &AppHandle, figure: &Path, character: &Character) {
+    made_new(figure);
     let (Ok(file), Some(name)) = (made_file(app), figure.file_name()) else {
         return;
     };
@@ -322,6 +370,15 @@ pub fn made(app: &AppHandle, figure: &Path, character: &Character) {
     if let Err(why) = kept {
         crate::omoio_log::line(&format!("Couldn't note which character {} is: {why}", name.to_string_lossy()));
     }
+}
+
+/// Figures made since Omoio started that no copy has been taken of yet. A
+/// deleted figure's copies stay under its name, and a new one often gets that
+/// name, so until it has a copy of its own the copies there aren't its.
+static NO_COPY_YET: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn made_new(figure: &Path) {
+    NO_COPY_YET.lock().unwrap_or_else(PoisonError::into_inner).insert(figure.to_path_buf());
 }
 
 /// Where a figure's file is copied before its variant is put right, inside
@@ -402,11 +459,13 @@ pub(crate) fn correct_file(figure: &Path, id: u16, variant: u16, right: u16) -> 
 /// knows, and what a trap holds.
 fn described(path: &Path, character: Option<[u16; 2]>) -> Figure {
     let id = character.map(|[id, _]| id);
+    let (holds, empty) = held(path, id);
     Figure {
         name: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
         path: path.to_string_lossy().into_owned(),
         id,
         variant: character.map(|[_, variant]| variant),
+        game: character.map(|[id, variant]| figures::own_game(id, variant)),
         brought: false,
         plain: character.is_some_and(|[id, variant]| figures::is_plain(id, variant)),
         element: id.and_then(figures::element),
@@ -418,7 +477,8 @@ fn described(path: &Path, character: Option<[u16; 2]>) -> Figure {
         partner: id.and_then(vehicles::partner),
         battle_class: id.and_then(imaginators::battle_class),
         casing: character.and_then(|[id, variant]| imaginators::crystal(id, variant)).map(|crystal| crystal.casing),
-        holds: held(path, id),
+        holds,
+        empty,
         favourite: false,
         been_on: false,
     }
@@ -439,12 +499,9 @@ pub fn list(app: &AppHandle) -> Vec<Figure> {
                 .flatten()
                 .map(|entry| entry.path())
                 .filter(|path| path.is_file() && is_figure(path))
-                .map(|path| {
-                    let file = path.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-                    match made.get(&file) {
-                        Some(&character) => described(&path, Some(character)),
-                        None => Figure { brought: true, ..described(&path, brought(&path)) },
-                    }
+                .map(|path| match made_as(&made, &path) {
+                    Some(character) => described(&path, Some(character)),
+                    None => Figure { brought: true, ..described(&path, brought(&path)) },
                 })
                 .collect()
         })
@@ -543,6 +600,12 @@ pub struct HeldIn {
     /// The villain's variant form, such as Outlaw Brawl and Chain.
     pub variant_form: bool,
     pub evolved: bool,
+    /// A trap of the game mode that is on, not one of the player's saved ones.
+    pub of_run: bool,
+    /// The game has since written the same villain to another saved trap. It
+    /// can move one between traps, and the trap left behind says it still
+    /// holds the villain until it is on the portal again.
+    pub older: bool,
 }
 
 /// Which villains Omoio has seen in a trap. Kept, so a villain stays caught
@@ -552,10 +615,18 @@ fn caught_file(app: &AppHandle) -> Result<PathBuf, String> {
 }
 
 /// Every Trap Team villain: which ones the user has caught and which saved
-/// trap holds each now. One in several traps is there once for each.
+/// trap holds each now. One in several traps is there once for each. A game
+/// mode has traps of its own, kept with it (runs.rs): a villain caught in one
+/// counts, and its trap shows while that mode is on (a player's Gulper was
+/// missing, Discord, 25 December 2026).
 pub fn villains(app: &AppHandle) -> Vec<VillainState> {
-    let traps: Vec<Figure> = list(app).into_iter().filter(|figure| figure.holds.is_some()).collect();
-    let mut caught: BTreeSet<u16> = traps.iter().filter_map(|trap| trap.holds.map(|holds| holds.villain)).collect();
+    let mut traps: Vec<Trap> = list(app).into_iter().map(|figure| Trap { figure, of_run: false }).collect();
+    let mut caught = held_in(&traps);
+    let (on, off): (Vec<_>, Vec<_>) = crate::runs::figures_of_runs(app).into_iter().partition(|(_, on)| *on);
+    let of_runs = |files: Vec<(PathBuf, bool)>| files.iter().map(|(file, _)| trap_of_run(file)).collect::<Vec<Trap>>();
+    traps.extend(of_runs(on));
+    caught.append(&mut held_in(&traps));
+    caught.append(&mut held_in(&of_runs(off)));
     if let Ok(file) = caught_file(app) {
         let _ = change_list(&file, |known: &mut BTreeSet<u16>| {
             let before = known.len();
@@ -567,12 +638,46 @@ pub fn villains(app: &AppHandle) -> Vec<VillainState> {
     VILLAINS.iter().flat_map(|&villain| states(villain, caught.contains(&villain.id), &traps)).collect()
 }
 
+struct Trap {
+    figure: Figure,
+    of_run: bool,
+}
+
+/// A game mode's figure, called as the emulator calls it: its file's name
+/// begins with its id and variant (`runs::run_put_other`).
+fn trap_of_run(file: &Path) -> Trap {
+    let mut figure = described(file, brought(file).or_else(|| numbered(file)));
+    if let Some(name) = figure.name.splitn(3, ' ').nth(2) {
+        figure.name = name.to_string();
+    }
+    Trap { figure, of_run: true }
+}
+
+/// The id and variant in the name of such a file, for one that can't be read
+/// now. `None` for a Skylander's, which has none.
+fn numbered(file: &Path) -> Option<[u16; 2]> {
+    let mut words = file.file_name()?.to_str()?.splitn(3, ' ');
+    let (id, variant) = (words.next()?, words.next()?);
+    words.next().filter(|_| variant.len() == 4)?;
+    Some([id.parse().ok()?, u16::from_str_radix(variant, 16).ok()?])
+}
+
+/// The traps of the game mode that is on, for the menu to pick an empty one.
+pub fn run_traps(app: &AppHandle) -> Vec<Figure> {
+    let files = crate::runs::figures_of_runs(app).into_iter().filter(|(_, on)| *on);
+    files.map(|(file, _)| trap_of_run(&file).figure).filter(|figure| figure.id.is_some_and(figure_data::is_trap)).collect()
+}
+
+fn held_in(traps: &[Trap]) -> BTreeSet<u16> {
+    traps.iter().filter_map(|trap| trap.figure.holds.map(|holds| holds.villain)).collect()
+}
+
 /// A villain in each trap that holds it, its variant form under its own
 /// name, or once in no trap.
-fn states(villain: Villain, caught: bool, traps: &[Figure]) -> Vec<VillainState> {
+fn states(villain: Villain, caught: bool, traps: &[Trap]) -> Vec<VillainState> {
     let mut found: Vec<VillainState> = traps
         .iter()
-        .filter_map(|trap| {
+        .filter_map(|Trap { figure: trap, of_run }| {
             let holds = trap.holds.filter(|holds| holds.villain == villain.id)?;
             let name = holds.variant.then(|| variant_name(villain.id)).flatten().unwrap_or(villain.name);
             let held = HeldIn {
@@ -583,14 +688,33 @@ fn states(villain: Villain, caught: bool, traps: &[Figure]) -> Vec<VillainState>
                 element: trap.element,
                 variant_form: holds.variant,
                 evolved: holds.evolved,
+                of_run: *of_run,
+                older: false,
             };
             Some(VillainState { villain: Villain { name, ..villain }, caught, trap: Some(held) })
         })
         .collect();
+    mark_older(&mut found, |path| std::fs::metadata(path).and_then(|file| file.modified()).ok());
     if found.is_empty() {
         found.push(VillainState { villain, caught, trap: None });
     }
     found
+}
+
+/// Marks every saved trap but the one `written` last, among those with the
+/// villain in the same form, and puts that one first. A trap whose time isn't
+/// known is never marked.
+fn mark_older(found: &mut [VillainState], written: impl Fn(&str) -> Option<std::time::SystemTime>) {
+    let times: Vec<_> = found
+        .iter()
+        .filter_map(|state| state.trap.as_ref().filter(|trap| !trap.of_run))
+        .filter_map(|trap| Some((trap.variant_form, written(&trap.path)?)))
+        .collect();
+    for trap in found.iter_mut().filter_map(|state| state.trap.as_mut()).filter(|trap| !trap.of_run) {
+        let own = written(&trap.path);
+        trap.older = own.is_some_and(|own| times.iter().any(|&(form, time)| form == trap.variant_form && time > own));
+    }
+    found.sort_by_key(|state| state.trap.as_ref().is_some_and(|trap| trap.older));
 }
 
 /// `figure` as a path, when it is a figure file in the figures folder.
@@ -612,12 +736,40 @@ pub(crate) fn saved<'a>(app: &AppHandle, figure: &'a str) -> Result<&'a Path, St
 pub fn delete(app: &AppHandle, figure: &str) -> Result<(), String> {
     let path = saved(app, figure)?;
     crate::coop::away::is_here(app, path)?;
-    to_recycle_bin(path)?;
+    delete_in(path, &backups(app)?, ("figure", "the portal"), to_recycle_bin)?;
     let Some(name) = path.file_name().map(|name| name.to_string_lossy().into_owned()) else {
         return Ok(());
     };
     crate::figure_notes::gone(&data_dir(app)?, &name);
     Ok(())
+}
+
+/// Has `bin` throw a figure out, once no emulator holds it and the newest of
+/// its `backups` is the figure as it is now: a drive can have its Recycle Bin
+/// switched off, where Windows deletes for good and says all went well, and
+/// the copy taken as the figure went on knows nothing of what it did since.
+/// `noun` is what the game calls the figure, and `on` where it goes on.
+pub(crate) fn delete_in(
+    figure: &Path,
+    backups: &Path,
+    (noun, on): (&str, &str),
+    bin: impl FnOnce(&Path) -> Result<(), String>,
+) -> Result<(), String> {
+    if !crate::figure_notes::is_free(figure).map_err(|_| format!("Couldn't open that {noun}'s file, so it wasn't deleted."))? {
+        return Err(format!("Take it off {on} first, then delete it."));
+    }
+    if !copy_kept(figure, backups) {
+        return Err(format!("Couldn't keep a copy of that {noun}, so it wasn't deleted. Check that the drive has room."));
+    }
+    bin(figure)
+}
+
+/// Keeps a copy of `figure` among `backups`, and says whether the newest
+/// one there is now the figure as it is.
+pub(crate) fn copy_kept(figure: &Path, backups: &Path) -> bool {
+    let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |since| since.as_secs());
+    let newest = || copies_in(&backups.join(figure.file_name()?)).pop().and_then(|copy| std::fs::read(copy).ok());
+    back_up_into(figure, backups, now).is_ok() && newest().is_some_and(|held| std::fs::read(figure).is_ok_and(|bytes| bytes == held))
 }
 
 /// Moves a file to the Recycle Bin as Explorer's Delete does, without
@@ -650,41 +802,87 @@ pub(crate) fn to_recycle_bin(path: &Path) -> Result<(), String> {
     trash::delete(path).map_err(|e| format!("Couldn't move that figure to the Trash: {e}"))
 }
 
-/// Copies figure files the user picked into the figures folder, and a
-/// Disney Infinity figure or a LEGO Dimensions tag into its toy's own folder
-/// inside it, told by its size (`toy_menu::toy_of_file`), so the Skylanders
-/// menu never lists it. A file of the same name already where it goes is
-/// kept. A figure Omoio lent for a duel is turned away, and nothing is added
-/// then. Returns how many were added.
+/// Copies figure files the user picked into the figures folder (`add_one`).
+/// One added before and played since isn't copied in again as it was. A figure Omoio lent for a duel is turned away, and nothing is added then.
+/// Returns how many were added.
 pub fn add(app: &AppHandle, paths: &[String]) -> Result<usize, String> {
     paths.iter().try_for_each(|path| crate::duel_loans::turn_away(Path::new(path)))?;
-    let dir = folder(app)?;
-    std::fs::create_dir_all(&dir).map_err(|_| "Couldn't make the figures folder.".to_string())?;
-    let mut added = 0;
-    for path in paths {
-        let from = Path::new(path);
-        let Some(name) = from.file_name() else {
-            continue;
-        };
-        if !is_figure(from) {
-            continue;
-        }
-        let into = match crate::toy_menu::toy_of_file(from) {
-            Some(toy) => {
-                let toys = crate::toy_menu::folder(app, toy)?;
-                std::fs::create_dir_all(&toys).map_err(|_| "Couldn't make the figures folder.".to_string())?;
-                toys
-            }
-            None => dir.clone(),
-        };
-        let to = into.join(name);
-        if to.exists() {
-            continue;
-        }
-        std::fs::copy(from, &to).map_err(|_| "Couldn't copy that figure file.".to_string())?;
-        added += 1;
+    let data = data_dir(app)?;
+    let figures = paths.iter().map(Path::new).filter(|path| is_figure(path));
+    figures.map(|figure| add_one(&data, figure, false).map(usize::from)).sum()
+}
+
+/// Copies one figure file into the figures folder in `data`, Omoio's own
+/// folder, and a Disney Infinity figure or a LEGO Dimensions tag into its
+/// toy's own folder inside it, told by its size (`toy_menu::toy_of_file`), so
+/// the Skylanders menu never lists it. There it is called as
+/// `toy_menu::name_in` says. The same figure at another level can have the
+/// name already, so with `other_levels` one with other bytes gets a free name
+/// beside it, and without it only another figure does. `false` when it is there
+/// already.
+pub(crate) fn add_one(data: &Path, figure: &Path, other_levels: bool) -> Result<bool, String> {
+    let toy = crate::toy_menu::toy_of_file(figure).and_then(|toy| Some((toy, toy.folder()?)));
+    let figures = data.join("figures");
+    let into = toy.map_or_else(|| figures.clone(), |(_, folder)| figures.join(folder));
+    std::fs::create_dir_all(&into).map_err(|_| "Couldn't make the figures folder.".to_string())?;
+    let held = std::fs::read(figure).map_err(|_| "Couldn't copy that figure file.".to_string())?;
+    let part = |part: Option<&OsStr>| part.unwrap_or_default().to_string_lossy().into_owned();
+    let first = if toy.is_some() { crate::toy_menu::name_in(&into, figure) } else { part(figure.file_name()) };
+    let first = Path::new(&first);
+    // Called something else there, a name that is taken is this figure's own,
+    // which a game may have written to since.
+    if !part(first.extension()).eq_ignore_ascii_case(&part(figure.extension())) && into.join(first).exists() {
+        return Ok(false);
     }
-    Ok(added)
+    let (name, ending) = (part(first.file_stem()), part(first.extension()));
+    let names = (1..).map(|n| if n == 1 { format!("{name}.{ending}") } else { format!("{name} {n}.{ending}") });
+    for name in names {
+        let to = into.join(&name);
+        if !to.exists() {
+            replace(&to, &held).map_err(|_| "Couldn't copy that figure file.".to_string())?;
+            // What was noted of a file of this name that is gone isn't this one's.
+            match toy {
+                Some((toy, _)) => crate::toy_menu::forget_in(data, toy, &to),
+                None => {
+                    let _ = change_list(&made_in(data), |made: &mut Numbers| made.remove(&name).is_some());
+                }
+            }
+            return Ok(true);
+        }
+        let is_it = |there: Vec<u8>| there == held || (!other_levels && is_same_figure(&there, &held));
+        if std::fs::read(&to).is_ok_and(is_it) {
+            return Ok(false);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether two files are the one figure, at whatever level. A toy of another
+/// game is known by its serial number, as `toy_menu::name_in` knows it.
+fn is_same_figure(one: &[u8], other: &[u8]) -> bool {
+    let skylander = |bytes| <&[u8; figure_data::SIZE]>::try_from(bytes);
+    match (skylander(one), skylander(other)) {
+        (Ok(one), Ok(other)) => figure_data::is_version_of(one, other),
+        _ => one.len() == other.len() && serial(one) == serial(other),
+    }
+}
+
+/// The files in a folder that are a whole figure by name and size, and with
+/// `deeper` those in the folders in it.
+pub(crate) fn figure_files(folder: &Path, deeper: bool) -> Vec<PathBuf> {
+    /// `SKY_FIGURE_SIZE`, Core/IOS/USB/Emulated/Skylanders/SkylanderFigure.h
+    /// lines 56 to 58, Dolphin 2609a.
+    const SKYLANDER: u64 = 1024;
+    let entries = |folder: &Path| std::fs::read_dir(folder).into_iter().flatten().flatten().map(|entry| entry.path()).collect::<Vec<_>>();
+    let mut found = entries(folder);
+    if deeper {
+        let inside: Vec<PathBuf> = found.iter().filter(|path| path.is_dir()).flat_map(|path| entries(path)).collect();
+        found.extend(inside);
+    }
+    let whole = |path: &Path| path.metadata().is_ok_and(|file| file.is_file() && file.len() == SKYLANDER);
+    found.retain(|path| is_figure(path) && (whole(path) || crate::toy_menu::toy_of_file(path).is_some()));
+    found.sort();
+    found
 }
 
 /// How many copies of one figure are kept, the newest. A copy is 1 KB. A
@@ -730,7 +928,9 @@ pub(crate) fn back_up_into(figure: &Path, backups: &Path, taken: u64) -> std::io
         return Ok(None);
     };
     let bytes = std::fs::read(figure)?;
-    keep_copy(name, extension, &bytes, backups, taken)
+    let copy = keep_copy(name, extension, &bytes, backups, taken)?;
+    NO_COPY_YET.lock().unwrap_or_else(PoisonError::into_inner).remove(figure);
+    Ok(copy)
 }
 
 /// The second half of `back_up_into`, for bytes already read.
@@ -761,7 +961,7 @@ pub(crate) fn keep_copy(name: &OsStr, extension: &OsStr, bytes: &[u8], backups: 
 
 /// What tells a figure from every other: the first 16 bytes of its file,
 /// which carry the serial number in all three toys and which no game writes.
-fn serial(figure: &[u8]) -> &[u8] {
+pub(crate) fn serial(figure: &[u8]) -> &[u8] {
     &figure[..figure.len().min(16)]
 }
 
@@ -868,9 +1068,13 @@ fn second_of(copy: &Path) -> Option<u64> {
 
 /// A saved figure's bytes, for showing what it has done. Dolphin keeps the
 /// file of one on the portal to itself, so that one is read from its newest
-/// copy, taken as it went on (`back_up`).
+/// copy, taken as it went on (`back_up`). `None` for one made there, which has
+/// none yet.
 pub(crate) fn as_it_was(figure: &Path) -> Option<[u8; figure_data::SIZE]> {
     let bytes = std::fs::read(figure).ok().or_else(|| {
+        if NO_COPY_YET.lock().unwrap_or_else(PoisonError::into_inner).contains(figure) {
+            return None;
+        }
         let copies = copies_in(&figure.parent()?.join("Backups").join(figure.file_name()?));
         std::fs::read(copies.last()?).ok()
     })?;
@@ -931,8 +1135,8 @@ pub(crate) fn move_backups(backups: &Path, old: &str, new: &str, same_file: bool
 /// A list kept by Omoio 0.3.5 or before doesn't say, so it is read once more.
 ///
 /// `all_answered` says the read counted as whole only when every question
-/// it asked was answered, as reads have since 0.4.0. Dolphin's maker is
-/// asked about each figure one by one, and up to 0.3.6 its read was kept as
+/// it asked was answered, as reads have since 0.4.0. Up to 0.3.6 Dolphin's
+/// maker was asked about each figure one by one, and its read was kept as
 /// whole even when some questions went wrong, so a Dolphin list kept
 /// without it is read once more (backends/dolphin/portal.rs, `characters`).
 /// The other makers list their figures at once and are read as before.
@@ -959,10 +1163,10 @@ impl Kept {
 /// with a new emulator. An emulator whose maker doesn't list them with
 /// their numbers gets those Omoio read from the others.
 /// The emulator, by process, whose figure list was read during this game.
-/// A list that still isn't whole is read again only once a game: Dolphin's
-/// read asks about some ninety figures through its windows, and doing that
-/// at every opening of the menu, for a figure that never answers, made the
-/// menu slow to open every time.
+/// A list that still isn't whole is read again only once a game: where
+/// Dolphin's list isn't the one Omoio knows, its read asks about some ninety
+/// figures through its windows, and doing that at every opening of the menu,
+/// for a figure that never answers, made the menu slow to open every time.
 static READ_FOR: Mutex<Option<u32>> = Mutex::new(None);
 
 pub fn characters(
@@ -973,16 +1177,16 @@ pub fn characters(
     pid: u32,
 ) -> Result<Vec<Character>, String> {
     let own = figures::characters_file_for(console, game);
-    let version = backend.detect_version(app).unwrap_or_default();
+    let version = backend.figures_as_of(&backend.detect_version(app).unwrap_or_default());
     let file = data_dir(app)?.join(&own);
-    let lists = backend.lists_characters();
+    let lists = backend.lists_characters(game);
     let read_already = *READ_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) == Some(pid);
     let kept = std::fs::read_to_string(&file)
         .ok()
         .and_then(|text| serde_json::from_str::<Kept>(&text).ok())
         .map(|kept| {
             let whole = kept.whole(lists) || read_already;
-            (kept.version, Listed { items: kept.characters, whole })
+            (backend.figures_as_of(&kept.version), Listed { items: kept.characters, whole })
         });
     let read = || {
         *READ_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pid);
@@ -995,7 +1199,7 @@ pub fn characters(
             let _ = replace(&file, text);
         }
     }
-    if backend.lists_characters() {
+    if lists {
         return listed;
     }
     // A maker that names only some of its figures with their numbers, as
@@ -1010,7 +1214,9 @@ pub fn characters(
 }
 
 /// The characters kept from every other emulator's maker, each once by its
-/// number, in the order of the files' names.
+/// number, in the order of the files' names. Dolphin's whole list counts only
+/// where neither Cemu's nor RPCS3's is there: it has the same figures under
+/// names of its own, and a few under other numbers, which would show twice.
 pub(crate) fn from_the_others(data: &Path, own: &str) -> Result<Vec<Character>, String> {
     let mut files: Vec<PathBuf> = std::fs::read_dir(data)
         .map(|entries| entries.flatten().map(|entry| entry.path()).collect())
@@ -1020,6 +1226,10 @@ pub(crate) fn from_the_others(data: &Path, own: &str) -> Result<Vec<Character>, 
             .and_then(|name| name.to_str())
             .is_some_and(|name| name.starts_with("characters-") && name.ends_with(".json") && name != own)
     });
+    let others = [Console::Ps3, Console::WiiU].map(figures::characters_file);
+    if files.iter().any(|file| others.iter().any(|other| file.ends_with(other))) {
+        files.retain(|file| !file.ends_with(figures::WII_WHOLE_LIST));
+    }
     files.sort();
     let lists = files
         .iter()
@@ -1143,7 +1353,9 @@ pub fn showing(app: &AppHandle) -> bool {
 /// Whether what is on the screen is the card about a friend, which has no
 /// toy to ready.
 pub fn card_showing(app: &AppHandle) -> bool {
-    *BUILT_FOR.lock().unwrap() == Some(Page::Friend) && showing(app)
+    // Asked first: off the main thread it waits for that thread, which takes
+    // the same lock in `show_page`.
+    showing(app) && *BUILT_FOR.lock().unwrap() == Some(Page::Friend)
 }
 
 /// Whether the running game has a menu of its own that works in it.
@@ -1163,12 +1375,36 @@ pub fn open_card(app: &AppHandle) -> Result<(), String> {
     let (done, opened) = std::sync::mpsc::channel();
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        // From the button in Omoio's window, as in `open_by_button`.
-        *FAMILY.lock().unwrap() = BY_KEYBOARD.to_string();
-        let _ = done.send(open_page(&handle, Page::Friend));
+        // From the button in Omoio's window, or chosen in the menu that is up,
+        // as in `open_by_button`.
+        if !showing(&handle) {
+            *FAMILY.lock().unwrap() = BY_KEYBOARD.to_string();
+        }
+        let _ = done.send(open_page(&handle, Page::Friend, IN_OMOIO));
     })
     .map_err(|_| FAILED)?;
     opened.recv_timeout(Duration::from_secs(10)).map_err(|_| FAILED)?.map_err(|_| FAILED.to_string())
+}
+
+/// Closes whichever menu is up.
+pub fn close_any(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        if showing(&handle) {
+            close(&handle);
+        }
+    });
+}
+
+/// Listens for the menu button in a game that has only now got a friend's
+/// place. One with a menu of its own is listened to from its start.
+pub fn listen_for_friend(app: &AppHandle, pid: u32) {
+    let toy = app.state::<Session>().playing().is_some_and(|playing| {
+        toys::toy_of(playing.console, &playing.title_id, &playing.title).is_some()
+    });
+    if !toy {
+        watch(app.clone(), pid);
+    }
 }
 
 /// Closes the card, and leaves any other menu up.
@@ -1209,11 +1445,41 @@ fn cover_screen(app: &AppHandle, menu: &WebviewWindow) -> Result<(), String> {
 /// running game's toy: the portal's, the base's or the Toy Pad's. Made the
 /// first time and kept, hidden, after that, so opening it again is instant.
 /// The game stops hearing the pad while it is up.
-fn open(app: &AppHandle) -> Result<(), String> {
-    open_page(app, Page::Toy(running_toy(app)))
+fn open(app: &AppHandle, by: &str) -> Result<(), String> {
+    open_page(app, Page::Toy(running_toy(app)), by)
 }
 
-fn open_page(app: &AppHandle, wanted: Page) -> Result<(), String> {
+/// What opened the menu, in Omoio's log, when it was a button of Omoio's own.
+const IN_OMOIO: &str = "a button in Omoio";
+
+/// Writes a line about a toy's menu in the running game's log, beside the
+/// emulator's own, and in Omoio's, in the same words.
+fn write_down(app: &AppHandle, line: &str) {
+    app.state::<Session>().note(line);
+    crate::omoio_log::line(line);
+}
+
+/// Says in both logs what opened a toy's menu, or why it didn't open. A
+/// press that wasn't answered at all is `watch`'s to say.
+fn open_page(app: &AppHandle, wanted: Page, by: &str) -> Result<(), String> {
+    let opened = show_page(app, wanted);
+    if let Page::Toy(toy) = wanted {
+        let menu = crate::toy_menu::menu_name(toy);
+        write_down(app, &how_it_opened(menu, by, &opened, note(app)));
+    }
+    opened
+}
+
+/// `note` is what the window shows in place of the menu, if it does.
+fn how_it_opened(menu: &str, by: &str, opened: &Result<(), String>, note: Option<String>) -> String {
+    match (opened, note) {
+        (Err(why), _) => format!("The {menu} didn't open, by {by}: {why}"),
+        (Ok(()), Some(note)) => format!("Shown in place of the {menu}, by {by}: {note}"),
+        (Ok(()), None) => format!("The {menu} opened, by {by}"),
+    }
+}
+
+fn show_page(app: &AppHandle, wanted: Page) -> Result<(), String> {
     if let Some(window) = app.get_webview_window(LABEL) {
         // A second window can't be made under the same label while the
         // first is there (`Error::WindowLabelAlreadyExists`, tauri 2.11.5
@@ -1284,6 +1550,9 @@ fn hidden_from_capture(app: &AppHandle) -> bool {
 /// same, and is on the portal when the menu opens again.
 pub fn close(app: &AppHandle) {
     if let Some(window) = app.get_webview_window(LABEL) {
+        if showing(app) && !card_showing(app) {
+            write_down(app, "The menu over the game closed");
+        }
         // The game takes the front while the menu still has it: hiding the
         // window in front lets Windows choose who gets the front next, and
         // in Big Picture Omoio may then be refused it
@@ -1328,8 +1597,8 @@ pub fn take_front(app: &AppHandle) {
 pub fn note(app: &AppHandle) -> Option<String> {
     let playing = app.state::<Session>().playing()?;
     let backend = crate::backends::for_console(playing.console)?;
-    if crate::own_portal::in_this_game() {
-        return Some(crate::own_portal::NOTE.to_string());
+    if let Some(note) = crate::own_portal::note_in_this_game() {
+        return Some(note.to_string());
     }
     toys::menu_note(backend.features(), playing.console, &playing.title_id, &playing.title)
 }
@@ -1340,9 +1609,12 @@ pub fn note(app: &AppHandle) -> Option<String> {
 /// the pad's press makes it, and this waits until it is up.
 pub fn open_by_button(app: &AppHandle) -> Result<(), String> {
     let playing = app.state::<Session>().playing().ok_or("Start a game first.")?;
+    if let Some(note) = crate::own_portal::note_in_this_game() {
+        return Err(note.to_string());
+    }
     // "portal menu" for a Skylanders game, as it always said.
     let menu = crate::toy_menu::menu_name(running_toy(app));
-    let works = !crate::own_portal::in_this_game() && crate::backends::for_console(playing.console).is_some_and(|backend| {
+    let works = crate::backends::for_console(playing.console).is_some_and(|backend| {
         toys::offers_menu(backend.features(), playing.console, &playing.title_id, &playing.title)
     });
     if !works {
@@ -1361,7 +1633,7 @@ pub fn open_by_button(app: &AppHandle) -> Result<(), String> {
             if !card_showing(&handle) {
                 *FAMILY.lock().unwrap() = BY_KEYBOARD.to_string();
             }
-            open(&handle)
+            open(&handle, IN_OMOIO)
         });
     })
     .map_err(|_| format!("Couldn't open the {menu}."))?;
@@ -1369,6 +1641,29 @@ pub fn open_by_button(app: &AppHandle) -> Result<(), String> {
         .recv_timeout(Duration::from_secs(10))
         .map_err(|_| format!("Couldn't open the {menu}."))?
         .map_err(|_| format!("Couldn't open the {menu}."))
+}
+
+/// Says in Omoio's log and the game's own which figures the tabs show: a
+/// player who meets only one game's asks where the others went.
+pub fn note_own_figures(app: &AppHandle, on: bool) {
+    let said = if on {
+        "\"Only the game's own figures\" is on: the portal menu has the earlier games' figures under \"From earlier games\""
+    } else {
+        "\"Only the game's own figures\" is off: the portal menu has every game's figures in its tabs"
+    };
+    crate::omoio_log::line(said);
+    app.state::<Session>().note(said);
+}
+
+/// The same for the special editions, for a player who asks where they are.
+pub fn note_special_editions(app: &AppHandle, on: bool) {
+    let said = if on {
+        "\"Hide special editions\" is on: the portal menu leaves out every special edition the player hasn't saved"
+    } else {
+        "\"Hide special editions\" is off: the portal menu has the special editions"
+    };
+    crate::omoio_log::line(said);
+    app.state::<Session>().note(said);
 }
 
 /// The pad button that opens the menu, as a place on the pad.
@@ -1406,30 +1701,194 @@ fn answers(menu_up: bool, waiting: bool, in_front: bool) -> bool {
     menu_up || (!waiting && in_front)
 }
 
+/// How lately Omoio or the game must have been in front for the menu's button
+/// to open the menu, and how long a press still down waits for that. Steam
+/// and Windows' Game Bar use the same button, so another window can be in
+/// front for a moment around the press. Short, so a press meant for a program
+/// the player went to stays there.
+const JUST_IN_FRONT: Duration = Duration::from_millis(300);
+
+/// How long no window at all has had the front before that counts as the
+/// game's, as `session::front_is_ours` has it: Windows gives the front to
+/// nobody for a moment on the way to another program too.
+const STILL_NOBODY: Duration = Duration::from_millis(50);
+
+/// Whose window is in front.
+#[derive(Clone, Copy, PartialEq)]
+enum Front {
+    /// Omoio's or the game's.
+    Ours,
+    Nobody,
+    Other,
+}
+
+/// How long another program has the front before the menu makes room for it.
+/// Game Bar and the like have it for a moment only.
+const MAKE_ROOM: Duration = Duration::from_millis(500);
+
+/// Whether the menu is behind another program the player went to, from look
+/// to look. It covers the whole screen, and above everything it would cover
+/// that program too.
+#[derive(Default)]
+struct Beneath {
+    other_since: Option<Instant>,
+    beneath: bool,
+}
+
+impl Beneath {
+    /// Whether the menu is to go beneath the window in front now (true) or
+    /// back above everything (false), when that changes.
+    fn look(&mut self, now: Instant, front: Front) -> Option<bool> {
+        self.other_since = (front == Front::Other).then(|| self.other_since.unwrap_or(now));
+        let goes = match front {
+            Front::Ours => false,
+            Front::Nobody => self.beneath,
+            Front::Other => self.beneath || self.other_since.is_some_and(|since| now.duration_since(since) >= MAKE_ROOM),
+        };
+        (std::mem::replace(&mut self.beneath, goes) != goes).then_some(goes)
+    }
+}
+
+/// Puts the menu behind `front`, or back above everything. It stays open,
+/// and the game stays deaf.
+#[cfg(windows)]
+fn stack(app: &AppHandle, beneath: bool, front: isize) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(menu) = handle.get_webview_window(LABEL) else { return };
+        let _ = menu.set_always_on_top(!beneath);
+        if let (true, Ok(window)) = (beneath, menu.hwnd()) {
+            crate::backends::rpcs3::overlay::put_behind(window.0 as isize, front);
+        }
+    });
+}
+
+/// The menu's button on the pads, from look to look.
+#[derive(Default)]
+struct PadButton {
+    /// When the press now down was first seen.
+    since: Option<Instant>,
+    /// That press has been answered or left alone. One press counts once.
+    settled: bool,
+    /// When Omoio or the game was last seen in front.
+    in_front_at: Option<Instant>,
+    /// Since when no window has had the front.
+    nobody_since: Option<Instant>,
+    /// A press was left alone since the game last had the front. A player in
+    /// another game presses the same button all evening, and one line in the
+    /// log says it.
+    said: bool,
+}
+
+#[derive(Debug, PartialEq)]
+enum Press {
+    Nothing,
+    Answer,
+    /// Heard, but the game didn't have the front. Said once until it does.
+    LeftAlone,
+}
+
+impl PadButton {
+    /// `menu_up` answers a press from anywhere, as `answers` has it. It waits
+    /// for the main thread, so it is asked only when the answer matters.
+    fn look(&mut self, now: Instant, down: bool, front: Front, menu_up: impl FnOnce() -> bool) -> Press {
+        self.nobody_since = (front == Front::Nobody).then(|| self.nobody_since.unwrap_or(now));
+        let still_nobody = self.nobody_since.is_some_and(|since| now.duration_since(since) >= STILL_NOBODY);
+        if front == Front::Ours || still_nobody {
+            self.in_front_at = Some(now);
+            self.said = false;
+        }
+        if !down {
+            let missed = self.since.take().is_some() && !self.settled;
+            self.settled = false;
+            return if missed { self.left_alone() } else { Press::Nothing };
+        }
+        let since = *self.since.get_or_insert(now);
+        if self.settled {
+            return Press::Nothing;
+        }
+        let lately = self.in_front_at.is_some_and(|at| now.duration_since(at) <= JUST_IN_FRONT);
+        if lately || menu_up() {
+            self.settled = true;
+            return Press::Answer;
+        }
+        if now.duration_since(since) >= JUST_IN_FRONT {
+            self.settled = true;
+            return self.left_alone();
+        }
+        Press::Nothing
+    }
+
+    fn left_alone(&mut self) -> Press {
+        if std::mem::replace(&mut self.said, true) {
+            Press::Nothing
+        } else {
+            Press::LeftAlone
+        }
+    }
+}
+
+/// The programs known to use the same button, or to hold Game Bar's window.
+/// Any other in front is the player's own business and isn't named in the
+/// log.
+const USES_THE_BUTTON: [&str; 6] = [
+    "steam.exe",
+    "steamwebhelper.exe",
+    "gameoverlayui.exe",
+    "gameoverlayui64.exe",
+    "GameBar.exe",
+    "ApplicationFrameHost.exe",
+];
+
+/// Says in Omoio's log that the menu's button was heard and why it did
+/// nothing, as "only works sometimes" was all a player could tell (dodatra,
+/// Discord, 22 December 2026). Off this thread, as looking through every
+/// process takes a moment. `front` is the window in front, 0 for none.
+#[cfg(windows)]
+fn note_left_alone(front: isize) {
+    let owner = crate::backends::rpcs3::overlay::process_of(front);
+    std::thread::spawn(move || {
+        let running = crate::pads::processes();
+        let named = running.iter().find(|(pid, _)| *pid == owner).and_then(|(_, name)| {
+            USES_THE_BUTTON.iter().find(|known| name.eq_ignore_ascii_case(known))
+        });
+        let who = if front == 0 { "no window" } else { named.copied().unwrap_or("another program") };
+        let steam = if crate::pads::has_steam(&running) { "open" } else { "not open" };
+        crate::omoio_log::line(&format!(
+            "portal: the menu button was pressed but {who} was in front; Steam is {steam}"
+        ));
+    });
+}
+
 /// While a game played with a toy runs, a Skylanders game or another, the
 /// chosen button on any pad opens or closes its menu, and so does the menu
 /// key while Omoio or the game is in front. In one the menu isn't offered
-/// in, the same window shows only why (`note`). Read twenty times a second,
-/// since a press lasts about a tenth of one, and the choice is read again
-/// every two seconds so one made while playing counts. It ends with the game
-/// and takes the menu with it. In a game played with a friend the same button
+/// in, the same window shows only why (`note`). Read fifty times a second,
+/// as a quick press can last less than a tenth of one, and the choice is read
+/// again every two seconds so one made while playing counts. It ends with the
+/// game and takes the menu with it. In a game played with a friend the same button
 /// is theirs too (`coop::button`), so there it is listened for whatever the
 /// game is.
 #[cfg(windows)]
 pub fn watch(app: AppHandle, pid: u32) {
-    if !cfg!(windows) { return; }
+    use crate::backends::rpcs3::overlay;
     std::thread::spawn(move || {
-        let mut was = false;
+        let mut pad_button = PadButton::default();
+        let mut beneath = Beneath::default();
         let mut wanted = button(&app);
         let mut ticks = 0u32;
+        // What the log was last told, so it isn't told the same fifty times
+        // a second.
+        let mut told = String::new();
+        let mut told_waiting = false;
         // Windows keeps its note of a press until asked, so one from before
         // the game started is cleared rather than taken for a press now.
         let mut keys = MenuKeys::default();
         keys.look();
         loop {
-            std::thread::sleep(Duration::from_millis(50));
+            std::thread::sleep(Duration::from_millis(20));
             ticks = ticks.wrapping_add(1);
-            if ticks % 40 == 0 {
+            if ticks % 100 == 0 {
                 wanted = button(&app);
             }
             let (key, second) = keys.look();
@@ -1452,12 +1911,25 @@ pub fn watch(app: AppHandle, pid: u32) {
             if !toy && !crate::coop::is_seated(&app) {
                 return;
             }
+            // A player who presses another button than this one sees no menu.
+            if toy && told != wanted {
+                let menu = crate::toy_menu::menu_name(running_toy(&app));
+                crate::omoio_log::line(&format!("The {menu}'s button on a controller is {wanted}"));
+                if told.is_empty() && running_toy(&app) == Toy::Skylanders {
+                    if let Ok(dir) = data_dir(&app) {
+                        let settings = Settings::load(&dir.join("settings.json"));
+                        note_own_figures(&app, settings.own_figures_only);
+                        note_special_editions(&app, settings.hide_special_editions);
+                    }
+                }
+                told.clone_from(&wanted);
+            }
             // Asked for from the game's page before the game was up. It opens
             // where the button would open it, so a player who went to another
             // program or to Big Picture meanwhile meets it once they are back
             // in the game.
             let may_open = || answers(false, session.is_hidden(), crate::session::front_is_ours(pid));
-            if toy && session.window().is_some() && !showing(&app) && crate::runs::asked_for(&playing.title_id) && may_open() {
+            if toy && session.window().is_some() && crate::runs::asked_for(&playing.title_id) && !showing(&app) && may_open() {
                 // A look after the window comes, so it has the front first.
                 std::thread::sleep(Duration::from_secs(1));
                 if !may_open() {
@@ -1468,22 +1940,41 @@ pub fn watch(app: AppHandle, pid: u32) {
                     crate::pads::connected().into_iter().next().map_or_else(|| BY_KEYBOARD.to_string(), |pad| pad.family);
                 let handle = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    let _ = open(&handle);
+                    let _ = open(&handle, "the game's page");
                 });
                 continue;
             }
-            let pressing = crate::pads::connected()
+            let pressing = crate::pads::connected_lately()
                 .into_iter()
                 .find(|pad| crate::pads::held(&pad.device).is_some_and(|held| held.iter().any(|h| *h == wanted)));
-            let now = pressing.is_some();
             // A pad is read wherever the player is, so it opens the menu only
             // over Omoio or the game, never over a program the player went
-            // to. It closes the menu from anywhere, since the menu stays
-            // drawn over the screen.
-            let by_pad = now && !was && answers(showing(&app), session.is_hidden(), crate::session::front_is_ours(pid));
+            // to. It closes the menu from anywhere.
+            let window = overlay::front();
+            let front = match overlay::process_of(window) {
+                _ if window == 0 => Front::Nobody,
+                owner if owner == pid || owner == std::process::id() => Front::Ours,
+                _ => Front::Other,
+            };
+            // One the menu isn't in the way of leaves it where it is.
+            let in_the_way = front != Front::Other || overlay::can_be_covered(window, session.window());
+            if let Some(goes) = beneath.look(Instant::now(), if in_the_way { front } else { Front::Nobody }) {
+                stack(&app, goes, window);
+            }
+            let press = pad_button.look(Instant::now(), pressing.is_some(), front, || showing(&app));
+            if press == Press::LeftAlone {
+                note_left_alone(window);
+            }
+            let by_pad = press == Press::Answer && answers(showing(&app), session.is_hidden(), true);
             let by_key = ((key && omoio_or_game_in_front(session.window()))
                 || (second && game_or_menu_in_front(&app, session.window())))
                 && answers(showing(&app), session.is_hidden(), true);
+            // Said once until the game is shown again.
+            let waiting = press == Press::Answer && !by_pad;
+            if waiting && !told_waiting {
+                crate::omoio_log::line(&format!("{wanted} on a controller opened nothing: the game waits behind Big Picture"));
+            }
+            told_waiting = session.is_hidden() && (told_waiting || waiting);
             // A menu that is up closes. Otherwise a friend in the game comes
             // first, and taking the controller back waits for no window.
             let opens = if !(by_pad || by_key) {
@@ -1498,6 +1989,7 @@ pub fn watch(app: AppHandle, pid: u32) {
                 }
             };
             if let Some(page) = opens {
+                let by = if by_pad { format!("{wanted} on a controller") } else { "the keyboard".to_string() };
                 *FAMILY.lock().unwrap() = match pressing.filter(|_| by_pad) {
                     Some(pad) => pad.family,
                     None => BY_KEYBOARD.to_string(),
@@ -1509,19 +2001,19 @@ pub fn watch(app: AppHandle, pid: u32) {
                         // Closed or opened meanwhile by something else.
                         _ if showing(&handle) => close(&handle),
                         Some(page) => {
-                            let _ = open_page(&handle, page);
+                            let _ = open_page(&handle, page, &by);
                         }
                         None => {}
                     }
                 });
             }
-            was = now;
         }
     });
 }
 
 #[cfg(test)]
 mod tests {
+    use super::Front::{Nobody, Other, Ours};
     use super::*;
 
     /// As Dolphin has a figure on the portal: nobody else opens its file.
@@ -1545,21 +2037,106 @@ mod tests {
         let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&figure).unwrap();
         assert_eq!(as_it_was(&figure).unwrap()[0], 2);
         drop(held);
+        // So one the player brought keeps its picture while it is on.
+        std::fs::write(&figure, made_figure(16, 0)).unwrap();
+        back_up_into(&figure, &root.join("Backups"), 3).unwrap();
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&figure).unwrap();
+        assert_eq!(brought(&figure), Some([16, 0]));
+        drop(held);
         let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
+    #[cfg(windows)]
+    fn a_trap_on_dolphins_portal_shows_what_it_held_when_it_went_on() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let folder = scratch("held-trap");
+        let file = folder.join("Aqua Axe.sky");
+        std::fs::write(&file, figure_data::tests::trap(211, 0x300B, 9, false, false)).unwrap();
+        let on = || std::fs::OpenOptions::new().read(true).share_mode(0).open(&file).unwrap();
+        let villain = || held(&file, Some(211)).0.map(|holds| holds.villain);
+        let before = villain();
+        assert!(before.is_some());
+        let dolphin = on();
+        assert_eq!(villain(), None, "a trap made new has no copy yet");
+        drop(dolphin);
+        back_up_into(&file, &folder.join("Backups"), 1).unwrap();
+        let dolphin = on();
+        assert_eq!(villain(), before);
+        drop(dolphin);
+
+        // Deleted, its copies stay, and a new trap gets its name.
+        std::fs::write(&file, figure_data::tests::trap(211, 0x300B, 0, false, false)).unwrap();
+        made_new(&file);
+        let dolphin = on();
+        assert_eq!(villain(), None, "the deleted trap's villain isn't in the new one");
+        assert!(!held(&file, Some(211)).1, "a villain may have gone in since");
+        drop(dolphin);
+        assert!(held(&file, Some(211)).1, "empty now that it reads");
+        std::fs::write(&file, figure_data::tests::trap(211, 0x300B, 9, false, false)).unwrap();
+        back_up_into(&file, &folder.join("Backups"), 2).unwrap();
+        let dolphin = on();
+        assert_eq!(villain(), before, "put on again, it has a copy of its own");
+        drop(dolphin);
+        let _ = std::fs::remove_dir_all(&folder);
+    }
+
+    #[test]
     fn a_villain_in_two_traps_is_shown_in_each_and_a_variant_by_its_name() {
-        let trap = |file: &str, villain, variant| Figure {
-            holds: Some(Trapped { villain, variant, evolved: false }),
-            ..described(Path::new(file), Some([211, 0x3002]))
+        let trap = |file: &str, villain, variant| Trap {
+            figure: Figure {
+                holds: Some(Trapped { villain, variant, evolved: false }),
+                ..described(Path::new(file), Some([211, 0x3002]))
+            },
+            of_run: false,
         };
         let traps = [trap("One.sky", 1016, false), trap("Two.sky", 1016, true), trap("Three.sky", 1009, false)];
         let brawl = states(VILLAINS[15], true, &traps);
         let shown: Vec<_> = brawl.iter().map(|s| (s.villain.name, s.trap.as_ref().unwrap().name.as_str())).collect();
         assert_eq!(shown, [("Brawl and Chain", "One"), ("Outlaw Brawl and Chain", "Two")]);
+
+        // The game moved one from the first trap to the last, whose file it
+        // wrote later. A variant is another, and an unknown time tells nothing.
+        let traps = [trap("Left.sky", 1016, false), trap("Two.sky", 1016, true), trap("Now.sky", 1016, false), trap("Gone.sky", 1016, false)];
+        let mut moved = states(VILLAINS[15], true, &traps);
+        mark_older(&mut moved, |path| {
+            let at = [("Left.sky", 5), ("Two.sky", 1), ("Now.sky", 9)].into_iter().find(|(name, _)| *name == path)?.1;
+            Some(std::time::UNIX_EPOCH + std::time::Duration::from_secs(at))
+        });
+        let shown: Vec<_> = moved.iter().map(|s| s.trap.as_ref().unwrap()).map(|t| (t.name.as_str(), t.older)).collect();
+        assert_eq!(shown, [("Two", false), ("Now", false), ("Gone", false), ("Left", true)]);
+
         let loose = states(VILLAINS[0], true, &traps);
         assert_eq!((loose.len(), loose[0].trap.is_none(), loose[0].caught), (1, true, true));
+    }
+
+    #[test]
+    fn a_villain_in_a_game_modes_trap_is_caught() {
+        let folder = scratch("run-trap");
+        let file = folder.join("211 300b Aqua Axe.sky");
+        std::fs::write(&file, figure_data::tests::trap(211, 0x300B, 9, false, false)).unwrap();
+        let traps = [trap_of_run(&file)];
+        assert_eq!(held_in(&traps), BTreeSet::from([1009]));
+        let gulper = states(VILLAINS[8], true, &traps);
+        let held = gulper[0].trap.as_ref().unwrap();
+        assert_eq!((gulper[0].villain.name, held.name.as_str(), held.of_run), ("The Gulper", "Aqua Axe", true));
+        assert_eq!((held.id, held.variant), (211, 0x300B));
+        // One that doesn't read is still known by its name, and never as empty.
+        std::fs::write(&file, b"broken").unwrap();
+        let broken = trap_of_run(&file).figure;
+        assert_eq!((broken.id, broken.variant, broken.empty), (Some(211), Some(0x300B), false));
+        assert_eq!(numbered(Path::new("462.sky")), None);
+        std::fs::remove_dir_all(folder).unwrap();
+    }
+
+    #[test]
+    fn the_log_tells_the_menu_from_the_note_in_its_place() {
+        let says = |opened: Result<(), String>, note: Option<&str>| {
+            how_it_opened("portal menu", "Guide on a controller", &opened, note.map(str::to_string))
+        };
+        assert_eq!(says(Ok(()), None), "The portal menu opened, by Guide on a controller");
+        assert_eq!(says(Ok(()), Some("Not here.")), "Shown in place of the portal menu, by Guide on a controller: Not here.");
+        assert_eq!(says(Err("no".into()), Some("Not here.")), "The portal menu didn't open, by Guide on a controller: no");
     }
 
     #[test]
@@ -1572,6 +2149,67 @@ mod tests {
             assert_ne!(hears(LABEL, up), hears("main", up));
         }
         assert!(hears(LABEL, true));
+    }
+
+    /// The presses a run of looks makes, each `(ms, down, in front)`.
+    fn presses(looks: &[(u64, bool, Front)]) -> Vec<Press> {
+        let start = Instant::now();
+        let mut button = PadButton::default();
+        looks
+            .iter()
+            .map(|&(ms, down, front)| button.look(start + Duration::from_millis(ms), down, front, || false))
+            .filter(|press| *press != Press::Nothing)
+            .collect()
+    }
+
+    #[test]
+    fn a_press_counts_though_another_window_took_the_front_with_it() {
+        // The front lost just before the press is seen.
+        assert_eq!(presses(&[(0, false, Ours), (20, false, Other), (50, true, Other), (70, false, Other)]), [Press::Answer]);
+        // Back in front while it is held.
+        assert_eq!(presses(&[(0, true, Other), (100, true, Other), (200, true, Ours)]), [Press::Answer]);
+    }
+
+    #[test]
+    fn a_press_counts_while_no_window_has_the_front() {
+        assert_eq!(presses(&[(0, false, Ours), (20, false, Nobody), (2_000, true, Nobody), (2_020, false, Nobody)]), [Press::Answer]);
+        // Nobody for a moment on the way from one other program to the next.
+        assert_eq!(presses(&[(0, false, Other), (20, true, Nobody), (40, false, Other)]), [Press::LeftAlone]);
+    }
+
+    #[test]
+    fn a_press_in_another_program_is_left_alone_and_said_once() {
+        let held = [(0, false, Ours), (2_000, true, Other), (2_200, true, Other), (2_400, true, Other), (2_500, true, Ours)];
+        assert_eq!(presses(&held), [Press::LeftAlone]);
+        let mut away = vec![(0, false, Ours), (2_000, true, Other), (2_050, false, Other)];
+        assert_eq!(presses(&away), [Press::LeftAlone]);
+        // Playing something else with the same button.
+        away.extend([(3_000, true, Other), (3_050, false, Other), (4_000, true, Other), (4_400, true, Other), (4_420, false, Other)]);
+        assert_eq!(presses(&away), [Press::LeftAlone]);
+        // Back in the game and away again.
+        away.extend([(5_000, false, Ours), (7_000, true, Other), (7_050, false, Other)]);
+        assert_eq!(presses(&away), [Press::LeftAlone, Press::LeftAlone]);
+    }
+
+    #[test]
+    fn one_held_press_answers_once_and_the_next_answers_again() {
+        let looks = [(0, true, Ours), (20, true, Ours), (900, true, Ours), (920, false, Ours), (940, true, Ours)];
+        assert_eq!(presses(&looks), [Press::Answer, Press::Answer]);
+    }
+
+    #[test]
+    fn a_menu_that_is_up_hears_its_button_from_anywhere() {
+        assert_eq!(PadButton::default().look(Instant::now(), true, Other, || true), Press::Answer);
+    }
+
+    #[test]
+    fn the_menu_is_asked_about_only_for_a_press_not_answered_yet() {
+        let mut button = PadButton::default();
+        let now = Instant::now();
+        let unasked = || -> bool { panic!("waits for the main thread") };
+        assert_eq!(button.look(now, false, Other, unasked), Press::Nothing);
+        assert_eq!(button.look(now, true, Ours, unasked), Press::Answer);
+        assert_eq!(button.look(now, true, Other, unasked), Press::Nothing);
     }
 
     #[test]
@@ -1602,6 +2240,57 @@ mod tests {
     }
 
     #[test]
+    fn dolphins_whole_list_counts_only_where_no_other_is() {
+        let data = std::env::temp_dir().join(format!("omoio-whole-list-{}", std::process::id()));
+        std::fs::create_dir_all(&data).unwrap();
+        let list = |file: &str, name: &str| {
+            let text = format!(r#"{{"version":"1","characters":[{{"name":"{name}","id":212,"variant":12302}}]}}"#);
+            std::fs::write(data.join(file), text).unwrap();
+        };
+        let names = || -> Vec<String> { from_the_others(&data, "").unwrap().into_iter().map(|c| c.name).collect() };
+        list(figures::WII_WHOLE_LIST, "Air Hourglass");
+        assert_eq!(names(), ["Air Hourglass"]);
+        list("characters-wiiu.json", "Tempest Timer");
+        assert_eq!(names(), ["Tempest Timer"]);
+        let _ = std::fs::remove_dir_all(&data);
+    }
+
+    #[test]
+    fn the_menu_makes_room_for_another_program_and_comes_back() {
+        let start = Instant::now();
+        let mut beneath = Beneath::default();
+        let mut look = |ms: u64, front| beneath.look(start + Duration::from_millis(ms), front);
+        assert_eq!(look(0, Ours), None);
+        // Game Bar for a moment.
+        assert_eq!(look(100, Other), None);
+        assert_eq!(look(400, Other), None);
+        assert_eq!(look(450, Ours), None);
+        // A browser.
+        assert_eq!(look(1_000, Other), None);
+        assert_eq!(look(1_480, Other), None);
+        assert_eq!(look(1_500, Other), Some(true));
+        assert_eq!(look(1_520, Other), None, "once");
+        // On the way back, and back.
+        assert_eq!(look(5_000, Nobody), None);
+        assert_eq!(look(5_020, Ours), Some(false));
+        assert_eq!(look(5_040, Ours), None);
+        // A browser from the Start menu, which counts as nobody.
+        assert_eq!(look(6_000, Nobody), None);
+        assert_eq!(look(8_000, Nobody), None);
+        assert_eq!(look(8_020, Other), None);
+        assert_eq!(look(8_520, Other), Some(true));
+    }
+
+    /// Windows notes a key held down as pressed again and again.
+    #[test]
+    fn f11_held_changes_the_picture_once() {
+        let mut was = false;
+        let looks = [(true, true), (true, true), (true, true), (false, true), (false, false), (false, true)];
+        let pressed = looks.map(|(down, tapped)| key_went_down(std::mem::replace(&mut was, down), down, tapped));
+        assert_eq!(pressed, [true, false, false, false, false, true], "and a new tap counts again");
+    }
+
+    #[test]
     fn figure_files_are_told_by_the_emulators_own_extensions() {
         assert!(is_figure(Path::new("Whirlwind.sky")));
         assert!(is_figure(Path::new("Spyro.BIN")));
@@ -1627,6 +2316,39 @@ mod tests {
         let crc = figure_data::crc16(&figure[..0x1E]);
         figure[0x1E..0x20].copy_from_slice(&crc.to_le_bytes());
         figure
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn a_file_put_under_a_made_figures_name_is_what_it_says_it_is() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let root = scratch("made-as");
+        let figure = root.join("Spyro.sky");
+        let made = Numbers::from([("Spyro.sky".to_string(), [16, 0x0000])]);
+        std::fs::write(&figure, made_figure(16, 0x0000)).unwrap();
+        assert_eq!(made_as(&made, &figure), Some([16, 0x0000]));
+        // While Dolphin has it on the portal.
+        let held = std::fs::OpenOptions::new().read(true).share_mode(0).open(&figure).unwrap();
+        assert_eq!(made_as(&made, &figure), Some([16, 0x0000]));
+        drop(held);
+        // Another variant and another character under the name.
+        for (id, variant) in [(16, 0x1801), (18, 0x0000)] {
+            std::fs::write(&figure, made_figure(id, variant)).unwrap();
+            assert_eq!(made_as(&made, &figure), None);
+            assert_eq!(brought(&figure), Some([id, variant]));
+        }
+        // One whose number doesn't check out says nothing.
+        std::fs::write(&figure, [7u8; figure_data::SIZE]).unwrap();
+        assert_eq!(made_as(&made, &figure), Some([16, 0x0000]));
+        assert_eq!(made_as(&made, &root.join("Eruptor.sky")), None);
+        // A trap put back from the copy taken before its variant was put right.
+        let made = Numbers::from([("Tech Totem.sky".to_string(), [214, 0x3001])]);
+        let trap = root.join("Tech Totem.sky");
+        std::fs::write(&trap, made_figure(214, 0x3000)).unwrap();
+        assert_eq!(made_as(&made, &trap), Some([214, 0x3001]));
+        std::fs::write(&trap, made_figure(214, 0x3002)).unwrap();
+        assert_eq!(made_as(&made, &trap), None);
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[test]
@@ -1713,6 +2435,31 @@ mod tests {
         let newer = back_up_into(&figure, &backups, 3_000).unwrap().unwrap();
         assert_eq!(std::fs::read(&newer).unwrap(), played(2));
         assert_eq!(copies_in(&backups.join("King Pen.sky")), [copy, newer]);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_figure_is_deleted_only_with_a_copy_of_it_as_it_is_now() {
+        let root = scratch("deleted");
+        let (figure, backups) = (root.join("King Pen.sky"), root.join("Backups"));
+        std::fs::write(&figure, played(1)).unwrap();
+        back_up_into(&figure, &backups, 1_000).unwrap();
+        std::fs::write(&figure, played(2)).unwrap();
+        // On the portal, and with nowhere for the copy to go: it stays.
+        let never = |_: &Path| -> Result<(), String> { panic!("not without a copy") };
+        let on = std::fs::OpenOptions::new().read(true).write(true).open(&figure).unwrap();
+        #[cfg(unix)]
+        on.try_lock().unwrap();
+        let tag = ("tag", "the Toy Pad");
+        assert_eq!(delete_in(&figure, &backups, tag, never).unwrap_err(), "Take it off the Toy Pad first, then delete it.");
+        drop(on);
+        assert!(delete_in(&figure, &figure, tag, never).unwrap_err().contains("a copy of that tag"));
+        // Windows, with the Recycle Bin switched off.
+        let for_good = |file: &Path| std::fs::remove_file(file).map_err(|e| e.to_string());
+        delete_in(&figure, &backups, tag, for_good).unwrap();
+        assert!(!figure.exists());
+        let newest = copies_in(&backups.join("King Pen.sky")).pop().unwrap();
+        assert_eq!(std::fs::read(newest).unwrap(), played(2));
         let _ = std::fs::remove_dir_all(&root);
     }
 

@@ -11,6 +11,7 @@
 
 use crate::backends::SaveFolder;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use tauri::AppHandle;
 
 fn home(app: &AppHandle) -> Result<PathBuf, String> {
@@ -23,7 +24,11 @@ pub fn folders(app: &AppHandle, title_id: &str) -> Vec<SaveFolder> {
 
 /// The folder a backup's part for the user `kept_as` goes back into.
 pub fn folder(app: &AppHandle, kept_as: &str) -> Option<PathBuf> {
-    Some(home(app).ok()?.join(kept_as).join("savedata"))
+    Some(folder_in(&home(app).ok()?, kept_as))
+}
+
+pub(super) fn folder_in(home: &Path, kept_as: &str) -> PathBuf {
+    home.join(kept_as).join("savedata")
 }
 
 /// A game's own folders all begin with its title id, which is how RPCS3
@@ -37,7 +42,7 @@ pub fn is_save_of(title_id: &str, save: &Path) -> bool {
 /// A game makes more than one: LittleBigPlanet keeps `BCES00141` beside
 /// whatever else it decides to write, and RPCS3 supports several users, so
 /// this looks through all of them rather than assuming the first.
-fn folders_in(home: &Path, title_id: &str) -> Vec<SaveFolder> {
+pub(super) fn folders_in(home: &Path, title_id: &str) -> Vec<SaveFolder> {
     let Ok(users) = std::fs::read_dir(home) else {
         return Vec::new();
     };
@@ -67,9 +72,41 @@ fn folders_in(home: &Path, title_id: &str) -> Vec<SaveFolder> {
     found
 }
 
+/// A game may name its save folder anything (`cellSaveData.cpp`), so one that
+/// has none of its own is asked after in Omoio's log: whatever was saved
+/// while it ran may be its, under another release's id.
+pub fn note_others(app: &AppHandle, title_id: &str, since: SystemTime) {
+    let Ok(home) = home(app) else { return };
+    if folders_in(&home, title_id).is_empty() {
+        for name in written_since(&home, since) {
+            crate::omoio_log::line(&format!("{title_id} has no saves of its own, and {name} was saved while it ran"));
+        }
+    }
+}
+
+fn written_since(home: &Path, since: SystemTime) -> Vec<String> {
+    let inside = |dir: PathBuf| std::fs::read_dir(dir).into_iter().flatten().flatten();
+    inside(home.to_path_buf())
+        .flat_map(|user| inside(user.path().join("savedata")))
+        .filter(|save| save.metadata().and_then(|held| held.modified()).is_ok_and(|written| written >= since))
+        .map(|save| save.file_name().to_string_lossy().into_owned())
+        .collect()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_save_under_another_id_is_noted_only_when_it_was_just_written() {
+        let home = std::env::temp_dir().join(format!("omoio-rpcs3-other-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        std::fs::create_dir_all(home.join("00000001/savedata/BLES00001-GAME")).unwrap();
+        let minute = std::time::Duration::from_secs(60);
+        assert_eq!(written_since(&home, SystemTime::now() - minute), ["BLES00001-GAME"]);
+        assert!(written_since(&home, SystemTime::now() + minute).is_empty());
+        let _ = std::fs::remove_dir_all(&home);
+    }
 
     #[test]
     fn a_games_saves_are_found_under_every_user_with_their_variants() {

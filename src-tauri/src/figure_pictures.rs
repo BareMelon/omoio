@@ -66,7 +66,8 @@ const COPIES_FOR: [(Console, figures::Game); 9] = [
 
 /// The games played with a toy other than Skylanders whose pictures the
 /// reader knows, by console, toy and, for Disney Infinity, release:
-/// Disney Infinity 1.0 and LEGO Dimensions, from the PS3 game's folder
+/// Disney Infinity 1.0 and LEGO Dimensions, from the PS3 game's folder, or
+/// from what is copied out of its disc image as for the PS3 games above
 /// (omoio-portraits v0.4.0's README, commits a581d09 and 782f0ed, read 4 November
 /// 2026). The reader tells them by the PS3 title ids core/infinity.rs and
 /// core/dimensions.rs know them by.
@@ -89,6 +90,7 @@ const COPY_NOTE: &str = "picture-copy.txt";
 
 const NO_COPY: &str = "Omoio can't read the pictures from this copy of the game.";
 const NOT_YET: &str = "Omoio can't read this game's pictures yet.";
+const NONE_FOUND: &str = "Omoio found no figure pictures in this copy of the game. Any from before are kept.";
 
 /// The reader while it runs, so it can be stopped.
 static RUNNING: Mutex<Option<Child>> = Mutex::new(None);
@@ -177,17 +179,9 @@ async fn reader(app: &AppHandle) -> Result<PathBuf, String> {
     if std::fs::read(&path).is_ok_and(|bytes| fingerprint(&bytes) == READER_SHA256) {
         return Ok(path);
     }
-    let offline = |_| "Couldn't download the picture reader. Check the internet connection and try again.".to_string();
-    let bytes = crate::net::client()
-        .get(READER_URL)
-        .header("User-Agent", "Omoio")
-        .send()
-        .await
-        .and_then(reqwest::Response::error_for_status)
-        .map_err(offline)?
-        .bytes()
-        .await
-        .map_err(offline)?;
+    let request = crate::net::client().get(READER_URL).header("User-Agent", "Omoio");
+    let answered = crate::net::answer("GitHub", "the picture reader", request).await?;
+    let bytes = answered.bytes().await.map_err(|why| crate::net::stopped("The picture reader", why))?;
     if fingerprint(&bytes) != READER_SHA256 {
         return Err("The picture reader that came down isn't the one Omoio expects, so it wasn't run.".to_string());
     }
@@ -489,6 +483,19 @@ fn why_it_failed(code: Option<i32>, said: &str) -> String {
     }
 }
 
+/// What a read came to, for Omoio's log: how many pictures, and the first of
+/// those the reader left out with its reason, `<name> <why>`. A player whose
+/// menu showed only the element for Snap Shot had a log that said nothing of
+/// it (October 2026).
+fn read_said(title_id: &str, written: usize, skipped: &[String]) -> String {
+    const NAMED: usize = 10;
+    let mut said = format!("Read {written} pictures from {title_id}, {} left out", skipped.len());
+    if !skipped.is_empty() {
+        said += &format!(": {}", skipped[..skipped.len().min(NAMED)].join("; "));
+    }
+    said
+}
+
 fn read(app: &AppHandle, reader: &Path, game: &Game, copy: &Path, folder: &Path) -> Result<usize, String> {
     // Written beside and swapped in at the end, so a run that fails or is
     // stopped leaves the pictures from before as they were.
@@ -508,6 +515,7 @@ fn read(app: &AppHandle, reader: &Path, game: &Game, copy: &Path, folder: &Path)
     *RUNNING.lock().unwrap() = Some(child);
 
     let mut written = 0;
+    let mut skipped = Vec::new();
     for line in out.map(BufReader::new).into_iter().flat_map(BufRead::lines).map_while(Result::ok) {
         if let Some((done, of)) = line.strip_prefix("progress ").and_then(|rest| rest.split_once(' ')) {
             let progress = Progress {
@@ -519,6 +527,8 @@ fn read(app: &AppHandle, reader: &Path, game: &Game, copy: &Path, folder: &Path)
             let _ = app.emit("figure-pictures", progress);
         } else if let Some(count) = line.strip_prefix("done ") {
             written = count.parse().unwrap_or(0);
+        } else if let Some(picture) = line.strip_prefix("skipped ") {
+            skipped.push(picture.to_string());
         }
     }
     let Some(mut child) = RUNNING.lock().unwrap().take() else {
@@ -533,12 +543,25 @@ fn read(app: &AppHandle, reader: &Path, game: &Game, copy: &Path, folder: &Path)
         crate::omoio_log::line(&format!("The picture reader failed: {}", said.trim().replace(['\r', '\n'], " ")));
         return Err(why_it_failed(ended.and_then(|status| status.code()), &said));
     }
+    crate::omoio_log::line(&read_said(&game.title_id, written, &skipped));
+    if !has_figures(&fresh) {
+        let _ = std::fs::remove_dir_all(&fresh);
+        crate::omoio_log::line(&format!("None of them is of a figure, so {}'s pictures from before are kept", game.title_id));
+        return Err(NONE_FOUND.to_string());
+    }
     if READS_UPGRADES {
         crate::upgrades::note_none(game, &fresh);
     }
     let _ = std::fs::remove_dir_all(folder);
     std::fs::rename(&fresh, folder).map_err(|_| "Couldn't keep the pictures in Omoio's folder.".to_string())?;
     Ok(written)
+}
+
+/// Whether a read got a picture of any figure. The reader also ends well
+/// with only the elements' symbols, or with nothing. A figure's picture is
+/// named by its number, every other by a word.
+fn has_figures(folder: &Path) -> bool {
+    png_names(folder).iter().any(|name| name.starts_with(|first: char| first.is_ascii_digit()))
 }
 
 /// Stops the reader if it is running, or the copy it would read from.
@@ -568,6 +591,34 @@ mod tests {
         assert_eq!(why_it_failed(Some(1), "\n"), plain);
         assert_eq!(why_it_failed(Some(101), "thread 'main' panicked at src\\main.rs:1:1:\nindex out of bounds"), plain);
         assert_eq!(why_it_failed(None, "words"), plain);
+    }
+
+    #[test]
+    fn pictures_left_out_are_named_in_the_log() {
+        assert_eq!(read_said("BLES02055", 90, &[]), "Read 90 pictures from BLES02055, 0 left out");
+        let skipped = vec!["462-3000 A picture in the game doesn't read.".to_string(); 30];
+        let said = read_said("BLES02055", 60, &skipped);
+        assert!(said.starts_with("Read 60 pictures from BLES02055, 30 left out: 462-3000 A picture"), "{said}");
+        assert_eq!(said.matches("462-3000").count(), 10, "only the first few");
+    }
+
+    #[test]
+    fn a_read_counts_only_with_a_figure_in_it() {
+        let dir = std::env::temp_dir().join(format!("omoio-has-figures-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        assert!(!has_figures(&dir), "no folder");
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(!has_figures(&dir), "an empty folder");
+        for other in ["element-fire.png", "villain-12.png", "movement-dig.png", "upgrades.json"] {
+            std::fs::write(dir.join(other), b"").unwrap();
+        }
+        assert!(!has_figures(&dir), "symbols and villains alone");
+        for figure in ["16-0000.png", "1000001.png"] {
+            std::fs::write(dir.join(figure), b"").unwrap();
+            assert!(has_figures(&dir), "{figure}");
+            std::fs::remove_file(dir.join(figure)).unwrap();
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -698,7 +749,8 @@ mod tests {
                     for title in titles {
                         let known = figures::offers_portal_menu(features, console, title)
                             && !(console == WiiU && ["Skylanders: Spyro's Adventure", "Skylanders Giants"].contains(&title))
-                            && !(console == Wii && title == "Skylanders Giants");
+                            && !(console == Ps3 && ["Skylanders SuperChargers", "Skylanders Imaginators"].contains(&title))
+                            && !(console == Wii && title != "Skylanders: Spyro's Adventure");
                         assert_eq!(offered(features, console, id, title), known, "{console:?} {title} {id}");
                     }
                 }
