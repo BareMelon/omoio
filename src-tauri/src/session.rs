@@ -2077,7 +2077,9 @@ mod tests {
         let session = Session::default();
         let child = ping("30");
         let pid = child.id();
-        session.begin(crate::process_watch::Launched::from_child(&child), a_ps3_game());
+        // Use the same reaper as a real launch. On macOS an unreaped
+        // child still answers the signal used to check whether a PID exists.
+        session.begin(crate::process_watch::Launched::track(child), a_ps3_game());
         std::thread::scope(|both| {
             both.spawn(|| session.stop_and_wait(pid, std::time::Duration::MAX));
             both.spawn(|| session.stop_and_wait(pid, std::time::Duration::MAX));
