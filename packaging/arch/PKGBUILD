@@ -1,17 +1,20 @@
 # Maintainer: Jesse Leppens <99659321+Bobba9882@users.noreply.github.com>
 #
-# Omoio's Linux port, built from source the way its Linux workflow builds it:
-# the frontend with npm, then the desktop binary with Cargo. No release ships
-# this fork, and upstream's packages are for Windows and Ubuntu only.
+# Omoio's Linux port, built from source with Tauri's build command as its
+# Linux workflow does: npm ci, icons from the one source PNG, then tauri
+# build. No release ships this fork: its Linux workflow builds Ubuntu
+# packages, and upstream ships Windows installers only.
 
 pkgname=omoio-git
 _pkgname=omoio
 pkgver=0.6.0.r60.g18921fb
 pkgrel=1
-pkgdesc="Game library that sets up and runs PS3, Wii U, Wii, GameCube and 3DS games through RPCS3, Cemu, Dolphin and Azahar"
+pkgdesc="A native game library for PS3, Wii U, Wii, GameCube and 3DS"
 arch=('x86_64')
 url="https://omoio.app"
 license=('MIT')
+# Runtime libraries, following the deb's Depends in
+# src-tauri/tauri.linux.conf.json with Arch names.
 depends=(
   'webkit2gtk-4.1'
   'gtk3'
@@ -21,6 +24,7 @@ depends=(
   'jack'
   'libglvnd'
   'libusb'
+  # Names the graphics card from pci.ids.
   'hwdata'
 )
 makedepends=(
@@ -43,7 +47,7 @@ sha256sums=('SKIP')
 pkgver() {
   cd "$_pkgname"
   local version
-  version="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)"
+  version="$(sed -n 's/^  "version": "\([^"]*\)",$/\1/p' src-tauri/tauri.conf.json | head -n 1)"
   printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
 }
 
@@ -56,8 +60,8 @@ build() {
   cd "$_pkgname"
   # The workflow makes the icons from the one source PNG before building.
   npx tauri icon Images/Icon/omoio-icon-1024.png
-  npm run build
-  cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+  # tauri build runs the frontend build and enables the custom protocol.
+  npx tauri build --no-bundle -- --locked
 }
 
 package() {
@@ -72,6 +76,7 @@ package() {
 
   install -d "$pkgdir/usr/lib/Omoio/licences"
   install -m644 src-tauri/licences/*.txt "$pkgdir/usr/lib/Omoio/licences/"
+  install -Dm644 LICENSE "$pkgdir/usr/share/licenses/$pkgname/LICENSE"
 
   install -d "$pkgdir/usr/share/applications"
   cat > "$pkgdir/usr/share/applications/Omoio.desktop" <<EOF
