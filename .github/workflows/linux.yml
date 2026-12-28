@@ -76,6 +76,8 @@ jobs:
           NO_STRIP: true
         run: |
           set -o pipefail
+          # Cargo's restored target directory can include older installers.
+          rm -rf -- src-tauri/target/release/bundle
           # Tauri downloads AppImage helpers after compiling the application.
           # Retry a transient download failure, but surface build errors at once.
           for attempt in 1 2 3; do
@@ -87,6 +89,10 @@ jobs:
             fi
             sleep "$((attempt * 15))"
           done
+          version=$(node -p "require('./package.json').version")
+          bundle=src-tauri/target/release/bundle
+          test "$(dpkg-deb --field "$bundle"/deb/*.deb Version)" = "$version"
+          test -f "$bundle/appimage/Omoio_${version}_amd64.AppImage"
       - name: Native desktop smoke test
         run: |
           set +e
