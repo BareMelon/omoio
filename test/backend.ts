@@ -47,6 +47,8 @@ Object.assign(window, {
       if (command === "plugin:event|unlisten") return;
       called.push(command);
       const how = answers.get(command);
+      if (!how && command === "language") return "en";
+      if (!how && (command === "pad_input" || command === "close_portal_menu")) return;
       if (!how) throw `No test answers ${command}`;
       return how(args);
     },

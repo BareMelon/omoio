@@ -600,7 +600,7 @@ fn has_to_restart(app: &AppHandle, title_id: &str, way: Way) -> Result<bool, Str
 
 /// Whether the running game is one a friend can play in.
 fn is_for_friends(app: &AppHandle) -> bool {
-    app.state::<Session>().playing().is_some_and(|running| {
+    cfg!(windows) && app.state::<Session>().playing().is_some_and(|running| {
         crate::commands::game_and_emulator(app, &running.title_id).is_ok_and(|(backend, game)| {
             shown::with_friend(game.console, &game.title, crate::commands::has_portal_menu(app, backend, &game)).is_some()
         })

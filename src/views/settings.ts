@@ -69,7 +69,7 @@ function omoiosLanguage(picked: string): SettingRow {
   // list says so then, as a pick can't be picked again.
   if (picked in LANGUAGES) picked = language;
   const field = select(
-    [{ value: "windows", label: platform.os === "windows" ? t("Same as Windows") : "System" }, ...Object.entries(LANGUAGES).map(([value, label]) => ({ value, label }))],
+    [{ value: "windows", label: platform.os === "windows" ? t("Same as Windows") : t("System") }, ...Object.entries(LANGUAGES).map(([value, label]) => ({ value, label }))],
     picked
   );
   field.onchange = async () => {
@@ -106,7 +106,9 @@ async function generalPage(): Promise<HTMLElement[]> {
     listLanguages(),
   ]);
 
-  const fullscreen = row(t("Start games in fullscreen"), platform.embedded_games ? "Otherwise the game fills Omoio\'s window. F11 switches while playing." : "Games open in a separate window. Use the emulator’s shortcut to switch while playing.");
+  const fullscreen = row(t("Start games in fullscreen"), platform.embedded_games
+    ? t("Otherwise the game fills Omoio's window. F11 switches while playing.")
+    : t("Games open in a separate window. Use the emulator’s shortcut to switch while playing."));
   fullscreen.right.append(toggle(settings.start_fullscreen, setStartFullscreen));
 
   const bigPicture = row(t("Open Omoio in Big Picture"), t("For a PC under a TV. It fills the screen and works with a controller."));
@@ -240,7 +242,7 @@ async function coversPage(): Promise<HTMLElement[]> {
 /// What the menus over a game need: the button that opens them, and figure
 /// files the user already has.
 async function toysPage(): Promise<HTMLElement[]> {
-  const [places, had, name, settings] = await Promise.all([getPlaces(), figures(), menuButtonName(), getSettings()]);
+  const [places, had, name, settings] = await Promise.all([getPlaces(), figures(), platform.embedded_games ? menuButtonName() : "", getSettings()]);
 
   const menu = row(t("Menu button"), t("Opens the portal, base and Toy Pad menus while playing. So do Insert and Tab."));
   const key = document.createElement("span");
@@ -252,7 +254,9 @@ async function toysPage(): Promise<HTMLElement[]> {
   );
 
   const counted = (n: number) => plural(n, "{n} figure", "{n} figures");
-  const toys = row(t("Toy figures"), t("Figure files you already have. You don't need any, the menus make new ones."));
+  const toys = row(t("Toy figures"), platform.embedded_games
+    ? t("Figure files you already have. You don't need any, the menus make new ones.")
+    : t("Import saved figures to use with the PS3 portal menu."));
   const count = value(counted(had.length));
   toys.right.append(
     count,
@@ -298,6 +302,7 @@ async function toysPage(): Promise<HTMLElement[]> {
     t("Leaves the Legendary, holiday and other special editions out of the portal menu. The ones you've saved stay under Saved, and nothing is deleted.")
   );
   special.right.append(toggle(settings.hide_special_editions, setHideSpecialEditions));
+  if (!platform.embedded_games) return [section(null, toys.row, own.row, special.row, place.row)];
   return [section(null, menu.row, toys.row, own.row, special.row, place.row, capture.row)];
 }
 
@@ -337,11 +342,11 @@ export async function logSettings(): Promise<HTMLElement[]> {
 
 async function aboutPage(): Promise<HTMLElement[]> {
   const version = await getVersion();
-  const omoio = row("Omoio", "Install new versions from the Linux and macOS fork. Emulator updates are managed separately.");
+  const omoio = row("Omoio", t("Install new versions from the Linux and macOS fork. Emulator updates are managed separately."));
   omoio.right.append(value(version), ...updateControls());
 
-  const news = row("What's new", "In this version, and in every one before it.");
-  news.right.append(button("Fork builds", openReleases), button("See what's new", openWhatsNew));
+  const news = row(t("What's new"), t("In this version, and in every one before it."));
+  news.right.append(button(t("All releases"), openReleases), button(t("See what's new"), openWhatsNew));
 
   const icons = row(t("Icons"), t("The icons are Lucide's, used under the ISC licence."));
   const licence = document.createElement("pre");

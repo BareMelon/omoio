@@ -43,7 +43,10 @@ await server.listen();
 const profile = mkdtempSync(join(tmpdir(), "omoio-screens-"));
 const browser = spawn(
   edge,
-  ["--headless=new", "--disable-gpu", "--no-first-run", `--user-data-dir=${profile}`, `http://127.0.0.1:${server.httpServer.address().port}/pictures.html`],
+  // Headless Edge can throttle the hidden portal window while the suite
+  // is waiting for its animation frames and timers.
+  ["--headless=new", "--disable-backgrounding-occluded-windows", "--disable-background-timer-throttling",
+    "--disable-renderer-backgrounding", "--no-first-run", `--user-data-dir=${profile}`, `http://127.0.0.1:${server.httpServer.address().port}/pictures.html`],
   { stdio: "ignore" }
 );
 const late = new Promise((resolve) =>

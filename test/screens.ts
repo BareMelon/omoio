@@ -15,7 +15,7 @@ import { firmwareActions } from "../src/components/firmware";
 import { openGameSettings } from "../src/components/gameSettingsSheet";
 import { watchForHeldUp } from "../src/components/heldUpSheet";
 import { importDropped, importing, openImportSheet } from "../src/components/importSheet";
-import { startUpdateChecks, updateControls } from "../src/components/omoioUpdate";
+import { buildsFor, startUpdateChecks, updateControls } from "../src/components/omoioUpdate";
 import { watchForRealPortal } from "../src/components/realPortal";
 import { aboutStartingOver, openSaves } from "../src/components/savesSheet";
 import { openSetupIfNeeded } from "../src/components/setupSheet";
@@ -855,6 +855,8 @@ test("A low window keeps the reason and Choose in sight", async () => {
 test("Launcher downloads stay on this fork and never invoke the Windows updater", async () => {
   let opened = "";
   answer("plugin:opener|open_url", ({ url }) => { opened = url; });
+  check(buildsFor("linux") === "https://github.com/BareMelon/omoio/actions/workflows/linux.yml", "Linux packages");
+  check(buildsFor("macos") === "https://github.com/BareMelon/omoio/actions/workflows/macos.yml", "Mac packages");
   startUpdateChecks();
   const settings = onScreen(document.createElement("div"));
   settings.append(...updateControls());

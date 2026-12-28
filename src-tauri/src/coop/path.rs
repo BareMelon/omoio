@@ -1395,6 +1395,9 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(5));
         }
+        // The burst above lasts only 100 ms. A quiet route is probed
+        // every ASK_SLOW (200 ms), so allow a full interval and a tick.
+        std::thread::sleep(ASK_SLOW + TICK);
         let left = two.world.left();
         assert!(left.iter().any(|one| one.pc == 0), "it still looks for the way");
         assert_eq!((data(&left, 0), data(&left, 1)), (0, 0));

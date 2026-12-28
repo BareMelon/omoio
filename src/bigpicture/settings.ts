@@ -370,7 +370,7 @@ export function settingsScreen(kit: Kit, cap: (input: string) => string, start: 
         row("gen:covers", t("Real covers from RAWG"), t("Off"), undefined, t("Needs a free RAWG key, added in Settings on the desktop."))
       );
     }
-    rows.push(
+    if (platform.embedded_games) rows.push(
       switchRow(
         "gen:capture",
         t("Hide the figure menus from streams"),
@@ -380,7 +380,9 @@ export function settingsScreen(kit: Kit, cap: (input: string) => string, start: 
           settings.hide_menu_from_capture = next;
         },
         t("Leaves the menus out of streams and recordings. Leave it off if you play this PC over a stream.")
-      ),
+      )
+    );
+    rows.push(
       switchRow(
         "gen:own-figures",
         t("Only the game's own figures"),
