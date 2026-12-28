@@ -1,0 +1,88 @@
+# Maintainer: Jesse Leppens <99659321+Bobba9882@users.noreply.github.com>
+#
+# Omoio's Linux port, built from source the way its Linux workflow builds it:
+# the frontend with npm, then the desktop binary with Cargo. No release ships
+# this fork, and upstream's packages are for Windows and Ubuntu only.
+
+pkgname=omoio-git
+_pkgname=omoio
+pkgver=0.6.0.r60.g18921fb
+pkgrel=1
+pkgdesc="Game library that sets up and runs PS3, Wii U, Wii, GameCube and 3DS games through RPCS3, Cemu, Dolphin and Azahar"
+arch=('x86_64')
+url="https://omoio.app"
+license=('MIT')
+depends=(
+  'webkit2gtk-4.1'
+  'gtk3'
+  'sdl2-compat'
+  'systemd-libs'
+  'flatpak'
+  'jack'
+  'libglvnd'
+  'libusb'
+  'hwdata'
+)
+makedepends=(
+  'git'
+  'rust'
+  'nodejs'
+  'npm'
+  'pkgconf'
+  'cmake'
+  'patchelf'
+  'openssl'
+  'libayatana-appindicator'
+  'librsvg'
+)
+provides=("$_pkgname")
+conflicts=("$_pkgname")
+source=("$_pkgname::git+https://github.com/BareMelon/omoio.git#branch=linux-support")
+sha256sums=('SKIP')
+
+pkgver() {
+  cd "$_pkgname"
+  local version
+  version="$(sed -n 's/^version = "\(.*\)"$/\1/p' src-tauri/Cargo.toml | head -n 1)"
+  printf '%s.r%s.g%s' "$version" "$(git rev-list --count HEAD)" "$(git rev-parse --short HEAD)"
+}
+
+prepare() {
+  cd "$_pkgname"
+  npm ci --no-audit --no-fund
+}
+
+build() {
+  cd "$_pkgname"
+  # The workflow makes the icons from the one source PNG before building.
+  npx tauri icon Images/Icon/omoio-icon-1024.png
+  npm run build
+  cargo build --release --locked --manifest-path src-tauri/Cargo.toml
+}
+
+package() {
+  cd "$_pkgname"
+  install -Dm755 src-tauri/target/release/omoio "$pkgdir/usr/bin/omoio"
+
+  install -Dm644 src-tauri/icons/32x32.png "$pkgdir/usr/share/icons/hicolor/32x32/apps/omoio.png"
+  install -Dm644 src-tauri/icons/64x64.png "$pkgdir/usr/share/icons/hicolor/64x64/apps/omoio.png"
+  install -Dm644 src-tauri/icons/128x128.png "$pkgdir/usr/share/icons/hicolor/128x128/apps/omoio.png"
+  install -Dm644 src-tauri/icons/128x128@2x.png "$pkgdir/usr/share/icons/hicolor/256x256/apps/omoio.png"
+  install -Dm644 src-tauri/icons/icon.png "$pkgdir/usr/share/icons/hicolor/512x512/apps/omoio.png"
+
+  install -d "$pkgdir/usr/lib/Omoio/licences"
+  install -m644 src-tauri/licences/*.txt "$pkgdir/usr/lib/Omoio/licences/"
+
+  install -d "$pkgdir/usr/share/applications"
+  cat > "$pkgdir/usr/share/applications/Omoio.desktop" <<EOF
+[Desktop Entry]
+Categories=Game;Emulator;
+Comment=A native game library for PS3, Wii U, Wii, GameCube and 3DS
+Exec=omoio
+Icon=omoio
+Name=Omoio
+StartupWMClass=omoio
+Terminal=false
+Type=Application
+EOF
+}
