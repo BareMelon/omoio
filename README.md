@@ -1,17 +1,17 @@
 <p align="center"><img src="Images/Icon/omoio-icon.svg" width="88" alt="Omoio logo"></p>
 <h1 align="center">Omoio</h1>
 <p align="center">Your PS3, Wii U, Wii, GameCube and 3DS games in one library.<br>Press Play and Omoio sets up the emulator for you.</p>
-<p align="center"><b><a href="https://omoio.app">Download for Windows</a></b> · <a href="https://youtu.be/hGOlxon-QVM">Setup guide</a> · <a href="https://discord.gg/ghnAm5CbdP">Discord</a> · <a href="https://ko-fi.com/omoio">Ko-fi</a></p>
+<p align="center"><b><a href="https://omoio.app">Download for Windows</a></b> · <a href="https://youtu.be/8O8rlqqo-eg">Setup guide</a> · <a href="https://discord.gg/ghnAm5CbdP">Discord</a> · <a href="https://ko-fi.com/omoio">Ko-fi</a></p>
 
 **Linux and macOS fork:** this repository ports
 [Bertrram/omoio](https://github.com/Bertrram/omoio) to x86_64 Linux and macOS 15+
 on Apple Silicon and Intel. Use the [Linux guide](docs/linux.md) or
 [Mac guide](docs/macos.md) for downloads, installation and platform limits.
 Mac support is experimental, especially Intel RPCS3 runtime compatibility.
-This fork follows [Omoio 0.6.0](https://github.com/Bertrram/omoio/releases/tag/v0.6.0).
-Version 0.6.0 supports six interface languages, imports from existing emulator
-folders, Cemu graphic packs, new frame rate and texture controls,
-and the option to start over after backing up saves.
+This fork follows [Omoio 0.6.1](https://github.com/Bertrram/omoio/releases/tag/v0.6.1).
+Version 0.6.1 adds Skylanders hat tracking, Wii Remote settings, Wii U tilt
+controls, sound checks and longer save history. The platform guides describe
+hardware requirements and features that still depend on Windows.
 Get builds from [Linux Actions](https://github.com/BareMelon/omoio/actions/workflows/linux.yml)
 or [macOS Actions](https://github.com/BareMelon/omoio/actions/workflows/macos.yml).
 Install new launcher builds manually to keep using this fork.
@@ -43,15 +43,15 @@ the portal for you, so you don't need the toys or the portal.
 
 Downloaded more than 20,000 times by 27 December 2026, updates included.
 
-| [![Watch the Omoio trailer on YouTube](design/screenshots/readme/trailer.webp)](https://youtu.be/UqSZeP9NxYU) | [![Watch the setup guide on YouTube](design/screenshots/readme/guide.webp)](https://youtu.be/hGOlxon-QVM) |
+| [![Watch the Omoio trailer on YouTube](design/screenshots/readme/trailer.webp)](https://youtu.be/RJhVOgFhqJk) | [![Watch the setup guide on YouTube](design/screenshots/readme/guide.webp)](https://youtu.be/8O8rlqqo-eg) |
 |---|---|
-| **[The trailer](https://youtu.be/UqSZeP9NxYU)**<br>What Omoio does, in a minute. | **[The setup guide](https://youtu.be/hGOlxon-QVM)**<br>Every step from download to Play, in 4 minutes. |
+| **[The trailer](https://youtu.be/RJhVOgFhqJk)**<br>What Omoio does, in a minute. | **[The setup guide](https://youtu.be/8O8rlqqo-eg)**<br>Every step from download to Play, in 3 minutes. |
 
 **On this page:** [What you get](#what-you-get) · [Consoles](#consoles) · [Install](#install) · [Play with a friend](#play-with-a-friend-beta) · [Skylanders](#skylanders) · [Disney Infinity and LEGO Dimensions](#disney-infinity-and-lego-dimensions) · [Q&A](#qa) · [The plan](#the-plan) · [Build](#build)
 
 ## What you get
 
-| ![The portal menu over SWAP Force, with Blast Zone and Boom Jet on the portal](design/screenshots/readme/portal.webp) | ![The Skylanders page, with Horn Blast Whirlwind's level, gold and time played](design/screenshots/readme/figures.webp) |
+| ![The portal menu in SWAP Force, with Fire Kraken's top and Boom Jet's bottom on the portal](design/screenshots/readme/portal.webp) | ![The Skylanders page, with Horn Blast Whirlwind's level, gold and time played](design/screenshots/readme/figures.webp) |
 |---|---|
 | **A portal menu for Skylanders**<br>Pick any figure with your controller and it goes on the portal. You can mix swappers, too. | **How far each Skylander has come**<br>Level, gold, time played and upgrades, read from the file your game wrote. |
 
@@ -98,6 +98,12 @@ Downloaded more than 20,000 times by 27 December 2026, updates included.
   them.
 - A Skylanders page with every Skylander you've used: its level, gold, time
   played and upgrades, read from the file your game wrote.
+- Every hat with its picture on the same page: which you've collected, what each
+  one adds and who wears it. Omoio takes the pictures from your copy of
+  Imaginators, SuperChargers or Trap Team on Wii U, Trap Team or Giants on PS3, or Spyro's
+  Adventure on Wii when you open the page, and asks first if that needs a
+  temporary copy. Which you have it reads from your saves in Trap Team, and in
+  Spyro's Adventure on Wii.
 - The trophies of a PS3 game, the ones you have and the ones you don't, with a
   hidden one kept secret until you press it.
 - Play time for every game, and when you last played it. The library can be
@@ -129,7 +135,7 @@ Downloaded more than 20,000 times by 27 December 2026, updates included.
   Unpacked folders and .wua files work as they are, and disc images are read with
   your own keys.
 - For Wii and GameCube games, disc images play where they are, and so do a
-  disc's files unpacked into a folder. In a Wii game your pad is a Wii Remote
+  disc's files unpacked into a folder. In most Wii games your pad is a Wii Remote
   with a Nunchuk, and Dolphin's picture is sized for your screen. A game can be
   drawn with textures of your own. The five Skylanders games can be set to run
   at 60 frames a second or more. Spyro's Adventure held 60 on our PC, and the
@@ -241,10 +247,13 @@ home networks can't connect to each other, so tell us how it goes.
   that, or if they left, they press **Join again** and you let them in, without a
   new code, while the game runs and within an hour. For this you both need 0.6.0 or newer.
 
-In a Skylanders game on PS3 or Wii, you put on the figures for both of you. In
-the Wii U games, as two players, your friend can also put their own Skylanders on
-your portal, and what they earn goes home with them. This has been tried in SWAP
-Force and Imaginators.
+In a Skylanders game, as two players, your friend can put their own Skylanders on
+your portal, and what they earn goes home with them. They can also pick a new one,
+which is saved on their PC. For a new one you both need 0.6.1 or newer, and on PS3
+and Wii you need it for any of this. Put yours on first. On PS3 and Wii the game
+may not hear your controller for a second as a figure goes on. This has been tried
+in SWAP Force, Imaginators and Trap Team on Wii U, Trap Team and Giants on PS3, and
+Spyro's Adventure on Wii.
 
 You can also duel: best of three, with fully upgraded Skylanders that Omoio
 lends you both. You fight in Spyro's Adventure on Wii, Giants on PS3 and SWAP
@@ -277,7 +286,7 @@ better than the others.
 | Game | Play this one | The others |
 |---|---|---|
 | Spyro's Adventure | **Wii.** Played with the portal menu, and as both host and friend, and in duels, on one PC. Rated Perfect in Dolphin. | PS3: has the menu, but a fault in RPCS3 can freeze the picture at random. Wii U: sold in Japan only, has the menu, not tested. |
-| Giants | **PS3.** Played with the portal menu, and as both host and friend, and in duels, on one PC. Rated Playable in RPCS3. Some players get stuck after a level or after changing figures. On the European disc Omoio turns on two patches of its own against one cause. [What to do](https://omoio.app/skylanders#giants). | Wii and Wii U: have the menu, not tested. On the Wii U, only player 1 can play for now. |
+| Giants | **PS3.** Played with the portal menu, and as both host and friend, and in duels, on one PC. Rated Playable in RPCS3. Some players get stuck after a level or after changing figures. Omoio turns on patches of its own against the causes we found: two on the European disc, and from 0.6.1 a third, for changing figures, and all three on the American disc too. We haven't tested the American one. [What to do](https://omoio.app/skylanders#giants). | Wii and Wii U: have the menu, not tested. On the Wii U, only player 1 can play for now. |
 | SWAP Force | **Wii U.** Played with the portal menu, and as both host and friend, and in duels, on one PC. | PS3: played with the portal menu too. Wii: has the menu, not tested. |
 | Trap Team | **Wii U.** Played with the portal menu and its villains. Player 2 has to join with a button. [How](https://omoio.app/skylanders#trap-team). | PS3: has the menu, but the game runs poorly in RPCS3, with drops and lag. Wii: has the menu, not tested. |
 | SuperChargers | **Wii U.** Played with the portal menu. Rated Perfect in Cemu. | PS3: has the menu, not tested. Wii: a different game, SuperChargers Racing, which has the menu, not tested. |
@@ -390,7 +399,8 @@ it does in this game.
 <br>
 
 Omoio doesn't come with the figures' pictures. It reads them from your own copy
-of the game when you press Get pictures once on the game's page. In Spyro's
+of the game when you press Get pictures once on the game's page. For the game it
+takes the hats' pictures from, the Skylanders page does it by itself. In Spyro's
 Adventure on Wii the magic items and adventure packs get pictures too, small
 sprites from the game. A Wii U game imported as an unpacked folder or a .wua
 file is read as it is. A Wii U or Wii disc image can't be read as it is, so
@@ -631,7 +641,9 @@ four players. Every button is labelled with what it does on PS3, Wii U, Wii,
 GameCube and 3DS, and you change one by picking its label and pressing the new
 button. Big Picture has the same screen, used with the pad.
 
-A Wii game plays as a Wii Remote with a Nunchuk. The left stick is the
+Most Wii games play as a Wii Remote with a Nunchuk. Wii Sports, Wii Play and
+four games held sideways start without the Nunchuk, and you can choose it for
+any other game in its settings. With the Nunchuk, the left stick is the
 Nunchuk's stick, and the right stick moves the pointer. A and B are the bottom and right
 buttons, with B on the right trigger too. The Nunchuk's Z is the left button and
 the left trigger, C is the top button, and the right shoulder shakes the remote.
@@ -660,9 +672,9 @@ stays in the game, and a pad plugged in goes to the next player.
 On one PC, with up to four players. Plug both pads in before you press Play, or
 set one player to Keyboard and mouse under Controllers in Settings. In a Skylanders
 game, open the portal menu and put a second figure on the portal for player 2. In
-Trap Team on Wii U, player 2 joins first: when the game shows Join Game, press B
-on an Xbox controller, or Circle on a PlayStation one, and then put the second
-figure on. Leave Who has the GamePad, in the game's settings, on its default there.
+Trap Team and SWAP Force on Wii U, player 2 joins first: when the game shows Join,
+press B on an Xbox controller, or Circle on a PlayStation one, and then put the
+second figure on. Leave Who has the GamePad, in the game's settings, on its default.
 
 </details>
 
@@ -723,11 +735,12 @@ portal and plug it in again.
 
 In Omoio's own copy of the emulator: PS3 saves in RPCS3, Wii U saves in Cemu,
 Wii and GameCube saves in Dolphin, and 3DS saves in Azahar. Omoio copies
-them after you play and keeps the newest ten of those. Saved games on the game's
-page makes a copy at any time and puts an older one back, and reinstalling the
-emulator leaves the copies alone. **Start over** there copies the saves and then
-clears them, so the game begins as new. For PS3 games, Omoio also backs up the
-saves before every game update.
+them after you play. It keeps the newest ten of those, and the last one from
+each of the latest four days you played. Saved games on the game's page makes a
+copy at any time and puts an older one back, and reinstalling the emulator leaves
+the copies alone. **Start over** there copies the saves and then clears them, so
+the game begins as new. For PS3 games, Omoio also backs up the saves before every
+game update.
 
 </details>
 
@@ -906,8 +919,10 @@ date.
 
 - Playing with a friend, which is in beta
 - A Linux version
-- Giants on PS3, where some players get stuck. The European disc has patches against
-  one cause, and the American disc has none yet
+- Giants on PS3, where some players get stuck. Omoio turns on patches of its own
+  against the causes we found, and from 0.6.1 one of them is for changing figures and
+  the American disc gets them too. We haven't tested the American one, and some players
+  may still get stuck
 
 **Next**
 

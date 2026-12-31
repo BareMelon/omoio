@@ -2,6 +2,7 @@ import { Channel, invoke as ask, type InvokeArgs } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { said, saidAs, type LanguageId } from "./language";
 import type { CoopState, Driver, DuelPress, Place, Seat, ToPage, Turn, Way, WithFriend } from "./coop/types";
+import type { Stands } from "./coop/still";
 
 /// What Omoio refuses comes as a finished English sentence, for the player.
 const invoke = <T>(command: string, given?: InvokeArgs): Promise<T> =>
@@ -368,8 +369,8 @@ export function onGameFullscreen(handler: (on: boolean) => void): Promise<Unlist
 }
 
 /// Once a game has started, when its emulator couldn't find a player's
-/// controller, or a run's figure couldn't be saved. The message is worded for
-/// the person playing.
+/// controller, a run's figure couldn't be saved, or a toy's menu couldn't be
+/// opened. The message is worded for the person playing.
 export function onPadNotFound(handler: (message: string) => void): Promise<UnlistenFn> {
   return listen<string>("pad-not-found", (event) => handler(said(event.payload)));
 }
@@ -664,6 +665,15 @@ export async function slowSteps(titleId: string): Promise<Slow> {
 /// Does what the button of that row says.
 export async function slowChange(titleId: string, id: string): Promise<Slow> {
   return slowSaid(await invoke("slow_change", { titleId, id }));
+}
+
+/// "No sound?" (src-tauri/src/no_sound.rs), answered as "Runs slowly?" is.
+export async function soundSteps(titleId: string): Promise<Slow> {
+  return slowSaid(await invoke("sound_steps", { titleId }));
+}
+
+export async function soundChange(titleId: string, id: string): Promise<Slow> {
+  return slowSaid(await invoke("sound_change", { titleId, id }));
 }
 
 /// How many bytes of the graphics made ready for a game can be cleared.
@@ -1668,6 +1678,13 @@ export interface ControllerView {
   switch_2: boolean;
   /// The pads plugged in whose buttons Omoio may read as others.
   in_doubt: { name: string; eight_bit_do: boolean }[];
+  /// A controller keeps leaving Windows and coming back.
+  dropping: boolean;
+  /// Which players use their own Wii Remote in Wii games. Null without
+  /// Dolphin.
+  own_remotes: boolean[] | null;
+  /// Windows has a Bluetooth radio for those remotes.
+  bluetooth: boolean;
 }
 
 export function controllerView(titleId: string): Promise<ControllerView> {
@@ -1677,6 +1694,11 @@ export function controllerView(titleId: string): Promise<ControllerView> {
 /// Whether Steam is open, which can keep a pad to itself.
 export function steamRunning(): Promise<boolean> {
   return invoke("steam_running");
+}
+
+/// `number` is the player, counted from 1.
+export function setOwnRemote(number: number, own: boolean): Promise<void> {
+  return invoke("set_own_remote", { number, own });
 }
 
 export function setUpController(titleId: string): Promise<void> {
@@ -1943,6 +1965,12 @@ export function portalLoad(slot: number, figure: string): Promise<string[]> {
   return invoke("portal_load", { slot, figure });
 }
 
+/// Both halves of a swapper at once, each with its slot. After an error the
+/// first may be on.
+export function portalLoadHalves(halves: [slot: number, figure: string][]): Promise<string[]> {
+  return invoke("portal_load_halves", { halves });
+}
+
 /// A friend's figures on the running game's portal, for their pictures. By
 /// name they are in what the other portal calls give: "Mia's Spyro".
 export function portalGuests(): Promise<{ slot: number; id: number; variant: number }[]> {
@@ -2011,8 +2039,6 @@ export interface Offer extends Character {
   edition: Edition | null;
   /// A special edition that looks like the ordinary figure in the game.
   same_look: boolean;
-  /// The name on a trap's box, which Dolphin's list calls something else.
-  box_name: string | null;
 }
 
 /// The special editions: made for a day of the year, Legendary, with a look
@@ -2066,6 +2092,12 @@ export function portalMadeFigures(): Promise<MadeFigures> {
 /// figure's file.
 export function portalCreate(slot: number, character: Character): Promise<{ names: string[]; path: string }> {
   return invoke("portal_create", { slot, character });
+}
+
+/// `portalCreate`, with the figure off the portal afterwards. The slot has to
+/// be free. `null` when the emulator would need its windows for all of it.
+export function portalMake(slot: number, character: Character): Promise<{ names: string[]; path: string } | null> {
+  return invoke("portal_make", { slot, character });
 }
 
 /// The pad button that opens the portal menu while a Skylanders game runs,
@@ -2245,6 +2277,54 @@ export function figurePictures(titleId?: string): Promise<FigurePictures> {
   return invoke("figure_pictures", { titleId: titleId ?? null });
 }
 
+/// What a hat adds to each stat, 0 where it adds nothing.
+export interface HatBonuses {
+  critical: number;
+  armor: number;
+  speed: number;
+  elemental: number;
+}
+
+/// Every hat read from the player's games, by number.
+export interface SkylanderHats {
+  hats: {
+    id: number;
+    name: string;
+    /// The file with its picture, from the newest game that has one.
+    picture: string | null;
+    /// The games read that have it, the newest first.
+    games: SkylandersGame[];
+    /// What it does in each of those, where that was read.
+    read: { game: SkylandersGame; bonuses: HatBonuses }[];
+  }[];
+  /// The names of all the hats Omoio knows, by number, read or not.
+  names: Record<number, string>;
+  /// The games in the library with hats to read, newer than those read, the
+  /// newest first. The next is for when that one can't be read.
+  read_from: { title_id: string; title: string }[];
+  /// The newest left out of those because its disc image is encrypted.
+  locked: string | null;
+}
+
+export function skylanderHats(): Promise<SkylanderHats> {
+  return invoke("skylander_hats");
+}
+
+/// The hats collected in one of the player's games, from its own saves.
+export interface CollectedHats {
+  game: SkylandersGame;
+  /// Null when it hasn't been saved in, or its saves can't tell. A hat in
+  /// neither list is one they say nothing sure about.
+  collected: { has: number[]; lacks: number[] } | null;
+  /// Every save of it could be read.
+  whole: boolean;
+}
+
+/// The newest game first.
+export function collectedHats(): Promise<CollectedHats[]> {
+  return invoke("collected_hats");
+}
+
 /// A Skylander the player has used, and how far it has come, read from its
 /// own file. Whatever isn't known for certain is null.
 export interface UsedSkylander {
@@ -2273,6 +2353,12 @@ export interface UsedSkylander {
   } | null;
   nickname: string | null;
   hat: string | null;
+  hat_id: number | null;
+  /// What its hat adds, once a game's hats have been read. `from` is the game
+  /// that says so, when it isn't the one the figure was last used in.
+  hat_does: { bonuses: HatBonuses; from: SkylandersGame | null } | null;
+  /// The file with its hat's picture, from the newest game that has one.
+  hat_picture: string | null;
   hero_points: number | null;
   /// Year, month and day.
   last_used: [number, number, number] | null;
@@ -2353,6 +2439,12 @@ export type GotPictures = { pictures: number } | { copy: { need: number; free: n
 /// `copy`, the user has agreed to a temporary copy being made first.
 export function getFigurePictures(titleId: string, copy = false): Promise<GotPictures> {
   return invoke("get_figure_pictures", { titleId, copy });
+}
+
+/// Whether Omoio may do that without being asked: not beside a game, an open
+/// emulator or an install.
+export function mayReadByItself(): Promise<boolean> {
+  return invoke("may_read_by_itself");
 }
 
 export function stopFigurePictures(): Promise<void> {
@@ -2925,6 +3017,11 @@ export function visitLine(delayMs: number): Promise<void> {
   return invoke("visit_line", { delayMs });
 }
 
+/// The host's picture stands still though the line is there, or moves again.
+export function visitStands(stands: Stands): Promise<void> {
+  return invoke("visit_stands", { stands });
+}
+
 export function visitAskTurn(): Promise<void> {
   return invoke("visit_ask_turn");
 }
@@ -2937,12 +3034,37 @@ export function visitGiveBack(): Promise<void> {
 export interface OwnFigure {
   path: string;
   name: string;
+  id: number;
+  variant: number;
   element: FigureElement | null;
+  kind: FigureKind;
   picture: string | null;
 }
 
 export function visitFigures(): Promise<OwnFigure[]> {
   return invoke("visit_figures");
+}
+
+/// A character the host's emulator makes a new figure of.
+export interface OfferedFigure {
+  id: number;
+  variant: number;
+  name: string;
+  element: FigureElement | null;
+  kind: FigureKind;
+  half: "top" | "bottom" | null;
+  same_look: boolean;
+  picture: string | null;
+}
+
+/// Those in `list`, as the host named them, that this player can pick in that game.
+export function visitOffers(console: Console, title: string, list: { name: string; id: number; variant: number }[]): Promise<OfferedFigure[]> {
+  return invoke("visit_offers", { console, title, list });
+}
+
+/// Gets a new one, saves it among this player's own and puts it on.
+export function visitMake(character: { name: string; id: number; variant: number }): Promise<void> {
+  return invoke("visit_make", { character });
 }
 
 /// Every change of the duel is told over the page's channel (`duel`).

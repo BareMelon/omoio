@@ -908,9 +908,6 @@ pub struct Offer {
     pub edition: Option<Edition>,
     /// A special edition that looks like the ordinary figure in the game.
     pub same_look: bool,
-    /// The name on a trap's box, which it is searched by too: Dolphin's list
-    /// names traps by element and shape, "Air Hourglass" for Tempest Timer.
-    pub box_name: Option<&'static str>,
     /// What a SuperChargers trophy unlocks, left out for every other figure.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub unlocks: Option<&'static vehicles::Trophy>,
@@ -933,7 +930,6 @@ fn offer(character: Character) -> Offer {
         casing: imaginators::crystal(id, variant).map(|crystal| crystal.casing),
         edition: editions::edition(id, variant),
         same_look: editions::same_look(id, variant),
-        box_name: traps::box_name(id, variant),
         unlocks: vehicles::trophy(id),
         character,
     }
@@ -942,7 +938,11 @@ fn offer(character: Character) -> Offer {
 /// The characters `game` reads on `console`, each with its element and
 /// kind. Every one when the game isn't known, but for Nintendo's figures
 /// away from the Wii U and the Wii. A figure made from an offer carries the game's own
-/// variant, so a trap Cemu lists wrongly is made right.
+/// variant, so a trap Cemu lists wrongly is made right, and a trap has the
+/// name on its box, whatever the list calls it. The portal has to call it
+/// that too, or the menu doesn't know it is on: Cemu's and RPCS3's lists
+/// have those names, and Dolphin's are changed in backends/dolphin/portal.rs
+/// (`shown`).
 ///
 /// Imaginators also gets every Creation Crystal, which no emulator's list
 /// has (Cemu 2.6). One a later list has is offered once, under the list's
@@ -965,6 +965,7 @@ pub fn offers(characters: Vec<Character>, game: Option<Game>, console: Console) 
         .map(|character| {
             let name = named(&character.name);
             let variant = game_variant(&name, character.id, character.variant);
+            let name = traps::box_name(character.id, variant).map_or(name, str::to_string);
             offer(Character { name, id: character.id, variant })
         })
         .collect();
@@ -1445,14 +1446,14 @@ mod tests {
     }
 
     #[test]
-    fn a_trap_is_offered_with_the_name_on_its_box_beside_dolphins() {
+    fn a_trap_is_offered_by_the_name_on_its_box() {
         let list = vec![
             Character { name: "Air Hourglass".into(), id: 212, variant: 0x300E },
             Character { name: "Whirlwind".into(), id: 0, variant: 0 },
         ];
         let offered = offers(list, Some(Game::TrapTeam), Console::Wii);
-        assert_eq!((offered[0].character.name.as_str(), offered[0].box_name), ("Air Hourglass", Some("Tempest Timer")));
-        assert_eq!(offered[1].box_name, None);
+        let names: Vec<_> = offered.iter().map(|each| each.character.name.as_str()).collect();
+        assert_eq!(names, ["Tempest Timer", "Whirlwind"]);
     }
 
     #[test]
@@ -1806,6 +1807,23 @@ mod tests {
             let json = serde_json::to_value(offers(list.clone(), Some(game), Console::WiiU)).unwrap();
             for offer in json.as_array().unwrap() {
                 assert!(offer["battle_class"].is_null() && offer["casing"].is_null(), "{offer}");
+            }
+        }
+    }
+
+    /// A friend's Omoio makes its offers of the host's, and asks for one by
+    /// the numbers it has then.
+    #[test]
+    fn offers_made_of_offers_have_the_same_numbers() {
+        let listed = WRONG_VARIANTS.iter().map(|&(name, id, variant, _)| Character { name: name.to_string(), id, variant });
+        let items = ITEM_VARIANTS.iter().map(|&(name, id, _)| Character { name: name.to_string(), id, variant: 0 });
+        let list = editions::completed(listed.chain(items).collect(), None);
+        for console in [Console::Ps3, Console::WiiU, Console::Wii] {
+            for game in [Game::Spyro, Game::Giants, Game::SwapForce, Game::TrapTeam, Game::SuperChargers, Game::Imaginators] {
+                let numbers = |offers: &[Offer]| offers.iter().map(|offer| (offer.character.id, offer.character.variant)).collect::<Vec<_>>();
+                let hosts = offers(list.clone(), Some(game), console);
+                let friends = offers(hosts.iter().map(|offer| offer.character.clone()).collect(), Some(game), console);
+                assert_eq!(numbers(&hosts), numbers(&friends), "{game:?} on {console:?}");
             }
         }
     }

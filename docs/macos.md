@@ -37,6 +37,26 @@ profiles, compatibility entries and bundled patches/graphics mods are integrated
 For Skylanders, use Dolphin's own **Tools > Emulated USB Devices > Skylanders
 Portal** menu. Its main window stays available for Skylanders games.
 
+## Omoio 0.6.1
+
+- **Skylanders → Hats** shows names, hats worn by figures and collection
+  progress from supported Trap Team and Wii Spyro's Adventure saves.
+  Automatic picture and bonus extraction still needs the Windows helper.
+- Cemu can use motion sensors on supported SDL controllers. For games such
+  as Giants, a controller without a gyroscope can tilt with the right stick.
+  Global mouse tilt is unavailable. Omoio also maps older Logitech Dual
+  Action controllers for Cemu and Dolphin.
+- **Settings → Controllers** can select a real Wii Remote in Dolphin.
+  Bluetooth access is required. Remote pairing, tilt and older controllers
+  still need testing on physical hardware.
+- Guests can switch between a controller and the keyboard while the game
+  window has focus. Joining is experimental. Hosting and the automatic
+  in-game portal still require Windows.
+- **No sound?** reads the Mac's output volume when available and opens
+  Sound settings. It leaves the system volume and app volumes unchanged.
+- Save backups keep the newest ten copies plus the last copy from each of
+  the four most recent days played. Reconnected drives are checked again.
+
 ## Omoio 0.6.0
 
 - In **Settings → Emulators**, bring over games, saves, trophies and figures

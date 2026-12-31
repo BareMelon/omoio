@@ -50,6 +50,16 @@ pub fn update(keys: Vec<String>, buttons: u8, dx: i32, dy: i32, wheel: i32) {
     }
 }
 
+/// Only use input from the focused guest window, including while a controller
+/// is selected. Checking held keys must not consume mouse movement.
+pub fn held<'a>(keys: impl Iterator<Item = &'a str>) -> u64 {
+    let input = INPUT.lock().unwrap();
+    let Some(state) = input.as_ref().filter(|_| crate::platform::focus::visit()) else { return 0 };
+    keys.take(64).enumerate()
+        .filter(|(_, key)| crate::core::keys::scan_code(key).is_some_and(|scan| state.keys.contains(&scan)))
+        .fold(0, |mask, (n, _)| mask | (1 << n))
+}
+
 pub fn take() -> Snapshot {
     let mut input = INPUT.lock().unwrap();
     let Some(snapshot) = input.as_mut() else {
@@ -66,13 +76,16 @@ fn guest_input_needs_focus_and_is_released_on_blur() {
     let reader = guest();
     crate::platform::focus::changed(crate::coop::VISIT, true);
     update(vec!["KeyA".into(), "Unknown".into()], 1, 10, 0, -1);
+    assert_eq!(held(["KeyB", "KeyA"].into_iter()), 2);
     let read = take();
     assert_eq!(read.keys.len(), 1);
     assert_eq!((read.buttons, read.dx, read.wheel_up), (1, 10, 1));
     assert_eq!(take().dx, 0);
     crate::platform::focus::changed(crate::coop::VISIT, false);
+    assert_eq!(held(["KeyA"].into_iter()), 0);
     assert_eq!(take(), Snapshot::default());
     update(vec!["KeyA".into()], 1, 10, 0, -1);
+    assert_eq!(held(["KeyA"].into_iter()), 0);
     assert_eq!(take(), Snapshot::default());
     reader.stop();
 }

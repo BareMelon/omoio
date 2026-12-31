@@ -62,6 +62,17 @@ pub(crate) struct Trouble {
     pub fails: Option<u8>,
     /// How many times more a figure isn't let go of.
     pub holds_on: usize,
+    /// What the emulator can make, and why it doesn't after all.
+    pub makes: Vec<Character>,
+    pub cant_make: Option<Why>,
+    /// It makes one by putting it on in the friend's name, and the game writes
+    /// this to it at once.
+    pub made_on: Option<u8>,
+    /// One it made can't be read until it is off. This is what is in it then.
+    pub locks: bool,
+    pub locked: Option<Vec<u8>>,
+    /// How long making one takes.
+    pub takes: Duration,
 }
 
 impl Fake {
@@ -115,7 +126,35 @@ impl Portal for Fake {
         if self.holds(slot, file) {
             self.take(slot);
         }
+        if let Some(figure) = self.trouble().locked.take() {
+            std::fs::write(file, figure).unwrap();
+        }
         Ok(())
+    }
+    fn characters(&self) -> Vec<Character> {
+        self.trouble().makes.clone()
+    }
+    fn make(&mut self, character: &Character, file: &Path) -> Result<Option<On>, Why> {
+        assert!(!file.exists(), "over a file that is there");
+        std::thread::sleep(self.trouble().takes);
+        let mut figure = made(character.id, character.variant);
+        let made_on = self.trouble().made_on;
+        if let Some(mark) = made_on {
+            figure[0x80] = mark;
+        }
+        if self.trouble().locks {
+            std::fs::write(file, []).unwrap();
+            self.trouble().locked = Some(figure.to_vec());
+        } else {
+            std::fs::write(file, figure).unwrap();
+        }
+        if let Some(why) = self.trouble().cant_make {
+            return Err(why);
+        }
+        if made_on.is_none() {
+            return Ok(None);
+        }
+        Portal::put(self, file, character.id, character.variant).map(Some)
     }
     fn all(&self) -> Vec<Slot> {
         let all = self.0.lock().unwrap();
@@ -559,4 +598,226 @@ fn one_that_may_be_on_comes_off_again_with_what_it_earned() {
     }
     assert_eq!(one.portal.all().len(), 1);
     assert!(one.said().first() == Some(&version(1, 2, true, &played(&figure, 3))));
+}
+
+fn character(id: u16) -> Character {
+    Character { name: format!("Figure {id}"), id, variant: 0 }
+}
+
+#[test]
+fn a_new_figure_is_made_for_the_friend_and_nothing_of_it_stays() {
+    let mut one = Try::new("makes");
+    one.portal.trouble().makes = vec![character(4), character(18)];
+    one.wait(0);
+    assert!(one.said() == [FromHost::Characters { part: 1, of: 1, list: vec![character(4), character(18)] }]);
+    one.wait(5_000);
+    assert!(one.said().is_empty(), "told once");
+
+    one.visitors.make(1, 18, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 1, figure: bytes(made(18, 0)) }]);
+    assert!(one.all_files().is_empty(), "it is the friend's alone");
+    assert_eq!(one.portal.all().len(), 1, "and goes on once they put it on");
+
+    // Putting it on right after isn't too fast, and another one is.
+    one.visitors.put(2, trip(2), bytes(made(18, 0)), one.now);
+    assert_eq!(one.answer(), Ok(1));
+    one.visitors.make(3, 4, 0, one.now);
+    assert!(one.said() == [FromHost::No { ask: 3, why: Why::TooFast }]);
+
+    // On a new connection the friend is told again.
+    one.visitors.again();
+    one.wait(0);
+    assert!(one.said().iter().any(|word| matches!(word, FromHost::Characters { .. })));
+}
+
+#[test]
+fn only_what_the_friend_was_told_of_is_made() {
+    let mut one = Try::new("makes-only");
+    one.portal.trouble().makes = vec![character(4)];
+    one.visitors.make(1, 4, 0, one.now);
+    one.wait(1_000);
+    one.said();
+    one.visitors.make(2, 5, 0, one.now);
+    one.wait(1_000);
+    one.visitors.make(3, 4, 7, one.now);
+    one.wait(1_000);
+    one.portal.trouble().cant_make = Some(Why::DuelOn);
+    one.visitors.make(4, 4, 0, one.now);
+    let no = |ask, why| FromHost::No { ask, why };
+    assert!(one.said() == [no(2, Why::NotAFigure), no(3, Why::NotAFigure), no(4, Why::DuelOn)]);
+    assert!(one.all_files().is_empty(), "half a figure stays behind");
+}
+
+/// RPCS3 and Dolphin put a figure on to make it.
+#[test]
+fn one_that_was_on_to_be_made_stays_on_for_its_owner() {
+    let mut one = Try::new("makes-on");
+    *one.portal.trouble() = Trouble { makes: vec![character(4), character(211)], made_on: Some(0), ..Trouble::default() };
+    one.wait(0);
+    one.said();
+    one.visitors.make(1, 4, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 1, figure: bytes(made(4, 0)) }]);
+    // On a new connection the same one is asked for again.
+    one.visitors.make(1, 4, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 1, figure: bytes(made(4, 0)) }]);
+    assert_eq!(one.portal.all().len(), 2);
+    let there = one.portal.all();
+    one.put(9, &bytes(made(4, 0)));
+    assert_eq!(one.answer(), Ok(1));
+    assert!(one.portal.all() == there, "never off in between");
+    one.game_writes(&played(&bytes(made(4, 0)), 6));
+    one.wait(200);
+    one.wait(1_000);
+    assert!(one.said() == [version(9, 1, false, &played(&bytes(made(4, 0)), 6))]);
+    one.visitors.off(&trip(9), one.now);
+    one.said();
+    one.have(9, 2);
+    assert!(one.said() == [FromHost::Gone { trip: trip(9) }]);
+    assert!(one.all_files().is_empty() && one.portal.all().len() == 1);
+
+    // Nobody puts it on.
+    one.wait(1_000);
+    one.visitors.make(10, 4, 0, one.now);
+    one.wait(9_000);
+    assert_eq!(one.portal.all().len(), 2);
+    one.wait(2_000);
+    assert!(one.portal.all().len() == 1 && one.all_files().is_empty());
+    // The host took it off before its owner put it on.
+    one.visitors.make(11, 4, 0, one.now);
+    one.portal.take(1);
+    one.put(12, &bytes(made(4, 0)));
+    assert_eq!(one.portal.all().len(), 2);
+    assert_eq!(one.files().len(), 1);
+    one.visitors.off(&trip(12), one.now);
+    one.have(12, 3);
+    one.said();
+    assert!(one.all_files().is_empty());
+
+    // The friend's own trap made way, and goes home with what it earned.
+    let trap = bytes(made(210, 0));
+    one.put(2, &trap);
+    one.game_writes(&played(&trap, 5));
+    one.said();
+    one.visitors.make(3, 211, 0, one.now);
+    assert!(one.said() == [version(2, 4, true, &played(&trap, 5)), FromHost::Made { ask: 3, figure: bytes(made(211, 0)) }]);
+    one.have(2, 4);
+    one.said();
+    one.wait(11_000);
+
+    // The game had begun on it, and goes on.
+    one.portal.trouble().made_on = Some(9);
+    one.wait(2_000);
+    one.visitors.make(4, 4, 0, one.now);
+    let begun = played(&bytes(made(4, 0)), 9);
+    assert!(one.said() == [FromHost::Made { ask: 4, figure: begun.clone() }]);
+    let there = one.portal.all();
+    // It is nobody's yet, so it has no note.
+    std::fs::write(&one.all_files()[0], played(&begun, 10).0.as_slice()).unwrap();
+    one.put(13, &begun);
+    assert_eq!(one.answer(), Ok(1));
+    assert!(one.portal.all() == there, "never off in between");
+    one.wait(200);
+    one.wait(1_000);
+    assert!(one.said() == [version(13, 5, false, &played(&begun, 10))]);
+    one.visitors.off(&trip(13), one.now);
+    one.said();
+    one.have(13, 6);
+    one.said();
+    assert!(one.all_files().is_empty());
+
+    // The emulator keeps it, and is asked until it lets go.
+    one.portal.trouble().holds_on = 2;
+    one.wait(2_000);
+    one.visitors.make(5, 4, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 5, figure: begun }]);
+    assert_eq!(one.portal.all().len(), 2);
+    one.visitors.end(false, one.now);
+    assert!(!one.visitors.is_home(false), "not over while it is on");
+    one.wait(5_000);
+    one.wait(5_000);
+    assert!(one.portal.all().len() == 1 && one.all_files().is_empty() && one.visitors.is_home(false));
+    assert!(one.said().is_empty(), "nobody is owed it");
+}
+
+/// Dolphin's: it comes off to be read, and goes on again as its owner's.
+#[test]
+fn one_that_cant_be_read_while_it_is_on_comes_off_for_its_owner() {
+    let mut one = Try::new("makes-locked");
+    *one.portal.trouble() = Trouble { makes: vec![character(4)], made_on: Some(0), locks: true, ..Trouble::default() };
+    one.wait(0);
+    one.said();
+    one.visitors.make(1, 4, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 1, figure: bytes(made(4, 0)) }]);
+    assert!(one.portal.all().len() == 1 && one.all_files().is_empty());
+    one.put(2, &bytes(made(4, 0)));
+    assert_eq!(one.answer(), Ok(1));
+    assert!(one.portal.all().len() == 2 && one.files().len() == 1);
+
+    // Dolphin doesn't let go of it at first.
+    one.portal.trouble().holds_on = 1;
+    one.wait(2_000);
+    one.visitors.make(3, 4, 0, one.now);
+    assert!(one.said() == [FromHost::No { ask: 3, why: Why::Failed }]);
+    one.wait(5_000);
+    assert!(one.portal.all().len() <= 2 && one.files().len() <= 1, "only the friend's own is left");
+}
+
+/// One made through a window takes longer than two have to be apart.
+#[test]
+fn those_asked_for_while_one_is_made_are_too_fast() {
+    let mut one = Try::new("makes-queue");
+    let takes = MAKES_APART + Duration::from_millis(100);
+    *one.portal.trouble() = Trouble { makes: vec![character(4)], takes, ..Trouble::default() };
+    one.wait(0);
+    one.said();
+    one.visitors.make(1, 4, 0, one.now);
+    assert!(one.said() == [FromHost::Made { ask: 1, figure: bytes(made(4, 0)) }]);
+    one.now += takes;
+    for ask in 2..5 {
+        one.visitors.make(ask, 4, 0, one.now);
+        assert!(one.said() == [FromHost::No { ask, why: Why::TooFast }]);
+    }
+}
+
+#[test]
+fn the_end_is_seen_before_what_was_asked_for_first_is_done() {
+    let make = |ask| Job::Make { ask, id: 4, variant: 0 };
+    let is_make = |job: &Result<Job, RecvTimeoutError>, nth| matches!(job, Ok(Job::Make { ask, .. }) if *ask == nth);
+    let (jobs, asked) = channel();
+    let mut waiting = VecDeque::new();
+    for ask in 1..4 {
+        jobs.send(make(ask)).unwrap();
+    }
+    let (job, ends) = next_job(&asked, &mut waiting);
+    assert!(is_make(&job, 1) && !ends);
+    jobs.send(Job::End { stopping: false, hears: true }).unwrap();
+    for ask in 2..4 {
+        let (job, ends) = next_job(&asked, &mut waiting);
+        assert!(is_make(&job, ask) && ends, "{ask}");
+    }
+    assert!(matches!(next_job(&asked, &mut waiting), (Ok(Job::End { .. }), false)));
+
+    jobs.send(make(4)).unwrap();
+    drop(jobs);
+    let (job, ends) = next_job(&asked, &mut waiting);
+    assert!(is_make(&job, 4) && ends, "nobody is there to end it");
+    assert!(matches!(next_job(&asked, &mut waiting), (Err(RecvTimeoutError::Disconnected), true)));
+}
+
+#[test]
+fn a_long_list_fits_in_what_a_friend_reads() {
+    let mut one = Try::new("makes-many");
+    let long = |id| Character { name: "\"".repeat(LONGEST_NAME), id, variant: u16::MAX };
+    one.portal.trouble().makes = (0..150).map(long).chain([Character { name: "x".repeat(LONGEST_NAME + 1), id: 4, variant: 0 }]).collect();
+    one.wait(0);
+    let said = one.said();
+    assert_eq!(said.len(), 3);
+    let mut heard = 0;
+    for (at, word) in (1..).zip(&said) {
+        let FromHost::Characters { part, of, list } = word else { panic!("not the list") };
+        assert_eq!((*part, *of), (at, 3));
+        heard += list.len();
+        assert!(crate::core::coop::words::from_host(&serde_json::to_string(word).unwrap()).is_some());
+    }
+    assert_eq!(heard, 150);
 }

@@ -25,7 +25,6 @@ import {
   removeGame,
   revealFolder,
   startModes,
-  stopFigurePictures,
   CONSOLE_SHORT,
   EMULATOR_OF,
   type Game,
@@ -35,7 +34,7 @@ import {
 } from "../api";
 import { addListing } from "./addListing";
 import { fitCovers, pictureOf, placeholderArt, showBehind } from "./art";
-import { copyOffered, figureRead, followRead, gigabytes, readFigures } from "./figureRead";
+import { copyOffered, figureRead, followRead, gigabytes, readFigures, stopFigures } from "./figureRead";
 import { icon, type IconName } from "./icons";
 import { openHost } from "../coop/screen";
 import { PLAY_WITH } from "../coop/words";
@@ -50,7 +49,7 @@ import { modeLine } from "./modeLine";
 import { pickMode } from "./modesSheet";
 import { openPacks, packCount } from "./packsSheet";
 import { openSaves } from "./savesSheet";
-import { openSlow } from "./slowSheet";
+import { openHelp, SLOW, SOUND } from "./slowSheet";
 import { PLAY, startsWith } from "./startGame";
 import { hasTrophies, TROPHIES_UNREAD, trophyNote, trophyPicture, trophyProgress } from "../trophies";
 import { openToyGuide } from "./toyGuide";
@@ -347,6 +346,7 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
           <div class="d-list" id="detail-list">
             ${listRow("settings", "settings-2", t("Game settings"), t("Picture, sound and speed, for this game only"))}
             ${listRow("slow", "gauge", t("Runs slowly?"), t("What can make it lighter on this PC"))}
+            ${listRow("sound", "volume-2", t("No sound?"), platform.os === "windows" ? t("Whether Windows lets this game be heard") : t("Check the output volume and speakers"))}
             ${listRow("language", "languages", t("Game language"), t("One choice for every game, in Settings"))}
             ${listRow("packs", "puzzle", t("Community packs"), t("Fixes and extras other players made"))}
             ${listRow("update", "refresh-cw", t("Game version"), t("Look for official updates"))}
@@ -409,7 +409,6 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
   ] as const) {
     if (!on) body.querySelector(`#detail-${id}`)?.classList.add("gone");
   }
-  if (!offers.updates && !offers.saves && !offers.settings && !offers.packs) list.classList.add("gone");
   const settingsTop = body.querySelector<HTMLButtonElement>("#detail-settings-top")!;
   const controls = body.querySelector<HTMLButtonElement>("#detail-controls")!;
   settingsTop.classList.toggle("gone", !offers.settings || !game.set_up);
@@ -619,7 +618,7 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
         draw();
       })
       .catch(() => {});
-    pictures.onclick = () => void (figureRead(game.title_id).running ? stopFigurePictures() : readFigures(game.title_id));
+    pictures.onclick = () => void (figureRead(game.title_id).running ? stopFigures(game.title_id) : readFigures(game.title_id, copyOffered(figureRead(game.title_id))));
   }
   pressPlay = startsWith(play, note, game);
   body.querySelector(".playbar")!.after(modeLine(game, play, pressPlay, true));
@@ -844,10 +843,11 @@ function fill(body: HTMLElement, words: HTMLElement, game: Game): void {
   });
   settingsRow.onclick = settingsTop.onclick = openSettings;
   body.querySelector<HTMLButtonElement>("#detail-slow")!.onclick = () =>
-    openSlow(game.title_id, openSettings, () => {
+    openHelp(SLOW, game.title_id, openSettings, () => {
       void showSettingsCount();
       if (offers.packs) void showPackCount();
     });
+  body.querySelector<HTMLButtonElement>("#detail-sound")!.onclick = () => openHelp(SOUND, game.title_id, openSettings, () => {});
 
   // One choice for every game, so the row shows it and opens it in Settings.
   const showLanguage = async () => {

@@ -591,7 +591,9 @@ fn mouse_aim_option() -> crate::core::game_settings::Setting {
         hint: "What moving the mouse turns when you play on the keyboard and mouse. Left on default, it is \
                the left stick in Skylanders, whose right stick has nothing to do, and the stick your layout \
                gives it in other games. If the mouse doesn't aim something, such as a cannon, try the other \
-               stick. Tilt works in games played on the GamePad."
+               stick. GamePad tilt leans the GamePad the way the mouse goes and leaves it so until the mouse \
+               goes back, for puzzles you tilt. GamePad turn points it, for aiming. Both work only in games \
+               played on the GamePad."
             .to_string(),
         kind: "choice".to_string(),
         choices: &crate::keyboard_pad::AIM_CHOICES,
@@ -615,8 +617,8 @@ fn gamepad_option() -> crate::core::game_settings::Setting {
         hint: "The other players have a Wii U Pro Controller. Left on default, player 1 has the GamePad, \
                except in Skylanders Trap Team, where nobody does because its language screen doesn't \
                answer the GamePad's buttons. Leave it so there: when the game shows Join Game, player 2 \
-               presses B on an Xbox controller, or Circle on a PlayStation one. If another \
-               game doesn't answer a player, try another."
+               presses B on an Xbox controller, Circle on a PlayStation one or E on the keyboard. \
+               If another game doesn't answer a player, try another."
             .to_string(),
         kind: "choice".to_string(),
         choices: &controllers::GAMEPAD_CHOICES,
@@ -1664,7 +1666,7 @@ impl super::EmulatorBackend for Cemu {
             // Cemu reads no mouse, but the pad Omoio serves it for a keyboard
             // player turns a stick with the mouse (controllers.rs,
             // `Reader::Dsu`).
-            mouse_aims: true,
+            mouse_aims: cfg!(windows),
             // Cemu emulates the Infinity Base and the Toy Pad beside the
             // portal (`tune_settings`), and Omoio fills them through the
             // portal server alone (infinity.rs, toypad.rs). A Cemu without
@@ -1868,7 +1870,7 @@ impl super::EmulatorBackend for Cemu {
         packs::apply(app);
         // Cemu asks for a served pad only as it starts.
         let aim = crate::keyboard_pad::Aim::for_game(mouse_aim(app, game).as_deref(), &game.title);
-        super::friend::serve_pads(app, &game.title_id, Some(aim))
+        super::friend::serve_pads(app, &game.title_id, Some(aim), gamepad_only(app, game))
     }
 
     /// Cemu's main window, once its title says a game is loading or running.
@@ -1964,10 +1966,12 @@ impl super::EmulatorBackend for Cemu {
         if !one_player {
             options.push(gamepad_option());
         }
-        options.push(mouse_aim_option());
+        if cfg!(windows) {
+            options.push(mouse_aim_option());
+        }
         options.push(vsync_option());
         let mut chosen = game_profile::read(&install_dir(app)?, &title_id);
-        if let Some(aim) = mouse_aim(app, game) {
+        if let Some(aim) = mouse_aim(app, game).filter(|_| cfg!(windows)) {
             chosen.insert(MOUSE_AIM.to_string(), aim);
         }
         let own = settings_file(app).map(|file| Settings::load(&file)).unwrap_or_default();
@@ -2000,6 +2004,7 @@ impl super::EmulatorBackend for Cemu {
             return if chosen.is_empty() { Ok(()) } else { Err(NOT_PLAYED_YET.to_string()) };
         };
         let mut chosen = chosen.clone();
+        #[cfg(windows)]
         let aim = chosen
             .remove(MOUSE_AIM)
             .filter(|aim| crate::keyboard_pad::AIM_CHOICES.contains(&aim.as_str()));
@@ -2009,6 +2014,7 @@ impl super::EmulatorBackend for Cemu {
             .filter(|player| controllers::GAMEPAD_CHOICES.contains(&player.as_str()));
         let file = settings_file(app)?;
         Settings::edit(&file, |settings| {
+            #[cfg(windows)]
             match aim {
                 Some(aim) => settings.mouse_aims.insert(game.title_id.clone(), aim),
                 None => settings.mouse_aims.remove(&game.title_id),
@@ -2081,6 +2087,11 @@ impl super::EmulatorBackend for Cemu {
 
     #[cfg(windows)]
     fn portal_is_quiet(&self, pid: u32) -> bool {
+        portal::is_quiet(pid)
+    }
+
+    #[cfg(windows)]
+    fn portal_makes(&self, pid: u32) -> bool {
         portal::is_quiet(pid)
     }
 

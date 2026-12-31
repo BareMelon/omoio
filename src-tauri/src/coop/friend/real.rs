@@ -4,6 +4,7 @@
 use super::{Friend, Linked, Parts, Told};
 use crate::controllers;
 use crate::coop::meeting::{self, Press};
+use crate::coop::own_pads::{who_is_here, LOOK_UP_EVERY};
 use crate::coop::path::{Heard, Path};
 #[cfg(windows)]
 use crate::backends::rpcs3::overlay;
@@ -11,12 +12,12 @@ use crate::coop::{hold, publish, relay, tries_a_pad, visit_in_front, Coop, Opene
 use crate::core::console::Console;
 use crate::core::coop::address::NoWay;
 use crate::core::coop::code::{self, Fingerprint, Invite, Name, Reply};
-use crate::core::coop::in_hand::InHand;
+use crate::core::coop::in_hand::{held_on, InHand};
 use crate::core::coop::state::{Can, CoopState, Problem, ToPage};
 use crate::core::coop::stopped::FriendStopped;
 use crate::core::coop::packet::What;
 use crate::core::coop::{packet, pad, Side};
-use crate::core::pad_layout::{Pad, Player};
+use crate::core::pad_layout::{Pad, Player, INPUTS};
 use crate::core::pad_state::PadState;
 use crate::keyboard_pad::{self, Aim};
 use crate::raw_input::{self, Reader};
@@ -147,6 +148,7 @@ async fn open(
         }
         let reply = Reply { router: found.router, key: mine, name: me, at: found.at };
         path.reach(packet::key(&invite.secret, &invite.key, &mine), Side::Friend, &invite.at);
+        crate::omoio_log::line(&format!("a friend's PC: reached for, {:?}, the router here {:?}, there {:?}", invite.place, reply.router, invite.router));
         let path = Arc::new(path);
         let port = relay::start(path.clone())?;
         let linked = Linked {
@@ -292,9 +294,6 @@ const PRESSED_FOR: Duration = Duration::from_millis(150);
 const PAD_EVERY: Duration = Duration::from_millis(8);
 const SAY_EVERY: Duration = Duration::from_millis(50);
 
-/// How often it is looked up which pad that is.
-const LOOK_UP_EVERY: Duration = Duration::from_secs(1);
-
 impl Page {
     pub fn new(app: &AppHandle, page: Channel<ToPage>) -> Page {
         let pressed = Arc::<Mutex<Option<Instant>>>::default();
@@ -316,7 +315,7 @@ impl Page {
 enum Hands {
     None,
     Pad(Player),
-    Keyboard(Box<keyboard_pad::Pad>, Reader),
+    Keyboard(Box<keyboard_pad::Pad>, Option<Reader>),
 }
 
 impl Hands {
@@ -325,10 +324,10 @@ impl Hands {
             return Hands::Pad(player);
         }
         #[cfg(unix)]
-        { Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), raw_input::guest()) }
+        { Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), None) }
         #[cfg(windows)]
         match raw_input::start() {
-            Ok(reader) => Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), reader),
+            Ok(reader) => Hands::Keyboard(Box::new(keyboard_pad::Pad::new(&player, Aim::Layout)), Some(reader)),
             Err(why) => {
                 crate::omoio_log::line(&format!("couldn't read the keyboard for a friend's game: {why}"));
                 Hands::None
@@ -337,7 +336,7 @@ impl Hands {
     }
 
     fn let_go(self) {
-        if let Hands::Keyboard(_, reader) = self {
+        if let Hands::Keyboard(_, Some(reader)) = self {
             reader.stop();
         }
     }
@@ -352,17 +351,19 @@ impl Hands {
     }
 }
 
-/// Player 1 as a game of this player's own would start, when that player is
-/// here, and every other pad here in its player's layout (`InHand`).
+/// Player 1 as a game of this player's own would start, and every other pad
+/// here and the keyboard.
 fn players(app: &AppHandle) -> (Option<Player>, Vec<Player>) {
-    let connected = crate::pads::connected();
-    let players = controllers::about_to_play(app, "");
-    let here = |pad: &Pad| pad.is_keyboard() || connected.iter().any(|other| other.device == pad.device);
-    let own = players.first().filter(|player| here(&player.pad)).cloned();
-    let is_own = |pad: &Pad| own.as_ref().is_some_and(|own| own.pad.device == pad.device);
-    let laid_out = |pad: Pad| players.iter().find(|player| player.pad.device == pad.device).cloned().unwrap_or_else(|| Player::on(pad));
-    let others = crate::pads::to_press().into_iter().filter(|pad| !is_own(pad)).map(laid_out).collect();
-    (own, others)
+    who_is_here(&controllers::about_to_play(app, ""), Some(Pad::keyboard()))
+}
+
+/// What is held on this player's pad or keyboard, for `InHand`. The mouse is
+/// left out: a hand that brushes it means nothing by it.
+fn held(player: &Player) -> u64 {
+    if player.pad.is_keyboard() {
+        return raw_input::held(INPUTS.iter().flat_map(|place| player.keys(place)));
+    }
+    crate::pads::state_in_front(player).map_or(0, |state| held_on(state.buttons, state.is_pressed()))
 }
 
 /// Player 1 alone, before there is a game to press anything in.
@@ -375,6 +376,9 @@ pub(in crate::coop) fn player(app: &AppHandle) -> Option<Player> {
 /// front, so another program's keys stay its own. Before there is a game the
 /// window is hidden, and the pad is tried in front of Omoio's own.
 fn feed(app: &AppHandle, page: &Channel<ToPage>, stop: &AtomicBool, pressed: impl Fn()) {
+    // Detect a switch to typing even when the guest currently uses SDL.
+    #[cfg(unix)]
+    let keyboard = raw_input::guest();
     let mut hands = Hands::None;
     let (mut holds, mut opener): (Option<Player>, String) = (None, String::new());
     let mut looked: Option<Instant> = None;
@@ -403,13 +407,16 @@ fn feed(app: &AppHandle, page: &Channel<ToPage>, stop: &AtomicBool, pressed: imp
         #[cfg(unix)]
         let in_front = visits || (tries_a_pad(app) && crate::platform::focus::main());
         if in_front {
-            in_hand.hear(own.as_ref(), &others, |player| crate::pads::state_in_front(player).is_some_and(|state| state.is_pressed()));
+            in_hand.hear(own.as_ref(), &others, held);
+        } else {
+            in_hand.look_away();
         }
         let now = in_hand.holds(own.as_ref(), &others);
         if first || now != holds.as_ref() || button != opener {
             let now = now.cloned();
             let family = now.as_ref().map(|player| player.pad.family.clone());
-            let _ = page.send(ToPage::Hands { family, opener: button.clone() });
+            let east = now.as_ref().map(|player| player.input("East").to_string());
+            let _ = page.send(ToPage::Hands { family, opener: button.clone(), east });
             if now != holds {
                 let with = now.as_ref().map_or("nothing", |player| player.pad.name.as_str());
                 crate::omoio_log::line(&format!("a friend's game: this player has {with}"));
@@ -453,4 +460,6 @@ fn feed(app: &AppHandle, page: &Channel<ToPage>, stop: &AtomicBool, pressed: imp
         std::thread::sleep(PAD_EVERY);
     }
     hands.let_go();
+    #[cfg(unix)]
+    keyboard.stop();
 }

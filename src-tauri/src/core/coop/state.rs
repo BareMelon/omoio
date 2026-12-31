@@ -10,7 +10,7 @@ use super::turns::{Turn, Way};
 use super::words::Slot;
 use crate::core::console::Console;
 use crate::core::duel_table;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "kebab-case")]
@@ -122,6 +122,10 @@ pub struct CoopState {
     /// Whether a pad is held on each side right now, for its light.
     pub friend_pad: bool,
     pub host_pad: bool,
+    /// The controller the host will play on, or the keyboard, while the two
+    /// try theirs.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_on: Option<String>,
     /// How long an invite still works, or how long a lost line is waited for.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub seconds_left: Option<u32>,
@@ -140,6 +144,48 @@ pub struct DuelShown {
     pub said: Option<String>,
 }
 
+/// What the page says when the host's picture stands still, and when it moves
+/// again (src/coop/still.ts). Numbers only, since it goes in the log.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Stands {
+    pub how: How,
+    pub seconds: u32,
+    pub pictures: Pictures,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum How {
+    /// No picture comes.
+    None,
+    /// They come and aren't decoded. The page makes a new connection.
+    Undecoded,
+    Back,
+}
+
+/// What has come of the picture on this connection, as WebRTC counts it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
+pub struct Pictures {
+    pub packets: u64,
+    pub received: u64,
+    pub decoded: u64,
+    pub whole: u64,
+    pub asked: u64,
+}
+
+impl Stands {
+    /// What the log says of it.
+    pub fn words(&self) -> String {
+        let Stands { how, seconds, pictures: Pictures { packets, received, decoded, whole, asked } } = self;
+        let what = match how {
+            How::None => format!("none came for {seconds} s, though the line is there"),
+            How::Undecoded => format!("they come and none was decoded for {seconds} s, so the connection is made anew"),
+            How::Back => format!("they are shown again after {seconds} s"),
+        };
+        format!("the picture of a friend's game: {what} ({packets} packets, {received} pictures, {decoded} decoded, {whole} of them whole, {asked} asked for)")
+    }
+}
+
 /// What Omoio tells the page with the host's picture in it.
 #[derive(Clone, Serialize)]
 #[serde(tag = "t", rename_all = "kebab-case")]
@@ -153,11 +199,20 @@ pub enum ToPage {
     /// What is in the player's hands, said before any `Pad` and at each
     /// change: the kind of pad its buttons are to be named as, "keyboard", or
     /// none once the controller is out. `opener` is the menu button's place
-    /// on it, such as "Guide".
-    Hands { family: Option<String>, opener: String },
+    /// on it, such as "Guide". `east` is what the player has the right face
+    /// button on: a place on the pad, or keys as in core/keys.rs. A game can
+    /// ask for that one by name, and only this side knows the layout.
+    Hands { family: Option<String>, opener: String, east: Option<String> },
     /// The figures in the game, and which of them are this player's own: said
     /// at each change. `said` is what came of the last thing asked.
-    Figures { on: Vec<Slot>, mine: Vec<Mine>, said: Option<String> },
+    /// `making` is the id and variant of a new one that is on its way.
+    Figures {
+        on: Vec<Slot>,
+        mine: Vec<Mine>,
+        said: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        making: Option<[u16; 2]>,
+    },
     /// The duel this player is in, said at each change, or none.
     Duel { now: Option<Box<DuelShown>> },
     /// A line that is gone is waited for this long from now on, and the player
@@ -211,12 +266,12 @@ mod tests {
         assert_eq!(serde_json::to_string(&ToPage::Menu {}).unwrap(), r#"{"t":"menu"}"#);
         assert_eq!(serde_json::to_string(&ToPage::Rest {}).unwrap(), r#"{"t":"rest"}"#);
         assert_eq!(serde_json::to_string(&ToPage::Waits { seconds: 9 }).unwrap(), r#"{"t":"waits","seconds":9}"#);
-        let hands = ToPage::Hands { family: None, opener: "Guide".into() };
+        let hands = ToPage::Hands { family: None, opener: "Guide".into(), east: None };
         let mine = Mine { path: "a".into(), slot: None, leaving: false };
         assert_eq!(
-            serde_json::to_string(&ToPage::Figures { on: Vec::new(), mine: vec![mine], said: None }).unwrap(),
+            serde_json::to_string(&ToPage::Figures { on: Vec::new(), mine: vec![mine], said: None, making: None }).unwrap(),
             r#"{"t":"figures","on":[],"mine":[{"path":"a","slot":null,"leaving":false}],"said":null}"#
         );
-        assert_eq!(serde_json::to_string(&hands).unwrap(), r#"{"t":"hands","family":null,"opener":"Guide"}"#);
+        assert_eq!(serde_json::to_string(&hands).unwrap(), r#"{"t":"hands","family":null,"opener":"Guide","east":null}"#);
     }
 }

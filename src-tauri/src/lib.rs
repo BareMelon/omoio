@@ -4,6 +4,7 @@ mod auto_saves;
 mod backends;
 mod big_picture;
 mod bring_over;
+mod collected_hats;
 mod collection;
 mod commands;
 mod controllers;
@@ -17,6 +18,9 @@ pub mod core;
 mod event_log;
 mod figure_notes;
 mod hardware;
+mod hat_stats;
+#[cfg(windows)]
+mod hid_pad;
 mod keyboard_pad;
 mod leftovers;
 mod omoio_log;
@@ -63,6 +67,11 @@ pub mod session;
 #[cfg(windows)]
 mod signed;
 mod slow;
+#[cfg(windows)]
+mod no_sound;
+#[cfg(unix)]
+#[path = "no_sound_unix.rs"]
+mod no_sound;
 mod sony_pad;
 mod start_game;
 mod switch_pro;
@@ -268,6 +277,8 @@ pub fn run() {
             commands::open_own_textures,
             slow::slow_steps,
             slow::slow_change,
+            no_sound::sound_steps,
+            no_sound::sound_change,
             coop::commands::coop_state,
             coop::commands::coop_waits,
             coop::commands::coop_check,
@@ -305,11 +316,14 @@ pub fn run() {
             coop::commands::visit_answer,
             coop::commands::visit_heard,
             coop::commands::visit_line,
+            coop::commands::visit_stands,
             coop::commands::visit_ask_turn,
             coop::commands::visit_give_back,
             coop::commands::visit_leave,
             coop::commands::visit_figures,
             coop::commands::visit_put,
+            coop::commands::visit_offers,
+            coop::commands::visit_make,
             coop::commands::visit_off,
             #[cfg(windows)]
             pad_driver::driver_state,
@@ -391,6 +405,7 @@ pub fn run() {
             commands::cancel_compatibility,
             commands::controller_view,
             commands::set_up_controller,
+            commands::set_own_remote,
             commands::save_controller,
             commands::undo_controllers,
             commands::forget_controller,
@@ -415,10 +430,14 @@ pub fn run() {
             commands::pad_input,
             commands::portal_figures,
             commands::portal_load,
+            commands::portal_load_halves,
             commands::portal_clear,
             portal_lock::portal_guests,
             commands::skylanders_collection,
             commands::skylander_upgrades,
+            commands::skylander_hats,
+            commands::collected_hats,
+            commands::may_read_by_itself,
             runs::game_modes,
             runs::set_mode_on,
             runs::start_modes,
@@ -461,6 +480,7 @@ pub fn run() {
             commands::portal_menu_note,
             commands::portal_game,
             commands::portal_made_figures,
+            commands::portal_make,
             commands::pads_held,
             commands::steam_running,
             commands::figure_characters,

@@ -13,7 +13,7 @@ use crate::backends::{EmulatorBackend, SaveFolder};
 use crate::core::files::{self, free_space};
 use crate::core::library::Library;
 use crate::saves::{self, Backup};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, PoisonError};
@@ -27,6 +27,8 @@ use tauri::{AppHandle, Emitter, Manager};
 struct Limits {
     /// Copies of one game.
     copies: usize,
+    /// The days played whose last copy stays, however many came after it.
+    days: usize,
     /// All of one game's together.
     together: u64,
     /// One copy.
@@ -35,7 +37,7 @@ struct Limits {
     leave_free: u64,
 }
 
-const LIMITS: Limits = Limits { copies: 10, together: 1 << 30, one: 250 << 20, leave_free: 2 << 30 };
+const LIMITS: Limits = Limits { copies: 10, days: 4, together: 1 << 30, one: 250 << 20, leave_free: 2 << 30 };
 
 /// How long the thread waits for the emulator to be gone. Dolphin, asked to
 /// close, can take eight seconds (`backends::close`).
@@ -204,6 +206,7 @@ pub fn take_owed(app: &AppHandle, patient: bool) {
             taken = take(&now, &backups, free_space(&backups), &LIMITS);
         }
         settle(app, backend, &title_id, taken);
+        write_down(app, backend, &game, "after it was played");
         done(&title_id);
     }
 }
@@ -285,21 +288,126 @@ fn take(now: &dyn Fn() -> Vec<SaveFolder>, backups: &Path, free: Option<u64>, li
 }
 
 /// Removes Omoio's own copies past the limits, the oldest first, and never
-/// `latest` or one of the player's.
+/// `latest` or one of the player's. The last copy of a day is kept longer than
+/// the others: a game whose save is lost begins as new and saves again, so ten
+/// tries at it in one evening would push out every copy of what was lost
+/// (Discord, cuetara, Giants on the Wii U, 30 December 2026).
 fn prune(backups: &Path, latest: u64, limits: &Limits) {
-    let (mut copies, mut together) = (0, 0);
-    // Newest first.
-    for copy in saves::list_in(backups).into_iter().filter(|copy| copy.automatic) {
-        copies += 1;
-        together += copy.bytes;
-        if copy.made == latest || (copies <= limits.copies && together <= limits.together) {
-            continue;
-        }
+    let copies: Vec<Backup> = saves::list_in(backups).into_iter().filter(|copy| copy.automatic).collect();
+    let kept = stays(&copies, latest, limits, local_day);
+    for copy in copies.iter().filter(|copy| !kept.contains(&copy.made)) {
         // Out of the list before it goes, so one removed only half is never
         // offered.
         let gone = saves::part_named(backups, copy.made);
         if files::move_folder(&backups.join(copy.made.to_string()), &gone).is_ok() {
             let _ = std::fs::remove_dir_all(&gone);
+        }
+    }
+}
+
+/// Which of `copies`, newest first, stay. The last ones of the latest days
+/// have the room first, since a large save's tries of one evening would fill
+/// it, and then the newest others. `day` is the day one was made on.
+fn stays(copies: &[Backup], latest: u64, limits: &Limits, day: impl Fn(u64) -> u64) -> BTreeSet<u64> {
+    let mut lasts: Vec<&Backup> = Vec::new();
+    for copy in copies {
+        if lasts.last().is_none_or(|last| day(last.made) != day(copy.made)) {
+            lasts.push(copy);
+        }
+    }
+    lasts.truncate(limits.days);
+    let mut kept = BTreeSet::from([latest]);
+    let mut together: u64 = copies.iter().filter(|copy| copy.made == latest).map(|copy| copy.bytes).sum();
+    let newest = copies.iter().take(limits.copies).collect();
+    for some in [lasts, newest] {
+        for copy in some {
+            if kept.contains(&copy.made) {
+                continue;
+            }
+            // What is older than one there is no room for goes too.
+            if together + copy.bytes > limits.together {
+                break;
+            }
+            together += copy.bytes;
+            kept.insert(copy.made);
+        }
+    }
+    kept
+}
+
+#[cfg(unix)]
+fn local_day(made: u64) -> u64 {
+    let Ok(timestamp) = libc::time_t::try_from(made) else { return made / 86_400 };
+    let mut local = std::mem::MaybeUninit::<libc::tm>::uninit();
+    // localtime_r writes this buffer on success, including the offset
+    // applicable on that particular day, across daylight saving changes.
+    let shifted = unsafe {
+        if libc::localtime_r(&timestamp, local.as_mut_ptr()).is_null() {
+            made
+        } else {
+            made.saturating_add_signed(local.assume_init().tm_gmtoff as i64)
+        }
+    };
+    shifted / 86_400
+}
+
+/// The player's own day at `made`, counted from 1970: in California a day by
+/// UTC changes in the afternoon, so an afternoon's play would count as two.
+#[cfg(windows)]
+fn local_day(made: u64) -> u64 {
+    use windows::Win32::Foundation::{FILETIME, SYSTEMTIME};
+    use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToFileTime, SystemTimeToTzSpecificLocalTime};
+    /// From 1601, where Windows counts from.
+    const TO_1970: u64 = 11_644_473_600;
+    const A_SECOND: u64 = 10_000_000;
+    let local = || -> windows::core::Result<u64> {
+        let ticks = made.saturating_add(TO_1970).saturating_mul(A_SECOND);
+        let mut time = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
+        let (mut utc, mut here) = (SYSTEMTIME::default(), SYSTEMTIME::default());
+        unsafe {
+            FileTimeToSystemTime(&time, &mut utc)?;
+            SystemTimeToTzSpecificLocalTime(None, &utc, &mut here)?;
+            SystemTimeToFileTime(&here, &mut time)?;
+        }
+        let ticks = (u64::from(time.dwHighDateTime) << 32) | u64::from(time.dwLowDateTime);
+        Ok((ticks / A_SECOND).saturating_sub(TO_1970))
+    };
+    local().unwrap_or(made) / 86_400
+}
+
+/// Writes down what saves a game has as it starts and once it is over. A
+/// report of a game that began as new said nothing of whether its save was
+/// gone, smaller or only not read.
+pub fn write_down(app: &AppHandle, backend: &dyn EmulatorBackend, game: &crate::core::library::Game, when: &str) {
+    if let Ok(backups) = saves::backups_dir(app, &game.title_id) {
+        let saves = told(&backend.save_folders(app, game), &backups);
+        crate::omoio_log::line(&format!("Saves of {} {when}: {saves}", game.title_id));
+    }
+}
+
+fn told(folders: &[SaveFolder], backups: &Path) -> String {
+    let count = |n: usize, one: &str, more: &str| if n == 1 { format!("1 {one}") } else { format!("{n} {more}") };
+    let stamp = |at: SystemTime| {
+        let since = at.duration_since(SystemTime::UNIX_EPOCH).unwrap_or_default();
+        crate::omoio_log::stamp(since.as_millis() as u64)
+    };
+    let files = fingerprint(folders);
+    let now = if files.is_empty() {
+        "none".to_string()
+    } else {
+        // The accounts of a Wii U game, or a PS3 game's save folders.
+        let names: Vec<_> = folders.iter().flat_map(|folder| &folder.saves).filter_map(|save| save.file_name()).collect();
+        let listed = names.iter().take(6).map(|name| name.to_string_lossy()).collect::<Vec<_>>().join(", ");
+        let bytes: u64 = files.iter().map(|(_, bytes, _)| bytes).sum();
+        let last = files.iter().filter_map(|(_, _, written)| *written).max().map_or("unknown".to_string(), stamp);
+        format!("{listed}: {}, {bytes} bytes, last written {last}", count(files.len(), "file", "files"))
+    };
+    let copies = saves::list_in(backups);
+    match copies.first() {
+        None => format!("{now}, and no copies kept"),
+        Some(newest) => {
+            let from = crate::omoio_log::stamp(newest.made * 1000);
+            format!("{now}; {} kept, the newest from {from}", count(copies.len(), "copy", "copies"))
         }
     }
 }
@@ -452,6 +560,79 @@ mod tests {
     }
 
     #[test]
+    fn the_last_copy_of_an_earlier_day_outlives_an_evening_of_new_ones() {
+        let tree = Tree::new("days");
+        let few = Limits { copies: 2, days: 3, ..LIMITS };
+        const DAY: u64 = 86_400;
+        // Two copies on each of four days, long ago.
+        for day in [100, 101, 102, 103] {
+            for made in [day * DAY + 10, day * DAY + 20] {
+                tree.file(&format!("backups/{made}/00000001/BLES01234/DATA.BIN"), b"old");
+                tree.file(&format!("backups/{made}/omoio-automatic"), b"");
+            }
+        }
+        for played in ["1", "2", "3", "4"] {
+            tree.file("savedata/BLES01234/DATA.BIN", played.as_bytes());
+            assert!(matches!(tree.take(&few), Taken::Copied(_)));
+        }
+        let made: Vec<u64> = tree.made().iter().map(|(made, _)| *made).collect();
+        assert_eq!(made.len(), 4, "{made:?}");
+        assert_eq!(made[2..], [103 * DAY + 20, 102 * DAY + 20]);
+    }
+
+    fn copy(made: u64, bytes: u64) -> Backup {
+        Backup { made, bytes, saves: 1, automatic: true, replaced: false, brought: false }
+    }
+
+    #[test]
+    fn earlier_days_have_the_room_before_an_evening_of_large_saves() {
+        const DAY: u64 = 86_400;
+        let utc = |made| made / DAY;
+        // Ten tries tonight, and one copy on each of three days before.
+        let large = |bytes: u64| -> Vec<Backup> {
+            let tonight = (0..10).rev().map(|nth| copy(9 * DAY + nth, bytes));
+            tonight.chain([8 * DAY, 7 * DAY, 6 * DAY].map(|made| copy(made, bytes))).collect()
+        };
+        let of = |bytes: u64| stays(&large(bytes), 9 * DAY + 9, &LIMITS, utc);
+        let kept = of(105 << 20);
+        assert_eq!(kept.len(), 9, "all there is room for");
+        assert!([8 * DAY, 7 * DAY, 6 * DAY].iter().all(|made| kept.contains(made)));
+        assert!(!kept.contains(&(9 * DAY)), "tonight's first makes way");
+
+        // The days alone are too much: the oldest goes.
+        let few = Limits { together: 3 << 20, ..LIMITS };
+        assert_eq!(stays(&large(1 << 20), 9 * DAY + 9, &few, utc), BTreeSet::from([9 * DAY + 9, 8 * DAY, 7 * DAY]));
+        let none = Limits { together: 0, ..LIMITS };
+        assert_eq!(stays(&large(1), 9 * DAY + 9, &none, utc), BTreeSet::from([9 * DAY + 9]), "never the latest");
+    }
+
+    #[test]
+    fn a_day_is_the_players_own() {
+        const HOUR: u64 = 3_600;
+        // From 14 to 18 in California, where it is midnight by UTC at 16.
+        let days: Vec<Backup> = (101..=105u64).rev().flat_map(|day| [18, 15].map(|hour: u64| copy((day * 24 + hour + 8) * HOUR, 1))).collect();
+        let one = Limits { copies: 1, ..LIMITS };
+        let kept = stays(&days, days[0].made, &one, |made| (made - 8 * HOUR) / (24 * HOUR));
+        assert_eq!(kept, (102..=105u64).map(|day| (day * 24 + 26) * HOUR).collect());
+
+        // Whatever the zone is here, it is the same day or the one beside it.
+        let noon = 20_000 * 24 * HOUR + 12 * HOUR;
+        assert!((19_999..=20_001).contains(&local_day(noon)));
+        assert_eq!(local_day(noon + 24 * HOUR), local_day(noon) + 1);
+    }
+
+    #[test]
+    fn the_log_tells_a_save_from_none() {
+        let tree = Tree::new("line");
+        assert_eq!(told(&tree.now(), &tree.backups()), "none, and no copies kept");
+        tree.file("savedata/BLES01234/DATA.BIN", b"level 20");
+        tree.file("backups/1766912400/EUR/a.gci", b"mine");
+        let line = told(&tree.now(), &tree.backups());
+        assert!(line.starts_with("BLES01234: 1 file, 8 bytes, last written 20"), "{line}");
+        assert!(line.ends_with("; 1 copy kept, the newest from 2025-12-28 09:00:00.000"), "{line}");
+    }
+
+    #[test]
     fn a_kept_one_is_the_players_and_outlives_the_rest() {
         let tree = Tree::new("kept");
         let few = Limits { copies: 2, ..LIMITS };
@@ -513,7 +694,7 @@ mod tests {
     #[test]
     fn a_full_drive_and_large_saves_are_left_alone_and_nothing_is_removed() {
         let tree = Tree::new("room");
-        let few = Limits { copies: 1, together: 10, one: 100, leave_free: 1000 };
+        let few = Limits { copies: 1, days: 1, together: 10, one: 100, leave_free: 1000 };
         tree.file("savedata/BLES01234/DATA.BIN", &[1; 60]);
         tree.file("backups/7/EUR/a.gci", b"mine");
         tree.file("backups/8/EUR/a.gci", b"an old one");

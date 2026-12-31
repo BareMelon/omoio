@@ -17,12 +17,12 @@ use crate::core::console::Console;
 use crate::core::coop::address::GIVE_UP;
 use crate::core::coop::code::{Fingerprint, Name};
 use crate::core::coop::packet::What;
-use crate::core::coop::state::{CoopState, DuelShown, Line, Problem, Step, ToPage, Who};
+use crate::core::coop::state::{CoopState, DuelShown, How, Line, Problem, Stands, Step, ToPage, Who};
 use crate::core::coop::turns::{Turn, Way};
 use crate::core::coop::words::{self, Bytes256, FromFriend, FromHost, Phase, Why, VERSION};
 use crate::core::duel_draw::Side;
 use crate::core::duel_table::{Press as DuelPress, Table};
-use crate::core::figures::Game;
+use crate::core::figures::{Character, Game};
 use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, RecvTimeoutError, Sender};
 use std::time::{Duration, Instant};
@@ -53,11 +53,15 @@ pub(super) enum Told {
     /// Something the host said, from the page.
     Word(String),
     Delay(u32),
+    /// The host's picture stands still, or moves again.
+    Stands(Stands),
     AskTurn,
     GiveBack,
     /// Puts something of this player's own in the game, by its file here, or
     /// takes it back.
     Put(PathBuf),
+    /// Asks the host for a new one to keep, and puts it in the game.
+    Make(Character),
     Off(PathBuf),
     /// What this player pressed in the duel, and where to say why it can't
     /// be.
@@ -220,6 +224,12 @@ impl<P: Parts> Friend<P> {
                     self.say(&FromFriend::Delay { ms });
                 }
             }
+            Told::Stands(stands) => {
+                crate::omoio_log::line(&stands.words());
+                if stands.how == How::None {
+                    self.say(&FromFriend::NoPicture {});
+                }
+            }
             Told::AskTurn => self.say(&FromFriend::AskTurn {}),
             Told::GiveBack => self.say(&FromFriend::GiveBack {}),
             Told::Put(path) => {
@@ -227,6 +237,12 @@ impl<P: Parts> Friend<P> {
                 // that is on.
                 if self.state.figures && self.state.step == Step::Playing && self.leaving.is_none() {
                     let word = self.trip.as_mut().and_then(|trip| trip.put(&path));
+                    self.answer(word);
+                }
+            }
+            Told::Make(character) => {
+                if self.state.figures && self.state.step == Step::Playing && self.leaving.is_none() {
+                    let word = self.trip.as_mut().and_then(|trip| trip.make(character));
                     self.answer(word);
                 }
             }
@@ -405,6 +421,8 @@ impl<P: Parts> Friend<P> {
                 self.say_duel(words);
             }
             FromHost::Turn { now } => self.state.turn = Some(now),
+            // The page says it to the player.
+            FromHost::NoPicture {} => crate::omoio_log::line("the picture of a friend's game: their Omoio can't send it any more"),
             FromHost::Bye { why } => {
                 let text = match why {
                     Why::Removed => format!("{name} ended it for you."),

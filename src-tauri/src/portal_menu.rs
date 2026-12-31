@@ -359,17 +359,22 @@ pub(crate) fn in_log(character: Option<[u16; 2]>) -> String {
 /// Remembers which character a new figure is, so the menu files it under
 /// its element and uses it again rather than making another.
 pub fn made(app: &AppHandle, figure: &Path, character: &Character) {
-    made_new(figure);
-    let (Ok(file), Some(name)) = (made_file(app), figure.file_name()) else {
+    let (Ok(data), Some(name)) = (data_dir(app), figure.file_name()) else {
         return;
     };
-    let kept = change_list(&file, |list: &mut Numbers| {
-        list.insert(name.to_string_lossy().into_owned(), [character.id, character.variant]);
-        true
-    });
-    if let Err(why) = kept {
+    if let Err(why) = note_made(&data, figure, character) {
         crate::omoio_log::line(&format!("Couldn't note which character {} is: {why}", name.to_string_lossy()));
     }
+}
+
+/// `made`, in the data folder `data`.
+pub(crate) fn note_made(data: &Path, figure: &Path, character: &Character) -> std::io::Result<()> {
+    made_new(figure);
+    let name = figure.file_name().unwrap_or_default().to_string_lossy().into_owned();
+    change_list(&made_in(data), |list: &mut Numbers| {
+        list.insert(name, [character.id, character.variant]);
+        true
+    })
 }
 
 /// Figures made since Omoio started that no copy has been taken of yet. A
@@ -536,6 +541,10 @@ pub struct UsedSkylander {
     pub symbol: Option<PathBuf>,
     #[serde(flatten)]
     pub progress: figure_data::Progress,
+    /// What its hat does, once a game's hats have been read.
+    pub hat_does: Option<crate::hat_stats::Does>,
+    /// Its hat's picture, from the newest of the user's games that has one.
+    pub hat_picture: Option<PathBuf>,
 }
 
 /// Every saved Skylander and Creation Crystal a game has written to, read
@@ -547,6 +556,7 @@ pub fn used_skylanders(app: &AppHandle) -> Vec<UsedSkylander> {
     };
     let library = crate::core::library::Library::load(&data.join("library.json"));
     let (pictures, symbols) = crate::collection::pictures(&data, library.games());
+    let hats = crate::hat_stats::Hats::load(&data, &library);
     let files = folder(app).ok().and_then(|dir| std::fs::read_dir(dir).ok());
     files
         .into_iter()
@@ -556,7 +566,10 @@ pub fn used_skylanders(app: &AppHandle) -> Vec<UsedSkylander> {
         .filter(|path| is_figure(path) && path.metadata().is_ok_and(|file| file.is_file() && file.len() == figure_data::SIZE as u64))
         .filter_map(|path| {
             let figure = as_it_was(&path)?;
-            let progress = figure_data::progress(&figure)?;
+            let mut progress = figure_data::progress(&figure)?;
+            let hat_does = progress.hat_id.and_then(|hat| hats.of(hat, crate::upgrades::last_game(&data, &path).as_deref()));
+            let hat_picture = progress.hat_id.and_then(|hat| hats.picture(hat));
+            progress.hat = progress.hat.or_else(|| hats.name(progress.hat_id?).map(str::to_string));
             let (id, variant) = (figure_data::id(&figure), figure_data::variant(&figure));
             let element = figures::element(id);
             Some(UsedSkylander {
@@ -573,6 +586,8 @@ pub fn used_skylanders(app: &AppHandle) -> Vec<UsedSkylander> {
                     symbols.get(&format!("element-{}", name.as_str()?)).cloned()
                 }),
                 progress,
+                hat_does,
+                hat_picture,
             })
         })
         .collect()
@@ -1190,13 +1205,17 @@ pub fn characters(
         });
     let read = || {
         *READ_FOR.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = Some(pid);
-        backend.portal_characters(pid, game)
+        let read = backend.portal_characters(pid, game);
+        crate::omoio_log::line(&how_it_read(&own, &read));
+        read
     };
     let (listed, keep) = backends::kept_or_read(kept, &version, read, |a, b| a.name == b.name);
     if let Some(keep) = keep.filter(|keep| !keep.items.is_empty()) {
         let kept = Kept { version, whole: keep.whole, all_answered: keep.whole, characters: keep.items };
         if let Ok(text) = serde_json::to_string(&kept) {
-            let _ = replace(&file, text);
+            if let Err(why) = replace(&file, text) {
+                crate::omoio_log::line(&format!("portal: couldn't keep {own}: {why}"));
+            }
         }
     }
     if lists {
@@ -1210,6 +1229,28 @@ pub fn characters(
         Ok(others) => Ok(merge([listed, others].into_iter())),
         Err(_) if !listed.is_empty() => Ok(listed),
         Err(why) => Err(why),
+    }
+}
+
+/// What the log says of a read of a maker's list. One cut short offers only
+/// some of the figures, which a player sees as Skylanders missing.
+fn how_it_read(file: &str, read: &Result<Listed<Character>, String>) -> String {
+    match read {
+        Ok(Listed { items, whole: true }) => format!("portal: read {} figures for {file}, the whole list", items.len()),
+        Ok(Listed { items, .. }) => format!("portal: read {} figures for {file}, not the whole list", items.len()),
+        Err(why) => format!("portal: couldn't read the figures for {file}: {why}"),
+    }
+}
+
+/// The characters Omoio has read already for a game on this console, without
+/// asking the emulator, which may put a window over a game being played.
+pub(crate) fn known_characters(app: &AppHandle, console: Console, game: Option<figures::Game>) -> Vec<Character> {
+    let Ok(data) = data_dir(app) else { return Vec::new() };
+    let own = figures::characters_file_for(console, game);
+    let kept = std::fs::read_to_string(data.join(&own)).ok().and_then(|text| serde_json::from_str::<Kept>(&text).ok());
+    match kept {
+        Some(kept) if !kept.characters.is_empty() => kept.characters,
+        _ => from_the_others(&data, &own).unwrap_or_default(),
     }
 }
 
@@ -1365,10 +1406,11 @@ pub fn offered(app: &AppHandle) -> bool {
     })
 }
 
+const CARD_FAILED: &str = "Couldn't open the card over the game.";
+
 /// Opens the card about the friend over the running game, or turns the menu
 /// that is up into it. Waits until it is up, so not on the main thread.
 pub fn open_card(app: &AppHandle) -> Result<(), String> {
-    const FAILED: &str = "Couldn't open the card over the game.";
     if !crate::coop::is_seated(app) || app.state::<Session>().playing().is_none() {
         return Err("Start a game with a friend first.".to_string());
     }
@@ -1382,8 +1424,8 @@ pub fn open_card(app: &AppHandle) -> Result<(), String> {
         }
         let _ = done.send(open_page(&handle, Page::Friend, IN_OMOIO));
     })
-    .map_err(|_| FAILED)?;
-    opened.recv_timeout(Duration::from_secs(10)).map_err(|_| FAILED)?.map_err(|_| FAILED.to_string())
+    .map_err(|_| CARD_FAILED)?;
+    opened.recv_timeout(Duration::from_secs(10)).map_err(|_| CARD_FAILED)?.map_err(|_| CARD_FAILED.to_string())
 }
 
 /// Closes whichever menu is up.
@@ -1476,6 +1518,20 @@ fn how_it_opened(menu: &str, by: &str, opened: &Result<(), String>, note: Option
         (Err(why), _) => format!("The {menu} didn't open, by {by}: {why}"),
         (Ok(()), Some(note)) => format!("Shown in place of the {menu}, by {by}: {note}"),
         (Ok(()), None) => format!("The {menu} opened, by {by}"),
+    }
+}
+
+/// Opens the window for a key or a pad's button, and says over the game when
+/// it couldn't: nobody waits for those as Omoio's own buttons do, so nothing
+/// happened at all. Why is in the logs (`open_page`) and not said here, as it
+/// can be Windows' own words.
+fn open_or_say(app: &AppHandle, wanted: Page, by: &str) {
+    if open_page(app, wanted, by).is_err() {
+        let said = match wanted {
+            Page::Toy(toy) => format!("Couldn't open the {}.", crate::toy_menu::menu_name(toy)),
+            Page::Friend => CARD_FAILED.to_string(),
+        };
+        let _ = app.emit("pad-not-found", said);
     }
 }
 
@@ -1828,6 +1884,35 @@ impl PadButton {
     }
 }
 
+/// The menu's keys that did nothing, from look to look. Said once until the
+/// game has the front again, as `PadButton` does: Tab is pressed all day in
+/// other programs.
+#[derive(Default)]
+struct KeyAlone {
+    said: bool,
+}
+
+impl KeyAlone {
+    /// Whether to say so in the log. `heard` is that one went down.
+    fn look(&mut self, heard: bool, answered: bool, game_in_front: bool) -> bool {
+        self.said &= !game_in_front;
+        heard && !answered && !std::mem::replace(&mut self.said, true)
+    }
+}
+
+/// Why a menu key did nothing, unless it was for the window in front, which
+/// `note_left_alone` tells of. `waits` is that the game waits behind Big
+/// Picture, `window` that it has one.
+fn key_unanswered(waits: bool, window: bool, front: Front) -> Option<&'static str> {
+    if waits {
+        Some("the game waits behind Big Picture")
+    } else if !window {
+        Some("the game has no window yet")
+    } else {
+        (front == Front::Ours).then_some("another window of Omoio's or the emulator's was in front")
+    }
+}
+
 /// The programs known to use the same button, or to hold Game Bar's window.
 /// Any other in front is the player's own business and isn't named in the
 /// log.
@@ -1843,9 +1928,10 @@ const USES_THE_BUTTON: [&str; 6] = [
 /// Says in Omoio's log that the menu's button was heard and why it did
 /// nothing, as "only works sometimes" was all a player could tell (dodatra,
 /// Discord, 22 December 2026). Off this thread, as looking through every
-/// process takes a moment. `front` is the window in front, 0 for none.
+/// process takes a moment. `front` is the window in front, 0 for none, and
+/// `pressed` what was pressed.
 #[cfg(windows)]
-fn note_left_alone(front: isize) {
+fn note_left_alone(front: isize, pressed: &'static str) {
     let owner = crate::backends::rpcs3::overlay::process_of(front);
     std::thread::spawn(move || {
         let running = crate::pads::processes();
@@ -1855,7 +1941,7 @@ fn note_left_alone(front: isize) {
         let who = if front == 0 { "no window" } else { named.copied().unwrap_or("another program") };
         let steam = if crate::pads::has_steam(&running) { "open" } else { "not open" };
         crate::omoio_log::line(&format!(
-            "portal: the menu button was pressed but {who} was in front; Steam is {steam}"
+            "portal: {pressed} was pressed but {who} was in front; Steam is {steam}"
         ));
     });
 }
@@ -1874,6 +1960,7 @@ pub fn watch(app: AppHandle, pid: u32) {
     use crate::backends::rpcs3::overlay;
     std::thread::spawn(move || {
         let mut pad_button = PadButton::default();
+        let mut key_alone = KeyAlone::default();
         let mut beneath = Beneath::default();
         let mut wanted = button(&app);
         let mut ticks = 0u32;
@@ -1909,6 +1996,8 @@ pub fn watch(app: AppHandle, pid: u32) {
             // game played with another toy.
             let toy = toys::toy_of(playing.console, &playing.title_id, &playing.title).is_some();
             if !toy && !crate::coop::is_seated(&app) {
+                // A Skylanders game Omoio doesn't know as one ends here too.
+                crate::omoio_log::line(&format!("No menu in this game: {:?} {}", playing.console, playing.title_id));
                 return;
             }
             // A player who presses another button than this one sees no menu.
@@ -1940,7 +2029,7 @@ pub fn watch(app: AppHandle, pid: u32) {
                     crate::pads::connected().into_iter().next().map_or_else(|| BY_KEYBOARD.to_string(), |pad| pad.family);
                 let handle = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    let _ = open(&handle, "the game's page");
+                    open_or_say(&handle, Page::Toy(running_toy(&handle)), "the game's page");
                 });
                 continue;
             }
@@ -1963,12 +2052,20 @@ pub fn watch(app: AppHandle, pid: u32) {
             }
             let press = pad_button.look(Instant::now(), pressing.is_some(), front, || showing(&app));
             if press == Press::LeftAlone {
-                note_left_alone(window);
+                note_left_alone(window, "the menu button");
             }
             let by_pad = press == Press::Answer && answers(showing(&app), session.is_hidden(), true);
             let by_key = ((key && omoio_or_game_in_front(session.window()))
                 || (second && game_or_menu_in_front(&app, session.window())))
                 && answers(showing(&app), session.is_hidden(), true);
+            let game = session.window();
+            if key_alone.look(key || second, by_key, game == Some(window)) {
+                let name = if key { "Insert" } else { "Tab" };
+                match key_unanswered(session.is_hidden(), game.is_some(), front) {
+                    Some(why) => crate::omoio_log::line(&format!("{name} opened nothing: {why}")),
+                    None => note_left_alone(window, name),
+                }
+            }
             // Said once until the game is shown again.
             let waiting = press == Press::Answer && !by_pad;
             if waiting && !told_waiting {
@@ -2000,9 +2097,7 @@ pub fn watch(app: AppHandle, pid: u32) {
                     match page {
                         // Closed or opened meanwhile by something else.
                         _ if showing(&handle) => close(&handle),
-                        Some(page) => {
-                            let _ = open_page(&handle, page, &by);
-                        }
+                        Some(page) => open_or_say(&handle, page, &by),
                         None => {}
                     }
                 });
@@ -2192,6 +2287,25 @@ mod tests {
     }
 
     #[test]
+    fn a_menu_key_left_alone_is_said_once_until_the_game_is_back_in_front() {
+        let mut key = KeyAlone::default();
+        assert!(!key.look(false, false, true));
+        assert!(!key.look(true, true, true), "it opened the menu");
+        assert!(key.look(true, false, false));
+        assert!(!key.look(true, false, false), "typing in another program");
+        assert!(!key.look(false, false, true));
+        assert!(key.look(true, false, false));
+    }
+
+    #[test]
+    fn the_log_says_why_a_menu_key_did_nothing() {
+        assert_eq!(key_unanswered(true, true, Ours), Some("the game waits behind Big Picture"));
+        assert_eq!(key_unanswered(false, false, Other), Some("the game has no window yet"));
+        assert!(key_unanswered(false, true, Ours).is_some());
+        assert_eq!(key_unanswered(false, true, Other), None, "the window in front says it");
+    }
+
+    #[test]
     fn one_held_press_answers_once_and_the_next_answers_again() {
         let looks = [(0, true, Ours), (20, true, Ours), (900, true, Ours), (920, false, Ours), (940, true, Ours)];
         assert_eq!(presses(&looks), [Press::Answer, Press::Answer]);
@@ -2237,6 +2351,14 @@ mod tests {
         // Let go: nothing, even with a note still there.
         assert!(!key_went_down(true, false, true));
         assert!(!key_went_down(false, false, false));
+    }
+
+    #[test]
+    fn the_log_tells_a_whole_figure_list_from_one_cut_short() {
+        let read = |whole| Ok(Listed { items: vec![Character { name: "Wash Buckler".into(), id: 1015, variant: 0 }], whole });
+        assert_eq!(how_it_read("characters-ps3.json", &read(true)), "portal: read 1 figures for characters-ps3.json, the whole list");
+        assert!(how_it_read("characters-ps3.json", &read(false)).contains("1 figures for characters-ps3.json, not the whole"));
+        assert!(how_it_read("characters-ps3.json", &Err("No answer.".into())).ends_with(": No answer."));
     }
 
     #[test]

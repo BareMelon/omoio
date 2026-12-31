@@ -9,6 +9,23 @@ use crate::core::figures::{self, Kind};
 use crate::core::portal_slots::{Owner, Placed, Slots};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+/// SWAP Force makes a swapper of a top and a bottom that reach it at once. It
+/// was measured on the Xbox 360 by the makers of SwapForceRecomp (issue 92,
+/// read 30 December 2026): with 0.1 to 0.28 seconds between them the game
+/// starts with the first half alone and asks for a Skylander again, and from
+/// 0.38 seconds on it takes the second as it comes. They tried each gap twice,
+/// and whether the other consoles' versions do the same is not known. So halves
+/// go on right after each other, or this far apart.
+const HALVES_APART: Duration = Duration::from_millis(500);
+/// Within this they still count as at once.
+const AT_ONCE: Duration = Duration::from_millis(50);
+
+/// How long a swapper's half waits when another went on `since` ago.
+fn half_waits(since: Duration) -> Duration {
+    if since <= AT_ONCE { Duration::ZERO } else { HALVES_APART.saturating_sub(since) }
+}
 
 /// The running game's portal, as far as Omoio knows.
 #[derive(Default)]
@@ -24,6 +41,8 @@ pub struct Portal {
     /// and nobody else puts any on or takes any off. The lender's number, since
     /// only the one it was given to gives it back.
     pub lent: Option<u64>,
+    /// When a swapper's half last went on, whoever's it was.
+    half_on: Option<Instant>,
 }
 
 static PORTAL: Mutex<Option<Portal>> = Mutex::new(None);
@@ -66,8 +85,15 @@ impl Portal {
     /// answer be missing, so it has to be taken off like any other.
     pub fn put(&mut self, slot: usize, placed: Placed, put: impl FnOnce() -> Result<Vec<String>, String>) -> Result<Vec<String>, String> {
         let_the_portal_settle();
+        let half = figures::half(placed.id).is_some();
+        if let Some(on) = self.half_on.filter(|_| half) {
+            std::thread::sleep(half_waits(on.elapsed()));
+        }
         self.slots.put(slot, placed);
         let names = put();
+        if half {
+            self.half_on = Some(Instant::now());
+        }
         self.keep(&names);
         names
     }
@@ -89,6 +115,27 @@ impl Portal {
     /// Whether anything is in `slot`, or may be.
     pub fn may_hold(&self, slot: usize) -> bool {
         self.slots.at(slot).is_some() || self.on.get(slot).is_some_and(|name| !name.is_empty())
+    }
+
+    /// The slot a friend's figure goes in, once what has to make way for it is
+    /// off.
+    fn room_for(
+        &mut self,
+        friend: &str,
+        kind: Kind,
+        read: impl FnOnce() -> Result<Vec<String>, String>,
+        clear: impl Fn(usize) -> Result<Vec<String>, String>,
+    ) -> Result<usize, Why> {
+        if self.lent.is_some() {
+            return Err(Why::DuelOn);
+        }
+        self.friend = friend.to_string();
+        let on = self.read(read).map_err(|_| Why::Failed)?;
+        let choice = self.slots.choose(Owner::Friend, kind, &on)?;
+        for slot in choice.off_first {
+            self.clear(slot, || clear(slot)).map_err(|_| Why::Failed)?;
+        }
+        Ok(choice.slot)
     }
 
     fn is_friends(&self, slot: usize) -> bool {
@@ -121,13 +168,49 @@ pub fn host_puts(
     character: Option<[u16; 2]>,
     put: impl FnOnce() -> Result<Vec<String>, String>,
 ) -> Result<Vec<String>, String> {
-    let [id, variant] = character.unwrap_or_default();
-    let kind = character.map_or(Kind::Character, |[id, _]| figures::kind(id));
+    let placed = hosts(file, character);
     with(pid, |portal| {
-        if let Some(why) = portal.turns_away(slot, kind) {
+        if let Some(why) = portal.turns_away(slot, placed.kind) {
             return Err(why);
         }
-        portal.put(slot, Placed { owner: Owner::Host, file: PathBuf::from(file), id, variant, kind }, put)
+        portal.put(slot, placed, put)
+    })
+}
+
+fn hosts(file: &Path, character: Option<[u16; 2]>) -> Placed {
+    let [id, variant] = character.unwrap_or_default();
+    let kind = character.map_or(Kind::Character, |[id, _]| figures::kind(id));
+    Placed { owner: Owner::Host, file: PathBuf::from(file), id, variant, kind }
+}
+
+/// One half of a swapper of the host's, and the slot it goes in.
+pub struct HostsHalf {
+    pub slot: usize,
+    pub file: PathBuf,
+    /// Its id and variant, when Omoio knows.
+    pub character: Option<[u16; 2]>,
+}
+
+/// Puts both halves of a swapper on with nothing in between, so the game
+/// hears of them at once. An emulator that isn't `quick`, whose windows do
+/// the work, can't, and gets them clearly apart. After an error the first may
+/// be on.
+pub fn host_puts_halves(
+    pid: u32,
+    halves: &[HostsHalf; 2],
+    quick: bool,
+    put: impl Fn(usize, &Path) -> Result<Vec<String>, String>,
+) -> Result<Vec<String>, String> {
+    let [one, other] = halves;
+    with(pid, |portal| {
+        if let Some(why) = halves.iter().find_map(|half| portal.turns_away(half.slot, hosts(&half.file, half.character).kind)) {
+            return Err(why);
+        }
+        portal.put(one.slot, hosts(&one.file, one.character), || put(one.slot, &one.file))?;
+        if !quick {
+            std::thread::sleep(HALVES_APART);
+        }
+        portal.put(other.slot, hosts(&other.file, other.character), || put(other.slot, &other.file))
     })
 }
 
@@ -152,16 +235,7 @@ pub fn friend_puts(
     load: impl FnOnce(usize) -> Result<Vec<String>, String>,
 ) -> Result<On, Why> {
     with(pid, |portal| {
-        if portal.lent.is_some() {
-            return Err(Why::DuelOn);
-        }
-        portal.friend = friend.to_string();
-        let on = portal.read(read).map_err(|_| Why::Failed)?;
-        let choice = portal.slots.choose(Owner::Friend, placed.kind, &on)?;
-        for slot in choice.off_first {
-            portal.clear(slot, || clear(slot)).map_err(|_| Why::Failed)?;
-        }
-        let slot = choice.slot;
+        let slot = portal.room_for(friend, placed.kind, read, &clear)?;
         let names = portal.put(slot, placed, || load(slot));
         if names.is_ok_and(|names| names.get(slot).is_some_and(|name| !name.is_empty())) {
             return Ok(On { slot, sure: true });
@@ -172,6 +246,44 @@ pub fn friend_puts(
             Ok(_) => Err(Why::Failed),
             Err(_) => Ok(On { slot, sure: false }),
         }
+    })
+}
+
+/// Makes a figure for the friend in an emulator that can only do so by putting
+/// it on, and leaves it there. `create` has the emulator make it in a slot.
+/// Taken off and put on again while the game was still loading it, Trap Team on
+/// the PS3 asked for player one's Skylander, which was on all along (30
+/// December 2026). It isn't sure to be on when the emulator didn't let go of
+/// one that went wrong, or it was never seen there: RPCS3 closes its figure
+/// maker first, and while its window stands still a slot said to be empty may
+/// be filled a moment later.
+pub fn friend_makes(
+    pid: u32,
+    friend: &str,
+    placed: Placed,
+    read: impl Fn() -> Result<Vec<String>, String>,
+    clear: impl Fn(usize) -> Result<Vec<String>, String>,
+    create: impl FnOnce(usize) -> Result<Vec<String>, String>,
+) -> Result<On, Why> {
+    with(pid, |portal| {
+        let slot = portal.room_for(friend, placed.kind, &read, &clear)?;
+        let made = portal.put(slot, placed.clone(), || create(slot));
+        // After an error the emulator is asked, since only its answer may be
+        // missing.
+        let on = if made.is_ok() { made.clone() } else { portal.read(&read) };
+        let went_on = on.is_ok_and(|names| names.get(slot).is_some_and(|name| !name.is_empty()));
+        if made.is_ok() && went_on {
+            return Ok(On { slot, sure: true });
+        }
+        if portal.clear(slot, || clear(slot)).is_err() {
+            return Ok(On { slot, sure: false });
+        }
+        if !went_on {
+            // Noted still, so it is asked for again (`take_off_stuck`).
+            portal.slots.put(slot, placed);
+            return Ok(On { slot, sure: false });
+        }
+        Err(Why::Failed)
     })
 }
 
@@ -306,6 +418,91 @@ pub(crate) mod tests {
         assert_eq!(host_puts(pid, 6, Path::new("mine"), Some([5, 0]), || panic!("filled")).unwrap_err(), LENT);
         assert_eq!(clears(pid, 0, || panic!("cleared")).unwrap_err(), LENT);
         with(pid, |portal| portal.lent = None);
+    }
+
+    #[test]
+    fn a_swappers_halves_go_on_at_once_or_clearly_apart() {
+        assert_eq!(half_waits(Duration::from_millis(5)), Duration::ZERO);
+        assert_eq!(half_waits(Duration::from_millis(150)), Duration::from_millis(350));
+        assert_eq!(half_waits(Duration::from_secs(9)), Duration::ZERO);
+
+        let _alone = alone();
+        let pid = std::process::id() ^ 2;
+        let went_on = Mutex::new(Vec::new());
+        let fill = |slot: usize, _: &Path| {
+            went_on.lock().unwrap().push((slot, Instant::now()));
+            Ok(vec!["half".to_string(); slot + 1])
+        };
+        let half = |slot, id| HostsHalf { slot, file: "half".into(), character: Some([id, 0]) };
+        host_puts_halves(pid, &[half(0, 2004), half(1, 1004)], true, fill).unwrap();
+        // The next half comes a moment later, as a friend's or a new one does,
+        // and a Skylander that is no half waits for nobody.
+        std::thread::sleep(AT_ONCE * 2);
+        host_puts(pid, 2, Path::new("whole"), Some([16, 0]), || fill(2, Path::new("whole"))).unwrap();
+        host_puts(pid, 3, Path::new("half"), Some([2015, 0]), || fill(3, Path::new("half"))).unwrap();
+        host_puts_halves(pid, &[half(4, 2000), half(5, 1000)], false, fill).unwrap();
+
+        let went_on = went_on.lock().unwrap();
+        assert_eq!(went_on.iter().map(|(slot, _)| *slot).collect::<Vec<_>>(), [0, 1, 2, 3, 4, 5]);
+        let after = |one: usize, other: usize| went_on[other].1 - went_on[one].1;
+        assert!(after(1, 2) < HALVES_APART);
+        assert!(after(1, 3) >= HALVES_APART);
+        assert!(after(4, 5) >= HALVES_APART, "through windows");
+    }
+
+    #[test]
+    fn a_figure_made_for_a_friend_stays_on_and_takes_nobodys_place() {
+        let _alone = alone();
+        let pid = std::process::id() ^ 3;
+        let emulator = Mutex::new(vec!["Spyro".to_string(), String::new(), String::new()]);
+        let on = || emulator.lock().unwrap().clone();
+        let fill = |slot: usize, name: &str| {
+            let mut on = emulator.lock().unwrap();
+            assert_eq!(on[slot], "", "slot {slot} is taken");
+            on[slot] = name.to_string();
+            Ok::<_, String>(on.clone())
+        };
+        let clear = |slot: usize| {
+            emulator.lock().unwrap()[slot].clear();
+            Ok(on())
+        };
+        let new = |id: u16| Placed { owner: Owner::Friend, file: "new".into(), id, variant: 0, kind: figures::kind(id) };
+        let make = |id: u16, create: &dyn Fn(usize) -> Result<Vec<String>, String>| friend_makes(pid, "Mia", new(id), || Ok(on()), clear, create);
+
+        assert_eq!(make(4, &|slot| fill(slot, "Bash")), Ok(On { slot: 1, sure: true }));
+        assert_eq!(on(), ["Spyro", "Bash", ""]);
+        assert!(with(pid, |portal| portal.is_friends(1)));
+        clears(pid, 1, || clear(1)).unwrap();
+
+        // It went on, and only the answer went wrong.
+        assert_eq!(make(4, &|slot| fill(slot, "Bash").and(Err("no answer".into()))), Err(Why::Failed));
+        assert_eq!(on(), ["Spyro", "", ""]);
+
+        // It is made and never seen on, and goes on once the slot was emptied.
+        assert_eq!(make(4, &|_| Ok(on())), Ok(On { slot: 1, sure: false }));
+        fill(1, "Bash").unwrap();
+        let names = with(pid, |portal| portal.read(|| Ok(on()))).unwrap();
+        assert_eq!(as_shown(names)[1], "Mia's Bash", "never the host's own");
+        clears(pid, 1, || clear(1)).unwrap();
+        assert_eq!(on(), ["Spyro", "", ""]);
+
+        // The friend's own trap makes way, and the host's doesn't.
+        with(pid, |portal| portal.put(1, new(210), || fill(1, "Trap"))).unwrap();
+        assert_eq!(make(211, &|slot| fill(slot, "Other trap")), Ok(On { slot: 1, sure: true }));
+        assert_eq!(on(), ["Spyro", "Other trap", ""]);
+        clears(pid, 1, || clear(1)).unwrap();
+        with(pid, |portal| portal.put(1, Placed { owner: Owner::Host, ..new(210) }, || fill(1, "Trap"))).unwrap();
+        assert_eq!(make(211, &|_| panic!("made")), Err(Why::HostsTrap));
+
+        // One the emulator keeps is still known to be there.
+        let kept = friend_makes(pid, "Mia", new(4), || Ok(on()), |_| Err("busy".into()), |slot| fill(slot, "Bash").and(Err("no answer".into())));
+        assert_eq!(kept, Ok(On { slot: 2, sure: false }));
+        assert!(with(pid, |portal| portal.slots.at(2).is_some()));
+        assert_eq!(make(5, &|_| panic!("made")), Err(Why::PortalFull));
+        clears(pid, 0, || clear(0)).unwrap();
+        assert_eq!(make(5, &|_| panic!("made")), Err(Why::HostFirst));
+        with(pid, |portal| portal.lent = Some(1));
+        assert_eq!(make(5, &|_| panic!("made")), Err(Why::DuelOn));
     }
 
     /// The emulator takes the figure and its answer doesn't come, or the read

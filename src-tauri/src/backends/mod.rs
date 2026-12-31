@@ -350,6 +350,13 @@ pub trait EmulatorBackend: Sync {
         Ok(false)
     }
 
+    /// Whether the emulator running as `pid` can make a figure for a friend
+    /// (coop/visitors.rs): with `portal_make`, or with `portal_create` and
+    /// taking it off again.
+    fn portal_makes(&self, _pid: u32) -> bool {
+        false
+    }
+
     /// Gets the emulator's own portal window open as the portal menu opens,
     /// before the game is hushed. An emulator that needs nothing leaves this.
     fn ready_portal(&self, _pid: u32) {}
@@ -465,6 +472,18 @@ pub trait EmulatorBackend: Sync {
     /// game.
     fn write_layout_to_start(&self, app: &AppHandle, _title_id: &str, scope: &str, players: &[Player]) -> Result<(), String> {
         self.write_layout(app, scope, players)
+    }
+
+    /// Which players use the console's own controller, connected to the PC, in
+    /// place of their pad in every game. `None` for an emulator that has no
+    /// such choice, or isn't installed.
+    fn own_remotes(&self, _app: &AppHandle) -> Option<Vec<bool>> {
+        None
+    }
+
+    /// Sets that for the player `at`, counted from 0.
+    fn set_own_remote(&self, _app: &AppHandle, _at: usize, _own: bool) -> Result<(), String> {
+        Err("This emulator can't do that.".to_string())
     }
 
     /// Why player 1 would have no pad in the emulator if a game started with

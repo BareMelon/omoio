@@ -17,6 +17,7 @@ struct World {
     states: Vec<CoopState>,
     fails: bool,
     held: bool,
+    here: Option<Here>,
     lent: Vec<Lend>,
 }
 
@@ -52,6 +53,7 @@ impl Parts for Fake {
     fn figures(&mut self, friend: &str, job: Job) {
         self.did(match job {
             Job::Put { ask, .. } => format!("put {ask} of {friend}"),
+            Job::Make { ask, id, variant } => format!("make {ask}, {id} {variant}, for {friend}"),
             Job::Refuse { ask, .. } => format!("refuse {ask}"),
             Job::Off { trip } => format!("off {}", trip.0[0]),
             Job::Have { trip, version } => format!("have {} {version}", trip.0[0]),
@@ -71,8 +73,14 @@ impl Parts for Fake {
     fn capture(&mut self, window: isize, pid: u32) {
         self.did(format!("capture {window} of {pid}"));
     }
-    fn pad_held(&self) -> bool {
+    fn pad_held(&mut self) -> bool {
         self.0.lock().unwrap().held
+    }
+    fn plays_on(&self) -> Option<String> {
+        Some("PS5 Controller".into())
+    }
+    fn here(&mut self, _: isize) -> Here {
+        self.0.lock().unwrap().here.unwrap_or(Here { in_front: true, asked: true, another: false })
     }
     fn show(&mut self, state: &CoopState) {
         self.0.lock().unwrap().states.push(state.clone());
@@ -646,7 +654,7 @@ fn the_lights_are_lit_only_while_both_try_their_pads() {
     let mut one = Try::ready(Way::Two);
     one.fake.0.lock().unwrap().held = true;
     one.wait(50);
-    assert!(one.state().host_pad);
+    assert!(one.state().host_pad && one.state().host_on.as_deref() == Some("PS5 Controller"));
     let drifts = PadState { sticks: [131, 122, 128, 128], ..PadState::rest() };
     one.pad.hear(&pad::write(&drifts, false, 1), one.now);
     one.wait(1);
@@ -656,7 +664,7 @@ fn the_lights_are_lit_only_while_both_try_their_pads() {
     assert!(one.state().friend_pad);
     one.tell(Told::Game(Game::Starting));
     one.tell(Told::Game(ON));
-    assert!(!one.state().host_pad && !one.state().friend_pad);
+    assert!(!one.state().host_pad && !one.state().friend_pad && one.state().host_on.is_none());
 }
 
 #[test]
@@ -665,6 +673,96 @@ fn what_cant_be_sent_is_said_and_the_game_goes_on() {
     one.tell(Told::Sending(vec![Trouble::NoSound]));
     assert_eq!(one.problem().0, Trouble::NoSound.says());
     assert!(one.state().step == Step::Playing);
+}
+
+#[test]
+fn the_line_is_noted_every_half_minute_and_when_the_picture_changes_size() {
+    let line = |lost, mended| rate::Line { lost, mended, delay_up_us: 0, kbps: 0 };
+    let began = Instant::now();
+    let at = |ms| began + Duration::from_millis(ms);
+    let mut noted = Noted::default();
+    assert_eq!(noted.hear(&line(0.5, 0.0), 720, at(0)), Some(0.5), "the first says what it begins with");
+    assert_eq!(noted.hear(&line(0.0, 0.0), 720, at(100)), None);
+    assert_eq!(noted.hear(&line(0.25, 0.25), 720, at(30_000)), Some(0.25), "both kinds, over all reports");
+    assert_eq!(noted.hear(&line(0.0, 0.0), 540, at(31_000)), Some(0.0));
+    assert_eq!(noted.hear(&line(0.0, 0.0), 540, at(60_900)), None);
+}
+
+/// The picture ends on the host's side, with the friend still there.
+fn picture_ends(one: &mut Try, trouble: Trouble) {
+    let epoch = one.epoch();
+    one.tell(Told::Said(epoch, Said::View(View::Ended(trouble))));
+}
+
+#[test]
+fn a_picture_that_ends_in_the_game_starts_again_three_times_and_then_the_friend_is_told() {
+    for trouble in [Trouble::NoCapture, Trouble::NoEncoder] {
+        let mut one = Try::playing(Way::Two);
+        (one.did(), one.said());
+        for number in 0..3 {
+            one.pad.hear(&pad::write(&PadState::rest(), false, number), one.now);
+            picture_ends(&mut one, trouble);
+            // A new connection says it once more.
+            picture_ends(&mut one, trouble);
+            assert_eq!(one.problem().0, trouble.says());
+            one.wait(2_900);
+            assert!(one.did().is_empty(), "the driver gets a moment");
+            one.wait(100);
+            assert_eq!(one.did(), ["capture 9 of 7"]);
+            one.tell(Told::Sending(Vec::new()));
+            assert!(one.state().problem.is_none(), "it works again, as far as anyone knows");
+        }
+        assert!(one.said().is_empty());
+        picture_ends(&mut one, trouble);
+        one.wait(10_000);
+        assert!(one.did().is_empty() && one.said() == [FromHost::NoPicture {}], "{trouble:?}");
+        assert!(one.state().step == Step::Playing, "the game and the sound go on");
+    }
+}
+
+#[test]
+fn a_picture_that_doesnt_even_start_again_counts_as_well() {
+    let mut one = Try::playing(Way::Two);
+    one.did();
+    for _ in 0..3 {
+        one.tell(Told::Sending(vec![Trouble::NoCapture, Trouble::NoSound]));
+        one.wait(3_000);
+        assert_eq!(one.did(), ["capture 9 of 7"]);
+    }
+    one.said();
+    one.tell(Told::Sending(vec![Trouble::NoCapture]));
+    one.wait(3_000);
+    assert!(one.did().is_empty() && one.said() == [FromHost::NoPicture {}]);
+}
+
+#[test]
+fn a_picture_that_lasted_is_started_again_however_often_it_ends() {
+    let mut one = Try::playing(Way::Two);
+    one.did();
+    for _ in 0..6 {
+        one.wait(60_000);
+        picture_ends(&mut one, Trouble::NoEncoder);
+        one.wait(3_000);
+        assert_eq!(one.did(), ["capture 9 of 7"]);
+    }
+}
+
+#[test]
+fn a_picture_that_ended_with_its_game_isnt_started_again() {
+    let mut one = Try::playing(Way::Two);
+    one.did();
+    picture_ends(&mut one, Trouble::GameClosed);
+    one.tell(Told::Sending(vec![Trouble::NoSound]));
+    one.wait(3_000);
+    assert!(one.did().is_empty());
+    // It ends for good, and the game a moment later.
+    picture_ends(&mut one, Trouble::NoCapture);
+    one.tell(Told::Game(Game::NotOn));
+    one.wait(10_000);
+    assert!(one.did().is_empty());
+    one.tell(Told::Game(ON));
+    one.wait(10_000);
+    assert_eq!(one.did(), ["capture 9 of 7"], "once, for the next game");
 }
 
 #[test]
@@ -710,6 +808,70 @@ fn the_host_is_told_once_when_the_friends_pad_has_gone_and_the_session_goes_on()
     }
 }
 
+/// `secs` in which the friend's Omoio says all the time that nothing is held.
+fn goes_on(one: &mut Try, number: &mut u32, secs: u64) {
+    for _ in 0..secs * 10 {
+        *number += 1;
+        one.pad.hear(&pad::write(&PadState::rest(), false, *number), one.now);
+        one.wait(100);
+    }
+}
+
+#[test]
+fn the_part_of_the_way_that_doesnt_work_is_said_while_it_doesnt() {
+    let (mut one, mut number) = (Try::playing(Way::Two), 0);
+    goes_on(&mut one, &mut number, 20);
+    assert!(one.state().problem.is_none(), "nobody has pressed anything yet");
+
+    one.fake.0.lock().unwrap().here = Some(Here { in_front: false, asked: true, another: false });
+    goes_on(&mut one, &mut number, 5);
+    assert_eq!(one.problem().0, Broken::Behind.words("Mia"));
+    one.tell(Told::Game(Game::On { window: 9, pid: 7, phase: Phase::Menu }));
+    assert!(one.state().problem.is_none(), "the menu is meant to be in front");
+    one.tell(Told::Game(ON));
+    goes_on(&mut one, &mut number, 5);
+    // The picture's own trouble takes its place, until that is over.
+    one.tell(Told::Sending(vec![Trouble::NoSound]));
+    goes_on(&mut one, &mut number, 1);
+    assert_eq!(one.problem().0, Trouble::NoSound.says());
+    one.tell(Told::Sending(Vec::new()));
+    assert_eq!(one.problem().0, Broken::Behind.words("Mia"));
+    one.fake.0.lock().unwrap().here = None;
+    goes_on(&mut one, &mut number, 1);
+    assert!(one.state().problem.is_none());
+
+    // Another program is in front of a game that hears no pad behind one.
+    one.tell(Told::Game(Game::On { window: 9, pid: 7, phase: Phase::Away }));
+    goes_on(&mut one, &mut number, 3);
+    assert!(one.state().problem.is_none());
+    goes_on(&mut one, &mut number, 2);
+    assert_eq!(one.problem().0, Broken::Behind.words("Mia"));
+    one.tell(Told::Game(Game::On { window: 9, pid: 7, phase: Phase::Hidden }));
+    assert!(one.state().problem.is_none(), "Big Picture is meant to be in front");
+    one.tell(Told::Game(ON));
+    goes_on(&mut one, &mut number, 5);
+    assert!(one.state().problem.is_none());
+
+    // Nothing more comes from the friend, and then their pad is out, which
+    // says more.
+    for _ in 0..60 {
+        one.wait(100);
+    }
+    assert_eq!(one.problem().0, Broken::NothingComes.words("Mia"));
+    one.tell(Told::PadOut(Some(Out::Gone)));
+    let gone = one.problem().0;
+    for _ in 0..60 {
+        one.wait(100);
+    }
+    assert_eq!(one.problem().0, gone);
+
+    let mut turns = Try::playing(Way::Turns);
+    for _ in 0..60 {
+        turns.wait(100);
+    }
+    assert!(turns.state().problem.is_none(), "the friend waits for their turn");
+}
+
 fn figure() -> crate::core::coop::words::Bytes1024 {
     crate::core::coop::words::Bytes(Box::new([0; 1024]))
 }
@@ -741,6 +903,23 @@ fn a_friend_is_told_what_is_on_the_portal_from_the_start() {
     assert_eq!(one.did(), ["reach", "connect 1", "again"]);
     one.tell(Told::End(Why::Removed, channel().0));
     assert!(one.is_over() && one.did() == ["end after a word"], "nothing was brought, so nothing is waited for");
+}
+
+#[test]
+fn a_new_figure_is_made_only_while_a_game_that_takes_them_is_on() {
+    let mut one = Try::ready(Way::Two);
+    one.host.about.figures = true;
+    one.did();
+    one.said();
+    one.says(FromFriend::Make { ask: 1, id: 16, variant: 0 });
+    assert!(one.said() == [FromHost::No { ask: 1, why: Why::GameEnded }]);
+    one.tell(Told::Game(Game::Starting));
+    one.tell(Told::Game(ON));
+    one.did();
+    one.said();
+    one.says(FromFriend::Make { ask: 2, id: 16, variant: 0 });
+    assert!(one.did().iter().any(|did| did.starts_with("make 2, 16 0, for ")));
+    assert!(one.said().is_empty(), "who looks after the figures answers");
 }
 
 #[test]

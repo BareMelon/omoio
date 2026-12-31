@@ -63,6 +63,8 @@ export interface CoopState {
   /// Whether a pad is held on each side right now, for its light.
   friendPad: boolean;
   hostPad: boolean;
+  /// What the host will play on, by its name, while the two try theirs.
+  hostOn?: string;
   /// How long an invite still works, or how long a lost line is waited for.
   secondsLeft?: number;
   problem?: { text: string; can: ("swap" | "home" | "again" | "code" | "long")[] };
@@ -109,6 +111,7 @@ export type FromFriend =
   | { t: "duel"; b: string }
   | { t: "swap"; code: string }
   | { t: "keeps" }
+  | { t: "no-picture" }
   | { t: "bye" };
 
 export type FromHost =
@@ -128,6 +131,7 @@ export type FromHost =
   | { t: "duel"; b: string }
   | { t: "swap"; code: string }
   | { t: "keeps" }
+  | { t: "no-picture" }
   | { t: "bye"; why: Why };
 
 /// What Rust tells the friend's page over its channel.
@@ -138,12 +142,14 @@ export type ToPage =
   /// The menu button: the card opens, or closes.
   | { t: "menu" }
   /// What is in the player's hands, null once the controller is out, and the
-  /// place of the menu button on it.
-  | { t: "hands"; family: PadFamily | null; opener: string }
+  /// place of the menu button on it. `east` is what the right face button is
+  /// on: a place on the pad, or keys separated by spaces.
+  | { t: "hands"; family: PadFamily | null; opener: string; east: string | null }
   /// The figures in the game, and this player's own among them by their files
   /// here: without a slot while on the way in, `leaving` on the way home.
-  /// `said` is what came of the last thing asked.
-  | { t: "figures"; on: Slot[]; mine: { path: string; slot: number | null; leaving: boolean }[]; said: string | null }
+  /// `said` is what came of the last thing asked, and `making` the id and
+  /// variant of a new one that is on its way.
+  | { t: "figures"; on: Slot[]; mine: { path: string; slot: number | null; leaving: boolean }[]; said: string | null; making?: [number, number] }
   /// A line that is gone is waited for this long from now on, and the player
   /// can come back after it without a new code.
   | { t: "waits"; seconds: number }

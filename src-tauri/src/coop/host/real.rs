@@ -2,9 +2,11 @@
 //! network, WebRTC, and the capture of the game's picture and sound.
 
 use super::{About, Game, Host, Parts, Told};
+use crate::backends::rpcs3::overlay;
 use crate::coop::capture::{picture, View};
 use crate::coop::encode::Encoded;
 use crate::coop::meeting::{self, Press};
+use crate::coop::own_pads::OwnPads;
 use crate::coop::path::{Heard, Path};
 use crate::coop::peer::{Keys, Out, Peer, Said};
 use crate::coop::sound::sound;
@@ -12,13 +14,16 @@ use crate::coop::lender::{self, Lend};
 use crate::coop::visitors::{self, Job};
 use crate::coop::{clock_us, hold, publish, Opened, Running, Sitting, Trouble, NO_ADDRESS};
 use crate::core::coop::code::{self, Fingerprint, Invite, Place, Reply};
+use crate::core::coop::links::Here;
 use crate::core::coop::packet::What;
 use crate::core::coop::pad::FriendPad;
 use crate::core::coop::rate::{Rate, Setting};
 use crate::core::coop::state::{Can, CoopState, Problem};
 use crate::core::coop::stopped::HostStopped;
+use crate::core::coop::turns::Way;
 use crate::core::coop::words::{FromHost, Why};
 use crate::core::coop::Side;
+use crate::core::pad_layout::{Pad, Player};
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -59,6 +64,9 @@ pub(in crate::coop) fn start(
         setting: Arc::new(Mutex::new(Rate::new(place).setting())),
         capture: Arc::default(),
         pad: sitting.pad.clone(),
+        in_hand: sitting.in_hand.clone(),
+        tried: OwnPads::default(),
+        played: OwnPads::default(),
         short: kind == Kind::Short,
         about: about.clone(),
         figures: None,
@@ -144,11 +152,27 @@ async fn invite(tell: &Sender<Told>, way: &Opened<Keys>, about: About, place: Pl
 /// Where the picture and sound go. They go on while a connection is made anew,
 /// so the new one has a picture at once.
 #[derive(Default)]
-struct Sent(Mutex<Option<Arc<Peer>>>);
+struct Sent {
+    peer: Mutex<Option<Arc<Peer>>>,
+    /// How the picture was doing last.
+    view: Mutex<Option<View>>,
+    /// The encoders that have hung, by name, each with the process of the game
+    /// it was in. One may only have stalled, so the next game has it back.
+    hung: Mutex<Vec<(u32, String)>>,
+}
 
 impl Sent {
     fn peer(&self) -> Option<Arc<Peer>> {
-        hold(&self.0).clone()
+        hold(&self.peer).clone()
+    }
+
+    /// Sends it to `peer` from now on. A picture that ended while there was no
+    /// connection is said on this one, or nobody would start it again.
+    fn to(&self, peer: Arc<Peer>) {
+        *hold(&self.peer) = Some(peer.clone());
+        if let Some(view @ View::Ended(_)) = *hold(&self.view) {
+            peer.view(view);
+        }
     }
 }
 
@@ -170,9 +194,18 @@ impl Out for Sent {
     }
 
     fn view(&self, view: View) {
+        *hold(&self.view) = Some(view);
         if let Some(peer) = self.peer() {
             peer.view(view);
         }
+    }
+
+    fn hung(&self, pid: u32, encoder: &str) {
+        hold(&self.hung).push((pid, encoder.into()));
+    }
+
+    fn has_hung(&self, pid: u32, encoder: &str) -> bool {
+        hold(&self.hung).iter().any(|(game, hung)| *game == pid && hung == encoder)
     }
 }
 
@@ -196,6 +229,10 @@ struct Real {
     setting: Arc<Mutex<Setting>>,
     capture: Arc<Mutex<Capture>>,
     pad: Arc<FriendPad>,
+    in_hand: Arc<Mutex<Option<Pad>>>,
+    /// The host's pads while the two try theirs, and in the game.
+    tried: OwnPads,
+    played: OwnPads,
     short: bool,
     about: About,
     /// What looks after what the friend brings and says what is on the portal,
@@ -244,7 +281,7 @@ impl Parts for Real {
             Ok::<_, String>((peer, said))
         });
         let (peer, said) = started.ok_or("The connection has closed.")??;
-        *hold(&self.sent.0) = Some(peer);
+        self.sent.to(peer);
         let (tell, pad) = (self.tell.clone(), self.pad.clone());
         std::thread::spawn(move || {
             for said in said {
@@ -266,7 +303,7 @@ impl Parts for Real {
     }
 
     fn disconnect(&mut self) {
-        *hold(&self.sent.0) = None;
+        *hold(&self.sent.peer) = None;
     }
 
     fn say(&mut self, word: &FromHost) {
@@ -276,7 +313,7 @@ impl Parts for Real {
     }
 
     fn figures(&mut self, friend: &str, job: Job) {
-        if self.figures.is_none() && matches!(job, Job::Put { .. } | Job::Owed { .. } | Job::Again) {
+        if self.figures.is_none() && matches!(job, Job::Put { .. } | Job::Make { .. } | Job::Owed { .. } | Job::Again) {
             let sent = self.sent.clone();
             let say = move |word: &FromHost| {
                 if let (Some(peer), Ok(text)) = (sent.peer(), serde_json::to_string(word)) {
@@ -285,11 +322,15 @@ impl Parts for Real {
             };
             self.figures = visitors::start(&self.app, &self.about, friend.to_string(), Box::new(say), self.tell.clone());
         }
-        let asked = if let Job::Put { ask, trip, .. } | Job::Refuse { ask, trip, .. } = &job { Some((*ask, trip.clone())) } else { None };
+        let asked = match &job {
+            Job::Put { ask, trip, .. } | Job::Refuse { ask, trip, .. } => Some((*ask, Some(trip.clone()))),
+            Job::Make { ask, .. } => Some((*ask, None)),
+            _ => None,
+        };
         let taken = self.figures.as_ref().is_some_and(|figures| figures.send(job).is_ok());
         if let (false, Some((ask, trip))) = (taken, asked) {
             self.say(&FromHost::No { ask, why: Why::Failed });
-            if self.figures.is_none() {
+            if let Some(trip) = trip.filter(|_| self.figures.is_none()) {
                 self.say(&FromHost::Gone { trip });
             }
         }
@@ -311,6 +352,8 @@ impl Parts for Real {
             capture.asked += 1;
             capture.asked
         };
+        // How the one before did is no word about this one.
+        *hold(&self.sent.view) = None;
         let (capture, setting, sent, tell) = (self.capture.clone(), self.setting.clone(), self.sent.clone(), self.tell.clone());
         // Starting the encoder can take a moment.
         std::thread::spawn(move || {
@@ -345,8 +388,38 @@ impl Parts for Real {
         });
     }
 
-    fn pad_held(&self) -> bool {
-        !crate::pads::held_anywhere().is_empty()
+    fn pad_held(&mut self) -> bool {
+        self.played = OwnPads::default();
+        let (app, about) = (&self.app, &self.about);
+        // One that is passed goes through Omoio, which can't read them all.
+        let may = |player: &Player| about.way == Way::Two || crate::pads::can_pass(player);
+        // Another program's keys are its own.
+        let typed = overlay::front_belongs_to(&[std::process::id()]);
+        let held = self.tried.look(|| crate::controllers::by_the_layout(app, &about.title_id), may, typed);
+        let Some(pad) = self.tried.in_hand().filter(|_| held).map(|player| &player.pad) else { return false };
+        // The layout has the keyboard already, where it can be in hand.
+        let now = Some(pad.clone()).filter(|pad| !pad.is_keyboard());
+        let before = std::mem::replace(&mut *hold(&self.in_hand), now.clone());
+        if before != now {
+            crate::omoio_log::line(&format!("with a friend, the host has {} ({})", pad.name, pad.device));
+        }
+        true
+    }
+
+    fn plays_on(&self) -> Option<String> {
+        let pressed = hold(&self.in_hand).clone();
+        pressed.or_else(|| self.tried.in_hand().map(|player| player.pad.clone())).map(|pad| pad.name)
+    }
+
+    fn here(&mut self, window: isize) -> Here {
+        // The next time they try them, any of the host's can be chosen again.
+        self.tried = OwnPads::default();
+        let front = overlay::front() == window;
+        Here {
+            in_front: !crate::session::deaf_behind(self.about.console) || front,
+            asked: crate::pads::apart().is_some() || crate::dsu::is_asked_for(crate::dsu::slot_for(self.about.way)),
+            another: self.about.way == Way::Two && self.played.is_another(crate::controllers::given, front),
+        }
     }
 
     fn show(&mut self, state: &CoopState) {
@@ -376,5 +449,19 @@ impl Parts for Real {
 
     fn clock_us(&self) -> u64 {
         clock_us()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_encoder_that_hung_is_left_out_for_that_game_only() {
+        let sent = Sent::default();
+        sent.hung(7, "Card");
+        assert!(sent.has_hung(7, "Card"));
+        assert!(!sent.has_hung(7, "Windows"));
+        assert!(!sent.has_hung(8, "Card"), "the next game has it back");
     }
 }

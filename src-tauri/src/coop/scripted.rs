@@ -177,7 +177,7 @@ pub(super) fn sit(app: &AppHandle, game: &Game) -> Result<(), String> {
     let backend = crate::backends::for_console(game.console).ok_or("No emulator runs this game.")?;
     let seat = backend.takes_a_friend(app, game, way)?;
     say(&format!("in {}, {way:?}. {}", game.title, seat.plays_with));
-    let place = Sitting { way, pad: Arc::default(), turns: Arc::default() };
+    let place = Sitting::new(way);
     hold(&app.state::<Coop>().on).seat = Some(Seated::new(&game.title_id, place.clone()));
     let app = app.clone();
     std::thread::spawn(move || play(&app, file, &place));
@@ -246,7 +246,7 @@ mod tests {
     use super::*;
     use crate::core::coop::pad::FriendPad;
 
-    const REST: PadState = PadState { buttons: 0, sticks: [128; 4], triggers: [0; 2], gyro: [0.0; 3] };
+    const REST: PadState = PadState { buttons: 0, sticks: [128; 4], triggers: [0; 2], accel: crate::core::tilt::LEVEL, gyro: [0.0; 3] };
 
     #[test]
     fn a_script_is_read_a_step_at_a_time() {

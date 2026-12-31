@@ -1,3 +1,4 @@
+import type { Console } from "../api";
 import type { FromHost, Phase, Turn, Way, Why } from "./types";
 import { t } from "../language";
 import { clock } from "./words";
@@ -11,6 +12,7 @@ export interface Visit {
   /// Names as they may be shown, once the host has said them.
   host: string | null;
   title: string;
+  console: Console | null;
   way: Way | null;
   /// This player can bring what they have saved into the game.
   figures: boolean;
@@ -19,6 +21,8 @@ export interface Visit {
   /// Whether there is a picture, and whether the connection ever was.
   picture: boolean;
   met: boolean;
+  /// The host's Omoio has given up on the picture, though the game goes on.
+  gaveUp: boolean;
   /// Seconds left of waiting for a line that is gone.
   back: number | null;
   /// Whether this window is in front, and a pad or keyboard is there to play
@@ -33,12 +37,14 @@ export interface Visit {
 export const start: Visit = {
   host: null,
   title: "",
+  console: null,
   way: null,
   figures: false,
   turn: "host",
   phase: "waiting",
   picture: false,
   met: false,
+  gaveUp: false,
   back: null,
   front: true,
   pad: true,
@@ -51,11 +57,13 @@ export const start: Visit = {
 export function after(visit: Visit, word: FromHost): Visit {
   switch (word.t) {
     case "welcome":
-      return { ...visit, met: true, host: shownText(word.name, 24) || t("Friend"), title: shownText(word.title, 120) };
+      return { ...visit, met: true, host: shownText(word.name, 24) || t("Friend"), title: shownText(word.title, 120), console: word.console };
     case "plays":
       return word.way === "two" || word.way === "turns" ? { ...visit, way: word.way, figures: word.figures === true } : visit;
     case "phase":
-      return ["waiting", "playing", "menu", "hidden", "away", "ending"].includes(word.now) ? { ...visit, phase: word.now } : visit;
+      return ["waiting", "playing", "menu", "hidden", "away", "ending"].includes(word.now) ? { ...visit, phase: word.now, gaveUp: visit.gaveUp && word.now !== "waiting" } : visit;
+    case "no-picture":
+      return { ...visit, gaveUp: true };
     case "turn":
       return word.now === "host" || word.now === "friend" ? { ...visit, turn: word.now } : visit;
     case "bye":
@@ -91,6 +99,7 @@ export function over(visit: Visit): Over | null {
   const host = visit.host ?? t("Your friend");
   if (visit.phase === "ending") return { title: t("{host} is stopping the game", { host }) };
   if (visit.phase === "waiting") return { title: t("Waiting for {host} to start the game", { host }), line: placeWords(visit.way) };
+  if (visit.gaveUp) return { title: t("{host}'s PC can't send the picture any more", { host }), line: t("Ask {host} to start the game again.", { host }) };
   if (!visit.picture) return { title: t("{host} is starting the game", { host }), line: placeWords(visit.way) };
   if (!visit.front) return { title: t("Click here to play") };
   if (visit.phase === "menu") return { title: t("{host} is in a menu", { host }) };
@@ -134,9 +143,10 @@ export function turnWords(visit: Visit): string {
   return visit.turn === "friend" ? t("Your turn") : t("{host} has the controller", { host: visit.host ?? t("Your friend") });
 }
 
-/// What is said for a moment when the turn changes or play begins.
-export function turnNote(visit: Visit): string {
-  if (visit.way === "two") return t("You are player 2. Press a button to join in.");
+/// What is said for a moment when the turn changes or play begins. `joins` is
+/// how player 2 gets into this game, where that takes more than any button.
+export function turnNote(visit: Visit, joins: string | null): string {
+  if (visit.way === "two") return joins ? `${t("You are player 2.")} ${joins}` : t("You are player 2. Press a button to join in.");
   return visit.turn === "friend" ? t("Your turn") : t("{host} has the controller.", { host: visit.host ?? t("Your friend") });
 }
 

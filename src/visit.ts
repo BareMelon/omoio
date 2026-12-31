@@ -2,14 +2,15 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import "./styles/tokens.css";
 import "./styles/elements.css";
 import "./styles/visit.css";
-import { visitAnswer, visitAskTurn, visitDuel, visitGiveBack, visitHeard, visitKey, visitLeave, visitLine, visitInput, visitOpen, visitPictures, type PadFamily } from "./api";
+import { visitAnswer, visitAskTurn, visitDuel, visitGiveBack, visitHeard, visitKey, visitLeave, visitLine, visitInput, visitOpen, visitPictures, visitStands, type PadFamily } from "./api";
 import { MARK } from "./components/icons";
 import { capFace } from "./components/padArt";
-import { nameOf } from "./components/padNames";
+import { keyboardLayout, keyNames, nameOf, type KeyLayout } from "./components/padNames";
 import { duelPage, duelSays, type DuelPage } from "./coop/toyDuel";
-import { figureMenu, HOME_FIRST, hostPuts, MENU, NONE, type FigureMenu, type Figures } from "./coop/toyFigures";
+import { figureMenu, HOME_FIRST, hostPuts, joinWords, MENU, NONE, Offers, type FigureMenu, type Figures } from "./coop/toyFigures";
 import { Hand } from "./coop/hand";
 import { link } from "./coop/link";
+import { Still } from "./coop/still";
 import type { Duel, FromHost, ToPage } from "./coop/types";
 import { after, barWords, cardLines, delayWords, leaveWords, over, SLOW, start, turnNote, turnWords, type Pick, type Visit } from "./coop/visitWords";
 import { node } from "./menu/dom";
@@ -30,6 +31,8 @@ const GONE = 3_000;
 const WAITS = 60_000;
 /// How long a note stays, and how long until the host can be asked again.
 const NOTE = 4_000;
+/// For what the player has to do something about later.
+const READ = 10_000;
 const ASK_AGAIN = 30_000;
 /// A held direction goes on through the card, as in the menus over a game.
 const REPEAT_AFTER = 380;
@@ -55,6 +58,9 @@ const noteBox = find<HTMLElement>(".visit-note");
 let visit: Visit = { ...start, front: document.hasFocus() };
 let family: PadFamily | null = null;
 let opener = "";
+/// What the right face button is on, and what the keys print here.
+let east: string | null = null;
+let keys: KeyLayout = null;
 /// How long a lost line is waited for in a game, once Omoio has said.
 let waits = WAITS;
 let noteUntil = 0;
@@ -66,6 +72,7 @@ let firstPicture = 0;
 let soundKnown = false;
 let figures: Figures = NONE;
 let duel: Duel | null = null;
+let offers = new Offers();
 
 const hand = new Hand();
 const line = link(video, last, audio, hand, {
@@ -75,8 +82,10 @@ const line = link(video, last, audio, hand, {
     if (!visit.picture) {
       firstPicture = performance.now();
       change({ picture: true });
-      note(turnNote(visit));
+      const joins = joinWords(visit, eastName());
+      note(turnNote(visit, joins), joins ? READ : NOTE);
     }
+    if (visit.gaveUp) change({ gaveUp: false });
     if (now < height) note(t("Lower picture quality, to keep up"));
     height = now;
   },
@@ -104,12 +113,20 @@ function told(message: ToPage) {
       if (card) closeCard();
       else if (!visit.ended) openCard();
       break;
-    case "hands":
+    case "hands": {
+      if (family && message.family && visit.picture && (family === "keyboard") !== (message.family === "keyboard")) {
+        note(message.family === "keyboard" ? t("You play on the keyboard and mouse now") : t("You play on the controller now"));
+      }
+      const caps = family !== (message.family ?? family) || east !== message.east;
       family = message.family ?? family;
       opener = message.opener;
+      east = message.east;
       change({ pad: message.family !== null });
+      // An open card names the buttons of what they play on.
+      if (caps && card && !card.menu && !card.duel && !card.leaving) openCard(card.picks[card.at]);
       drawBar();
       break;
+    }
     case "figures": {
       // Comes again with every version of a figure, in the middle of play.
       const said = message.said !== figures.said;
@@ -153,12 +170,17 @@ function toldDuel(now: Duel | null) {
 
 function heard(word: FromHost, text: string) {
   visitHeard(text).catch(() => {});
+  if (word.t === "characters") {
+    const to = offers;
+    void to.hear(word, visit).then((whole) => whole && to === offers && card?.menu?.offer(to.all));
+    return;
+  }
   const before = visit;
   visit = after(visit, word);
   if (visit.ended !== before.ended && visit.ended) end(visit.ended);
   if (visit.turn !== before.turn) {
     askedAt = -Infinity;
-    if (visit.picture) note(turnNote(visit));
+    if (visit.picture) note(turnNote(visit, null));
   }
   // The card's first line is now another, and a press on its way to the old
   // one must not land on it.
@@ -196,6 +218,7 @@ function rest() {
   noteBox.classList.remove("shown");
   figures = NONE;
   duel = null;
+  offers = new Offers();
   soundKnown = false;
   waits = WAITS;
   noteUntil = askedAt = -Infinity;
@@ -276,10 +299,10 @@ function draw() {
 }
 
 /// Says `words` for a moment, at the foot of the picture.
-function note(words: string) {
+function note(words: string, stays = NOTE) {
   noteBox.textContent = words;
   noteBox.classList.add("shown");
-  noteUntil = performance.now() + NOTE;
+  noteUntil = performance.now() + stays;
 }
 
 // ---- the card ----
@@ -308,8 +331,8 @@ function openCard(first?: Pick, leaving = false) {
   inner.setAttribute("aria-label", title);
   inner.append(node("h1", "visit-card-title", title));
   if (leaving) inner.append(node("p", "visit-card-line", `${leaveWords(visit)}${figures.mine.length > 0 ? ` ${HOME_FIRST}` : ""}`));
-  const puts = leaving ? null : hostPuts(visit);
-  if (puts) inner.append(node("p", "visit-card-line", puts));
+  const says = leaving || visit.phase === "waiting" ? [] : [hostPuts(visit), joinWords(visit, eastName())];
+  for (const words of says) if (words) inner.append(node("p", "visit-card-line", words));
   const rows = lines.map(([, words], at) => {
     const row = node("button", "visit-line", words);
     row.onclick = (event) => {
@@ -350,7 +373,7 @@ function openMenu() {
     cap.hidden = does.hidden = words === "";
     does.textContent = words;
   };
-  const menu = figureMenu(figures, visit, drawn, note);
+  const menu = figureMenu(figures, visit, offers.all, named, drawn, note);
   const hints = node("p", "visit-hints");
   hints.append(cap, does, node("kbd", "visit-cap", named("East")), t("Back"));
   inner.append(node("h1", "visit-card-title", MENU), menu.box, hints);
@@ -401,8 +424,15 @@ function closeCard() {
 }
 
 function named(place: string): string {
-  if (!family || family === "keyboard") return place === "South" ? "Enter" : "Esc";
+  if (!family || family === "keyboard") return KEY_NAMES[place];
   return nameOf(family, place);
+}
+
+/// What the right face button is called in the game, which on the keyboard is
+/// another key than the one that closes the card.
+function eastName(): string | null {
+  if (!family || !east) return null;
+  return family === "keyboard" ? (keyNames(east, keys)[0] ?? null) : nameOf(family, east);
 }
 
 function select(at: number) {
@@ -451,7 +481,7 @@ function press(place: string) {
     if (place === "East") openCard("duel");
     else card.duel.press(place);
   } else if (card?.menu) {
-    if (place === "East") openCard("own");
+    if (place === "East") card.menu.back() || openCard("own");
     else card.menu.press(place);
   } else if (place === "Up" || place === "Down") select((card?.at ?? 0) + (place === "Up" ? -1 : 1));
   else if (place === "South") pick();
@@ -487,7 +517,7 @@ function readLocalControls() {
   let dy = 0;
   let scheduled = false;
   function send(wheel = 0) {
-    if (family === "keyboard" && !visit.ended) {
+    if (!visit.ended) {
       void visitInput([...keys], buttons, Math.round(dx), Math.round(dy), wheel).catch(() => {});
     }
     dx = dy = 0;
@@ -499,7 +529,7 @@ function readLocalControls() {
       else if (!visit.ended) openCard();
       return;
     }
-    if (card || family !== "keyboard") return;
+    if (card) return;
     keys.add(event.code);
     send();
   });
@@ -531,11 +561,13 @@ function readLocalControls() {
   });
 }
 
-const KEYS: Record<string, string> = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Enter: "South", Escape: "East" };
+const KEYS: Record<string, string> = { ArrowUp: "Up", ArrowDown: "Down", ArrowLeft: "Left", ArrowRight: "Right", Enter: "South", Escape: "East", PageUp: "LB", PageDown: "RB" };
+const KEY_NAMES: Record<string, string> = { South: "Enter", East: "Esc", LB: t("Page Up"), RB: t("Page Down") };
 
 document.addEventListener("keydown", (event) => {
   // Windows' own, such as Alt with F4.
   if (event.altKey) return;
+  if (card?.menu?.types(event)) return;
   // Every other key is the game's, or the card's. None may load the page
   // again, print it or search it.
   event.preventDefault();
@@ -593,6 +625,21 @@ window.setInterval(async () => {
   if (!(await line.sound().catch(() => true))) note(t("No sound from this game"));
 }, 1000);
 
+const still = new Still();
+
+/// Pings that are answered keep the line for good, however still the picture
+/// stands. Only a connection whose pictures come and aren't decoded is made
+/// anew, which the host's side does once this one is closed: where none comes,
+/// a new one would bring none either.
+window.setInterval(async () => {
+  const comes = visit.picture && !visit.ended && visit.back === null && (visit.phase === "playing" || visit.phase === "menu");
+  const stands = still.look(comes ? await line.pictures().catch(() => null) : null, performance.now());
+  if (!stands) return;
+  visitStands(stands).catch(() => {});
+  if (stands.how === "undecoded" && !visit.ended) line.close();
+}, 1000);
+
+void keyboardLayout().then((layout) => (keys = layout));
 drawBar();
 draw();
 visitOpen(told)

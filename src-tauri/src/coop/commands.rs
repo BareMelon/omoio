@@ -6,8 +6,9 @@ use super::host::{Kind, Told as ToHost};
 use super::friend::Told as ToFriend;
 use super::{end, hold, invite, join, leave, page_opened, settings, state, Coop, NONE_ON};
 use crate::backends::Seat;
+use crate::core::console::Console;
 use crate::core::coop::code::{Fingerprint, Name, Place};
-use crate::core::coop::state::{CoopState, Step, ToPage, Who};
+use crate::core::coop::state::{CoopState, Stands, Step, ToPage, Who};
 use crate::core::coop::turns::{Turn, Way};
 use crate::core::coop::words::Why;
 use crate::core::duel_table::Press as DuelPress;
@@ -339,6 +340,12 @@ pub async fn visit_line(app: AppHandle, delay_ms: u32) -> Result<(), String> {
     to_friend(&app, ToFriend::Delay(delay_ms))
 }
 
+/// The host's picture stands still though the line is there, or moves again.
+#[tauri::command]
+pub async fn visit_stands(app: AppHandle, stands: Stands) -> Result<(), String> {
+    to_friend(&app, ToFriend::Stands(stands))
+}
+
 #[tauri::command]
 pub async fn visit_ask_turn(app: AppHandle) -> Result<(), String> {
     to_friend(&app, ToFriend::AskTurn)
@@ -360,6 +367,25 @@ pub async fn visit_figures(app: AppHandle) -> Result<Vec<super::away::Own>, Stri
 #[tauri::command]
 pub async fn visit_put(app: AppHandle, path: String) -> Result<(), String> {
     to_friend(&app, ToFriend::Put(path.into()))
+}
+
+/// Which of the characters the host named this player can pick, with what
+/// Omoio knows of each. The list comes from another PC, and so do the console
+/// and the title of its game.
+#[tauri::command]
+pub async fn visit_offers(
+    app: AppHandle,
+    console: Console,
+    title: String,
+    list: Vec<crate::core::figures::Character>,
+) -> Result<Vec<super::away::Offered>, String> {
+    aside(move || Ok(super::away::offered(&app, console, &title, list))).await
+}
+
+/// Asks for a new one of a character, which is saved here and put in the game.
+#[tauri::command]
+pub async fn visit_make(app: AppHandle, character: crate::core::figures::Character) -> Result<(), String> {
+    to_friend(&app, ToFriend::Make(character))
 }
 
 #[tauri::command]

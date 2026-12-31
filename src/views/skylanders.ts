@@ -1,17 +1,25 @@
+import { platform } from "../platform";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
+  collectedHats,
+  skylanderHats,
   skylandersCollection,
   usedSkylanders,
   villains as listVillains,
   type CollectedFigure,
+  type CollectedHats,
   type FigureClass,
   type FigureElement,
   type FigureKind,
+  type SkylanderHats,
   type SkylandersCollection,
   type SkylandersGame,
   type UsedSkylander,
   type Villain,
 } from "../api";
+import { HAT_ICON, HAT_SORTS, hatDetails, hatRows, hatsNote, hatTile, sortHats, type HatRow, type HatsFound, type HatSort } from "../components/hats";
+import { onceRead } from "../components/figureRead";
+import { hatsRead, noHatPictures, readHatsByItself } from "../components/hatsRead";
 import { icon } from "../components/icons";
 import { keepFocus, place, railItem, roving, searchField, segmented, select, stageHead } from "../components/place";
 import { upgradePath } from "../components/upgradePath";
@@ -20,7 +28,8 @@ import { image, node, svg } from "../menu/dom";
 import { ELEMENT_MARKS, ELEMENT_NAMES, ELEMENTS, withKaos } from "../menu/elements";
 import { KIND_MARKS } from "../menu/kinds";
 import { playTimeText, whenText } from "../playTime";
-import { dayOf, SKYLANDER_GAMES as GAMES, SKYLANDER_SORTS, skylanderFacts, skylanderNote, type SkylanderSort } from "../skylanders";
+import { dayOf, SKYLANDER_GAMES as GAMES, SKYLANDER_SORTS, skylanderFacts, skylanderNote, type SkylanderFact, type SkylanderSort } from "../skylanders";
+import { store } from "../state";
 import { emptyState } from "./view";
 import { capital, locale, parts, plural, t } from "../language";
 
@@ -29,7 +38,7 @@ import { capital, locale, parts, plural, t } from "../language";
 /// from the player's own games.
 
 type Kept = "all" | "saved" | "not";
-type Section = "every" | FigureElement | Exclude<FigureKind, "character"> | "villain";
+type Section = "every" | "hats" | FigureElement | Exclude<FigureKind, "character"> | "villain";
 
 /// One tile: a figure, or a villain of Trap Team's.
 interface Entry {
@@ -70,6 +79,8 @@ const ALSO: [Exclude<FigureKind, "character"> | "villain", string, string][] = [
 
 let collection: SkylandersCollection | null = null;
 let entries: Entry[] = [];
+const NO_HATS: SkylanderHats = { hats: [], names: {}, read_from: [], locked: null };
+let hats: HatsFound = { hats: NO_HATS, collected: [] };
 /// The figures could not be read at all, which is not the same as none.
 let unread = false;
 let query = "";
@@ -77,9 +88,12 @@ let game: SkylandersGame | "" = "";
 let kept: Kept = "all";
 let section: Section = "every";
 let sort: SkylanderSort = "time";
+let hatSort: HatSort = "have";
 /// The tile open in the drawer, and which of its files.
 let open: string | null = null;
 let file: string | null = null;
+/// The hat a figure in the drawer was opened from, by its tile.
+let fromHat: string | null = null;
 
 /// Its element's symbol, the game's own once Omoio has read it.
 function symbol(element: string): HTMLElement {
@@ -258,11 +272,19 @@ function about({ figure, villain, tint }: Entry): HTMLElement {
   return line;
 }
 
-function facts(rows: [string, string][]): HTMLElement {
+function facts(rows: SkylanderFact[]): HTMLElement {
   const list = node("dl", "fig-rows");
-  for (const [label, value] of rows) {
+  for (const [label, value, more, file] of rows) {
     const row = node("div", "");
-    row.append(node("dt", "", label), node("dd", "", value));
+    const says = node("dd", "", value);
+    if (more) says.append(node("small", "", more));
+    row.append(node("dt", "", label), says);
+    if (file) {
+      const picture = image(convertFileSrc(file));
+      picture.className = "fig-row-pic";
+      picture.onerror = () => picture.remove();
+      row.append(picture);
+    }
     list.append(row);
   }
   return list;
@@ -279,17 +301,18 @@ function questRows({ quest, trap }: Villain): [string, string][] {
   ];
 }
 
+/// The one of a figure's files the drawer shows.
+function shownFile({ figure, used }: Entry): CollectedFigure["saved"][number] | undefined {
+  const saved = figure?.saved ?? [];
+  return saved.find(({ name }) => name === file) ?? saved.find(({ name }) => name === used[0]?.name) ?? saved[0];
+}
+
 /// Everything about one: its picture large, how far it has come, its files
 /// and the games that take it.
 function details(entry: Entry): HTMLElement[] {
   const { figure, villain } = entry;
   const top = art(entry, "fig-big");
   const other = otherHalf(entry);
-  const close = node("button", "d-close");
-  close.innerHTML = icon("x");
-  close.setAttribute("aria-label", t("Close"));
-  close.onclick = () => show(null);
-  top.append(close);
 
   const body = node("div", "fig-body");
   body.append(node("h2", "", entry.name), about(entry));
@@ -310,7 +333,7 @@ function details(entry: Entry): HTMLElement[] {
   }
 
   const { saved, games, nintendo_only: nintendo } = figure!;
-  const chosen = saved.find(({ name }) => name === file) ?? saved.find(({ name }) => name === entry.used[0]?.name) ?? saved[0];
+  const chosen = shownFile(entry);
   const used = entry.used.find(({ name }) => name === chosen?.name);
   if (used) {
     const stats = node("div", "fig-stats");
@@ -379,39 +402,141 @@ function details(entry: Entry): HTMLElement[] {
   return [top, body];
 }
 
-function fillDrawer(entry: Entry): void {
+function fillDrawer(shown: Entry | HatRow): void {
   const at = drawer.scrollTop;
-  drawer.setAttribute("aria-label", entry.name);
-  keepFocus(drawer, () => drawer.replaceChildren(...details(entry)));
+  const [top, body] = "key" in shown ? details(shown) : hatDetails(shown, facts, (figure) => show(ownerOf(figure), figure.name));
+  const close = node("button", "d-close");
+  close.innerHTML = icon("x");
+  close.setAttribute("aria-label", t("Close"));
+  close.onclick = () => show(null);
+  top.append(close);
+  drawer.setAttribute("aria-label", shown.name);
+  keepFocus(drawer, () => drawer.replaceChildren(top, body));
   drawer.scrollTop = at;
 }
 
-function show(entry: Entry | null): void {
-  if (entry?.key !== open) file = null;
+function ownerOf(figure: UsedSkylander): Entry {
+  return entries.find((entry) => entry.used.includes(figure))!;
+}
+
+const hatKey = ({ id }: HatRow) => `hat-${id}`;
+
+/// What is open in the drawer, as it is now. A hat there tells of every game,
+/// whichever is chosen.
+function opened(): Entry | HatRow | undefined {
+  return entries.find((entry) => entry.key === open) ?? rowsOf("").find((row) => hatKey(row) === open);
+}
+
+/// The tiles off the screen have a guessed height until they come near
+/// (`content-visibility`), so one brought up can end beside its place. Looked
+/// at again as they are drawn.
+function bringUp(tile: HTMLElement, times = 4): void {
+  tile.scrollIntoView({ block: "nearest" });
+  if (times > 1) requestAnimationFrame(() => bringUp(tile, times - 1));
+}
+
+/// `of` is which of its files, or else the most played.
+function show(shown: Entry | HatRow | null, of: string | null = null): void {
+  const key = shown && ("key" in shown ? shown.key : hatKey(shown));
+  if (of !== null || key !== open) file = of;
   const was = open;
-  open = entry?.key ?? null;
+  // Out of a hat, a figure keeps the hat's tile as its place in the list.
+  const hat = was?.startsWith("hat-") ? was : fromHat;
+  fromHat = shown ? hat : null;
+  open = key;
   // Its button is about to go with the drawer. Past the drawer's last one the
   // focus is on the page itself.
   const at = document.activeElement;
-  const had = drawer.contains(at) || (!entry && was !== null && at === document.body);
-  if (entry) {
-    fillDrawer(entry);
+  const had = drawer.contains(at) || (!shown && was !== null && at === document.body);
+  if (shown) {
+    fillDrawer(shown);
     drawer.scrollTop = 0;
   }
-  drawer.classList.toggle("hidden", !entry);
-  root.classList.toggle("with-drawer", entry !== null);
+  drawer.classList.toggle("hidden", !shown);
+  root.classList.toggle("with-drawer", shown !== null);
   for (const each of stage.querySelectorAll<HTMLElement>(".fig")) {
     each.setAttribute("aria-pressed", String(each.dataset.key === open));
   }
   // The tiles are laid out anew beside the drawer, which can take the one
   // picked, or the one just closed, off the screen.
-  const tile = stage.querySelector<HTMLElement>(`.fig[data-key="${CSS.escape(entry?.key ?? was ?? "")}"]`);
-  tile?.scrollIntoView({ block: "nearest" });
-  if (had) (entry ? drawer.querySelector<HTMLElement>(".d-close") : (tile ?? stage.querySelector<HTMLElement>('.fig[tabindex="0"]')))?.focus();
+  const tileOf = (of: string | null) => (of === null ? null : stage.querySelector<HTMLElement>(`.fig[data-key="${CSS.escape(of)}"]`));
+  const tile = tileOf(key ?? was) ?? tileOf(hat);
+  if (tile) bringUp(tile);
+  if (!had) return;
+  // It may have no place here: a figure among the hats, or one a filter took
+  // away.
+  const near = () => tile ?? stage.querySelector<HTMLElement>('.fig[tabindex="0"]') ?? stage.querySelector("select") ?? list.querySelector<HTMLElement>("[aria-current]");
+  (shown ? drawer.querySelector<HTMLElement>(".d-close") : near())?.focus();
+}
+
+function rowsOf(of: SkylandersGame | ""): HatRow[] {
+  return hatRows(hats, entries.flatMap((entry) => entry.used), of);
+}
+
+/// How many of the hats the player has, or null while no save says.
+function hatsHad(rows: HatRow[]): number | null {
+  return rows.some(({ saves }) => saves.some(({ has }) => has !== null)) ? rows.filter(({ have }) => have === "yes").length : null;
+}
+
+function drawHats(top: boolean): void {
+  const at = stage.scrollTop;
+  const all = rowsOf(game);
+  const words = query.toLowerCase();
+  const says = ({ name, worn }: HatRow) => [name, ...worn.flatMap((figure) => [figure.name, figure.nickname ?? ""])];
+  const wanted = { all: null, saved: "yes", not: "no" }[kept];
+  const shown = sortHats(
+    all.filter((row) => (!wanted || row.have === wanted) && (!words || says(row).some((text) => text.toLowerCase().includes(words)))),
+    hatSort
+  );
+  const had = hatsHad(all);
+  const worn = all.filter((row) => row.worn.length > 0).length;
+  const said = words
+    ? plural(shown.length, "1 found", "{n} found")
+    : had !== null
+      ? t("{n} of {all} collected ## hats", { n: had, all: all.length })
+      : [all.length > 0 && plural(all.length, "1 hat", "{n} hats"), worn > 0 && t("{n} worn", { n: worn })].filter(Boolean).join(" · ");
+  const head = stageHead(t("Hats"), said);
+  if (all.length > 0) {
+    const numbers = all.some(({ adds }) => adds.length > 0);
+    head.append(
+      select(t("Sort"), numbers ? HAT_SORTS : HAT_SORTS.slice(0, 3), hatSort, (next) => {
+        hatSort = next;
+        drawStage(true);
+      })
+    );
+  }
+  const parts: HTMLElement[] = [head];
+  const { read_from: sources, hats: read, locked } = hats.hats;
+  const none = !read.some(({ picture }) => picture);
+  if (!words) {
+    if (sources.length > 0) parts.push(hatsRead(sources, none));
+    else if (none) parts.push(platform.os === "windows"
+      ? noHatPictures(locked)
+      : node("p", "hats-note", t("Hat pictures need the Windows extractor. Collection progress comes from your saves and figures.")));
+  }
+  const note = hatsNote(hats, game);
+  if (note && all.length > 0) parts.push(node("p", "hats-note", note));
+  const pictured = all.some(({ picture }) => picture);
+  if (shown.length > 0) {
+    const grid = node("div", pictured ? "figs hats" : "hats hat-lines");
+    grid.append(...shown.map((row) => hatTile(row, hatSort, hatKey(row) === open, pictured, () => show(hatKey(row) === open ? null : rowsOf("").find(({ id }) => id === row.id)!))));
+    roving(grid)(grid.querySelector<HTMLElement>('[aria-pressed="true"]') ?? (grid.firstElementChild as HTMLElement));
+    parts.push(grid);
+  } else if (words) parts.push(emptyState(t("No hats match \"{query}\"", { query }), t("Try a hat's name or a Skylander's.")));
+  else if (all.length > 0 && all.some(({ have }) => have === "unknown")) {
+    const title = kept === "saved" ? t("Omoio can't tell which hats you've collected") : t("Omoio can't tell which hats you're missing");
+    parts.push(emptyState(title, t("Omoio reads it from your saves in Trap Team, and in Spyro's Adventure on Wii.")));
+  } else if (all.length > 0 && kept === "saved") parts.push(emptyState(t("No hats collected yet"), t("Get one in the game. It shows here once the game has saved.")));
+  else if (all.length > 0) parts.push(emptyState(t("No hat is missing"), t("There is nothing here you don't have.")));
+  keepFocus(stage, () => stage.replaceChildren(...parts));
+  stage.scrollTop = top ? 0 : at;
 }
 
 function drawRail(): void {
   const here = entries.filter(inGame);
+  const listed = rowsOf(game);
+  const had = hatsHad(listed);
+  const anyHats = listed.length > 0 || hats.hats.read_from.length > 0 || hats.hats.locked !== null;
   // A villain in two traps is one villain caught.
   const count = (of: Section): [string, number] => {
     const all = here.filter((entry) => entry.section.includes(of));
@@ -431,13 +556,22 @@ function drawRail(): void {
   };
   const elements = [...ELEMENTS, ["kaos", "Kaos"] as const].flatMap(([id, label]) => item(id, symbol(id), label));
   const also = ALSO.flatMap(([kind, label]) => item(kind, kindMark(kind), label));
-  if (section !== "every" && count(section)[1] === 0) {
+  if (section === "hats" ? !anyHats : section !== "every" && count(section)[1] === 0) {
     section = "every";
     drawKept();
   }
   keepFocus(list, () =>
     list.replaceChildren(
       ...item("every", icon("layout-grid"), t("Every element")),
+      ...(anyHats
+        ? [
+            railItem(HAT_ICON, t("Hats"), listed.length > 0 ? `${had === null ? "" : `${had}/`}${listed.length}` : "", section === "hats", () => {
+              section = "hats";
+              drawKept();
+              drawStage(true);
+            }),
+          ]
+        : []),
       ...(elements.length > 0 ? [node("div", "rail-h", t("Elements")), ...elements] : []),
       ...(also.length > 0 ? [node("div", "rail-h", t("Also")), ...also] : [])
     )
@@ -447,6 +581,7 @@ function drawRail(): void {
 
 /// `top` for another set of tiles, which starts from its first.
 function drawStage(top: boolean): void {
+  if (section === "hats") return drawHats(top);
   const at = stage.scrollTop;
   // A search from the first line looks through everything there is.
   const wide = query !== "" && section === "every";
@@ -510,16 +645,18 @@ function drawGames(): void {
   );
 }
 
-/// Which of them to show. A villain is caught rather than saved.
+/// Which of them to show. A villain is caught rather than saved, and a hat
+/// the player has or not.
 function drawKept(): void {
   const villains = section === "villain";
+  const hat = section === "hats";
   keptSpot.replaceChildren(
     segmented<Kept>(
       t("Show"),
       [
         ["all", t("All")],
-        ["saved", villains ? t("Caught") : t("Saved ## the figures you have")],
-        ["not", villains ? t("Not caught") : t("Not saved")],
+        ["saved", hat ? t("Have ## the hats you have") : villains ? t("Caught") : t("Saved ## the figures you have")],
+        ["not", hat ? t("Missing ## the hats you don't have") : villains ? t("Not caught") : t("Not saved")],
       ],
       kept,
       (next) => {
@@ -536,6 +673,7 @@ let asked = 0;
 /// a figure. What is on the screen stays until the answer is there.
 async function arrived(): Promise<void> {
   const ask = ++asked;
+  void readHats(ask);
   const [found, used, villains] = await Promise.all([
     skylandersCollection().catch(() => null),
     usedSkylanders().catch((): UsedSkylander[] => []),
@@ -548,9 +686,27 @@ async function arrived(): Promise<void> {
   drawGames();
   drawRail();
   drawStage(false);
-  const still = entries.find((entry) => entry.key === open);
+  const still = opened();
   if (still) fillDrawer(still);
   else show(null);
+}
+
+/// On their own, since they can wait for a disc image on a drive that sleeps.
+async function readHats(ask: number): Promise<void> {
+  const [read, collected] = await Promise.all([skylanderHats().catch(() => NO_HATS), collectedHats().catch((): CollectedHats[] => [])]);
+  if (ask !== asked) return;
+  hats = { hats: read, collected };
+  void readHatsByItself(() => hats.hats.read_from);
+  // The figures come with them, once they are read.
+  if (!collection) return;
+  const at = section;
+  drawRail();
+  if (at === "hats") drawStage(false);
+  if (open?.startsWith("hat-")) {
+    const still = opened();
+    if (still) fillDrawer(still);
+    else show(null);
+  }
 }
 
 const { root, head, list, stage, drawer } = place("skylanders", "Skylanders", () => void arrived(), () => show(null));
@@ -566,5 +722,8 @@ head.append(
   keptSpot
 );
 drawKept();
+onceRead(() => {
+  if (store.get().view === "skylanders") void arrived();
+});
 
 export const skylandersPlace = root;

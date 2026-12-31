@@ -100,7 +100,8 @@ pub struct Upgrade {
 pub struct Source {
     title_id: String,
     title: &'static str,
-    /// Its pictures were read before, by a reader that left the upgrades.
+    /// Its pictures were read before, by a reader that left out what is
+    /// looked for.
     again: bool,
 }
 
@@ -221,7 +222,7 @@ pub fn renamed(data: &Path, from: &str, to: Option<&str>) {
 /// The game a figure was last used in. For one used before Omoio remembered
 /// that, it is the game that ran when its file was last written, while that
 /// session is still kept.
-fn last_game(data: &Path, figure: &Path) -> Option<String> {
+pub(crate) fn last_game(data: &Path, figure: &Path) -> Option<String> {
     let file = figure.file_name()?.to_string_lossy().into_owned();
     if let Some(title_id) = last_games(data).remove(&file) {
         return Some(title_id);
@@ -234,6 +235,32 @@ fn last_game(data: &Path, figure: &Path) -> Option<String> {
         session.started.parse::<u64>().is_ok_and(|ended| (ended.saturating_sub(session.seconds)..=ended + LATE).contains(&written))
     };
     sessions.into_iter().find(ran).map(|session| session.title_id)
+}
+
+/// The games in the library to read what is missing from: those `wanted`
+/// takes, and says which they are, whose folder of pictures hasn't got it yet,
+/// as `has` tells. The one last played first, then the newest. Beside them the
+/// first that was left out, as its disc image is encrypted.
+pub(crate) fn sources(data: &Path, library: &Library, last: Option<&str>, wanted: impl Fn(&library::Game) -> Option<Game>, has: impl Fn(&Path) -> bool) -> (Vec<Source>, Option<&'static str>) {
+    let source = |game: &library::Game| {
+        let which = wanted(game)?;
+        let folder = is_plain_id(&game.title_id).then(|| data.join("figure-pictures").join(&game.title_id))?;
+        if has(&folder) {
+            return None;
+        }
+        // A PS3 disc image that needs its key gives no pictures either. Looked
+        // at last, since its drive may have to wake first.
+        let locked = game.console == Console::Ps3
+            && crate::import::is_image(&game.path)
+            && crate::backends::rpcs3::image_encrypted(&game.path);
+        let own = Source { title_id: game.title_id.clone(), title: which.name(), again: folder.is_dir() };
+        // Of two of the same game, the one that needs no copy first.
+        Some(((last == Some(&*game.title_id), which, game.console == Console::Ps3), locked, own))
+    };
+    let mut found: Vec<_> = library.games().iter().filter_map(source).collect();
+    found.sort_by_key(|(rank, ..)| std::cmp::Reverse(*rank));
+    let (locked, open): (Vec<_>, Vec<_>) = found.into_iter().partition(|(_, locked, _)| *locked);
+    (open.into_iter().map(|(.., own)| own).collect(), locked.first().map(|(.., own)| own.title))
 }
 
 /// The upgrades of a saved Skylander, by its file's name without the
@@ -273,22 +300,9 @@ pub fn of(data: &Path, name: &str, can_read: bool) -> Option<SkylanderUpgrades> 
         }
     }
 
-    let source = |game: &library::Game| {
-        let which = known(game).filter(|&which| figures::reads(which, id, variant))?;
-        let folder = is_plain_id(&game.title_id).then(|| pictures.join(&game.title_id))?;
-        // A PS3 disc image that needs its key gives no pictures either.
-        let locked = game.console == Console::Ps3
-            && crate::import::is_image(&game.path)
-            && crate::backends::rpcs3::image_encrypted(&game.path);
-        (read(&folder).is_none() && !locked).then(|| {
-            let own = Source { title_id: game.title_id.clone(), title: which.name(), again: folder.is_dir() };
-            // Of two of the same game, the one that needs no copy first.
-            ((last.as_deref() == Some(&*game.title_id), which, game.console == Console::Ps3), own)
-        })
-    };
     let read_from = can_read
-        .then(|| library.games().iter().filter_map(source).max_by_key(|(rank, _)| *rank).map(|(_, own)| own))
-        .flatten();
+        .then(|| sources(data, &library, last.as_deref(), |game| known(game).filter(|&which| figures::reads(which, id, variant)), |folder| read(folder).is_some()))
+        .and_then(|(found, _)| found.into_iter().next());
     Some(SkylanderUpgrades { paths: Vec::new(), upgrades: Vec::new(), read_from })
 }
 

@@ -3,7 +3,7 @@ import "../src/styles/tokens.css";
 import "../src/styles/elements.css";
 import "../src/styles/app.css";
 import "../src/styles/bigpicture.css";
-import type { Console, Figure, Game, Listing, Mode, ModesSetup, Offer, Run, RunMember } from "../src/api";
+import type { Console, CollectedFigure, CollectedHats, Figure, Game, Listing, Mode, ModesSetup, Offer, OfferedFigure, OwnFigure, Run, RunMember, SkylanderHats, UsedSkylander } from "../src/api";
 import { askOverBigPicture, playAsked, renderBigPicture, sayOverBigPicture } from "../src/bigpicture/bigPicture";
 import "../src/styles/modes.css";
 import type { Kit, Screen } from "../src/bigpicture/kit";
@@ -18,6 +18,7 @@ import { importDropped, importing, openImportSheet } from "../src/components/imp
 import { buildsFor, startUpdateChecks, updateControls } from "../src/components/omoioUpdate";
 import { watchForRealPortal } from "../src/components/realPortal";
 import { aboutStartingOver, openSaves } from "../src/components/savesSheet";
+import { readFigures } from "../src/components/figureRead";
 import { openSetupIfNeeded } from "../src/components/setupSheet";
 import { openPacks } from "../src/components/packsSheet";
 import { renderPlayingBar } from "../src/components/playingBar";
@@ -26,8 +27,12 @@ import { renderTitlebar } from "../src/components/titlebar";
 import { row } from "../src/components/settingRow";
 import { openUpdates } from "../src/components/updatesSheet";
 import * as friend from "../src/coop/session";
-import { figureMenu, hostPuts, type Figures } from "../src/coop/toyFigures";
-import { start } from "../src/coop/visitWords";
+import { watchForOffline } from "../src/offline";
+import { toyLine } from "../src/coop/toy";
+import { figureMenu, hostPuts, joinWords, Offers, type Figures } from "../src/coop/toyFigures";
+import { after, over, start, turnNote } from "../src/coop/visitWords";
+import type { CoopState } from "../src/coop/types";
+import { stripSays } from "../src/coop/words";
 import { pressAsk } from "../src/menu/ask";
 import { notify } from "../src/menu/notices";
 import { borrow, here, host, page as modePage, reload, turnTo, type Host, type Pick } from "../src/modes/host";
@@ -41,6 +46,7 @@ import { renderEmulators } from "../src/views/emulators";
 import { renderHomebrew } from "../src/views/homebrew";
 import { renderLibrary } from "../src/views/library";
 import { renderLogs } from "../src/views/logs";
+import { skylanderFacts } from "../src/skylanders";
 import { skylandersPlace } from "../src/views/skylanders";
 import { renderUpdates } from "../src/views/updates";
 
@@ -100,6 +106,8 @@ function controllers(more: object = {}): object {
     unread: 0,
     switch_2: false,
     in_doubt: [],
+    own_remotes: null,
+    bluetooth: true,
     ...more,
   };
 }
@@ -120,6 +128,23 @@ test("A controller whose buttons may be read wrong is said, with what to do", as
   check(unknown.includes(`Omoio doesn't know ${name}`) && unknown.includes("XInput"), "an unknown pad: " + unknown);
   const eightBitDo = notes(await controllersPage({ in_doubt: [{ name, eight_bit_do: true }] }));
   check(eightBitDo.includes("set the switch on the back to 2.4G"), "an 8BitDo: " + eightBitDo);
+});
+
+test("A player can use their own Wii Remote, and is told when that can't be saved", async () => {
+  check(!(await controllersPage()).textContent!.includes("Your own Wii Remote"), "shown without Dolphin");
+  const own = [false, true, false, false];
+  const page = await controllersPage({ own_remotes: own });
+  const switches = () => [...page.querySelectorAll<HTMLElement>('.set [role="switch"]')].slice(-4);
+  check(switches().map((each) => each.getAttribute("aria-checked")).join() === own.join(), "who has one");
+  check(!page.textContent!.includes("had no Bluetooth"), "said with Bluetooth on");
+  answer("set_own_remote", () => {
+    throw "Close Dolphin first. It would write over this as it closes.";
+  });
+  switches()[0].click();
+  await until(() => page.textContent!.includes("Close Dolphin first."), "why not");
+  check(switches()[0].getAttribute("aria-checked") === "false", "the switch goes back");
+  const without = await controllersPage({ own_remotes: own, bluetooth: false });
+  check(without.textContent!.includes("had no Bluetooth"), "not said without Bluetooth");
 });
 
 test("A stick's label says what pressing it does", async () => {
@@ -1269,9 +1294,9 @@ test("Imaginators on the PS3 keeps a saved crystal under Saved and says why the 
 /// first list it gets.
 const MADE: Partial<Offer>[] = [
   { name: "Fiesta", game: "superchargers", id: 3400, variant: 0x4100, kind: "character", element: "undead", class: "supercharger" },
-  { name: "Air Hourglass", box_name: "Tempest Timer", game: "trapteam", id: 212, variant: 0x300e, kind: "trap", element: "air" },
-  { name: "Water Log Holder", box_name: "Wet Walter", game: "trapteam", id: 211, variant: 0x3002, kind: "trap", element: "water" },
-  { name: "Water Tiki", box_name: "Tidal Tiki", game: "trapteam", id: 211, variant: 0x3001, kind: "trap", element: "water" },
+  { name: "Tempest Timer", game: "trapteam", id: 212, variant: 0x300e, kind: "trap", element: "air" },
+  { name: "Wet Walter", game: "trapteam", id: 211, variant: 0x3002, kind: "trap", element: "water" },
+  { name: "Tidal Tiki", game: "trapteam", id: 211, variant: 0x3001, kind: "trap", element: "water" },
   { name: "Land Trophy", game: "superchargers", id: 3501, variant: 0x4000, kind: "trophy", terrain: "land", unlocks: { villains: ["Someone"], tracks: ["Somewhere"] } },
   { name: "Blast Zone (Bottom)", game: "swapforce", id: 1004, variant: 0x2000, kind: "character", element: "fire", half: "bottom" },
   { name: "Blast Zone (Top)", game: "swapforce", id: 2004, variant: 0x2000, kind: "character", element: "fire", half: "top" },
@@ -1295,7 +1320,7 @@ test("SuperChargers Racing says what its pieces do there, and offers no game mod
   const field = menu.querySelector<HTMLInputElement>(".portal-search-field")!;
   field.value = "tempest";
   field.dispatchEvent(new Event("input"));
-  check(menu.querySelector(".portal-item")?.textContent?.includes("Air Hourglass") === true, "a trap is found by the name on its box");
+  check(menu.querySelector(".portal-item")?.textContent?.includes("Tempest Timer") === true, "a trap is found by its name");
 });
 
 test("With only the game's own figures, those from earlier games are in a tab of their own", async () => {
@@ -1317,7 +1342,7 @@ test("With only the game's own figures, those from earlier games are in a tab of
   open(menu, "Favourites");
   check(tiles(menu) === "My Bash", `a favourite from an earlier game is there too: ${tiles(menu)}`);
   open(menu, EARLIER);
-  check(tiles(menu) === "My Bash,My Spyro,Wildfire,Snap Shot,Legendary Jawbreaker,Air Hourglass,Water Log Holder,Water Tiki,Blast Zone,Wash Buckler", tiles(menu));
+  check(tiles(menu) === "My Bash,My Spyro,Wildfire,Snap Shot,Legendary Jawbreaker,Tempest Timer,Tidal Tiki,Wet Walter,Blast Zone,Wash Buckler", tiles(menu));
   const heads = [...menu.querySelectorAll(".portal-grid .portal-shelf-head b")].map((head) => head.textContent).join();
   check(heads === "Saved,Trap Team,SWAP Force", heads);
 
@@ -1334,7 +1359,7 @@ test("With only the game's own figures, those from earlier games are in a tab of
     return { names: [...on], path: "C:/Wildfire.sky" };
   });
   menu.querySelector<HTMLButtonElement>(".portal-item.sel")!.click();
-  await until(() => tiles(menu) === "My Bash,Wildfire,My Spyro,Snap Shot,Legendary Jawbreaker,Air Hourglass,Water Log Holder,Water Tiki,Blast Zone,Wash Buckler", "it among the saved ones");
+  await until(() => tiles(menu) === "My Bash,Wildfire,My Spyro,Snap Shot,Legendary Jawbreaker,Tempest Timer,Tidal Tiki,Wet Walter,Blast Zone,Wash Buckler", "it among the saved ones");
   check(picked() === "Wildfire", `${picked()} is picked after`);
   menu.querySelector<HTMLButtonElement>(".portal-search-open")!.click();
   const field = menu.querySelector<HTMLInputElement>(".portal-search-field")!;
@@ -1354,6 +1379,9 @@ test("A whole swapper is one favourite, and goes on in one press", async () => {
   });
   const menu = await portalMenu("swapforce", "wiiu", "none", figures, MADE);
   const on = workingPortal(["", "", "", ""]);
+  answer("portal_load", () => {
+    throw "The halves went on one by one.";
+  });
   const key = (name: string) => document.dispatchEvent(new KeyboardEvent("keydown", { key: name, bubbles: true, cancelable: true }));
   const open = (name: string) => [...menu.querySelectorAll<HTMLButtonElement>(".portal-tab")].find((each) => each.textContent === name)!.click();
   const tiles = () => [...menu.querySelectorAll(".portal-name")].map((name) => name.textContent).join();
@@ -1373,6 +1401,43 @@ test("A whole swapper is one favourite, and goes on in one press", async () => {
   const half = await portalMenu("swapforce", "wiiu", "none", figures, MADE);
   open("Favourites");
   check([...half.querySelectorAll(".portal-name")].map((name) => name.textContent).join() === "Blast Zone (Top)", "a half alone is itself");
+});
+
+test("A new swapper's halves are made before either goes on beside another", async () => {
+  const there = ["Blast Zone (Top)", "Blast Zone (Bottom)", "", ""];
+  for (const windows of [false, true]) {
+    const figures = [saved("Blast Zone (Top)", 2004), saved("Blast Zone (Bottom)", 1004)];
+    const menu = await portalMenu("swapforce", "ps3", "none", figures, MADE, there);
+    const on = workingPortal([...there]);
+    const steps: string[] = [];
+    const make = ({ character }: { character: { name: string; id: number } }) => {
+      figures.push(saved(character.name, character.id));
+      return `C:/${character.name}.sky`;
+    };
+    answer("portal_make", (asked) => {
+      steps.push(`make ${asked.slot}`);
+      return windows ? null : { path: make(asked), names: [...on] };
+    });
+    answer("portal_create", (asked) => {
+      steps.push(`create ${asked.slot}`);
+      on[asked.slot] = asked.character.name;
+      return { path: make(asked), names: [...on] };
+    });
+    const load = ({ halves }: { halves: [number, string][] }) => {
+      steps.push("both");
+      for (const [slot, figure] of halves) on[slot] = figure.replace(/^.*\/|\.sky$/g, "");
+      return [...on];
+    };
+    answer("portal_load_halves", load);
+    [...menu.querySelectorAll<HTMLButtonElement>(".portal-tab")].find((each) => each.textContent === "Swappers")!.click();
+    const press = () => [...menu.querySelectorAll<HTMLButtonElement>(".portal-item")].find((each) => each.textContent!.includes("Wash Buckler"))!.click();
+    press();
+    await until(() => notice().includes("Now pick the bottom"), "the top picked");
+    press();
+    await until(() => notice().includes("Wash Buckler is on the portal"), "the second swapper on the portal");
+    check(on.join() === "Blast Zone (Top),Blast Zone (Bottom),Wash Buckler (Top),Wash Buckler (Bottom)", on.join());
+    check(steps.join() === (windows ? "make 2,make 2,create 2,create 3" : "make 2,make 2,both"), steps.join());
+  }
 });
 
 test("Hidden special editions are only where the player saved them", async () => {
@@ -1407,6 +1472,10 @@ function workingPortal(on: string[]): string[] {
     on[slot] = figure.replace(/^.*\/|\.sky$/g, "");
     return [...on];
   });
+  answer("portal_load_halves", ({ halves }: { halves: [number, string][] }) => {
+    for (const [slot, figure] of halves) on[slot] = figure.replace(/^.*\/|\.sky$/g, "");
+    return [...on];
+  });
   answer("portal_clear", ({ slot }) => {
     on[slot] = "";
     return [...on];
@@ -1435,7 +1504,7 @@ test("Trap Team on the Wii U says how player 2 joins, with the second Skylander 
       await until(() => on.includes(name) && notice().includes(`${name} is on the portal`), `${name} on the portal`);
       await until(() => !notice().includes("Putting"), "the end of it");
       await new Promise((done) => setTimeout(done, 50));
-      const told = notice().includes("when the game shows Join Game");
+      const told = notice().includes("when the game shows Join.");
       check(told === (console === "wiiu" && name === "Wildfire"), `${console}, ${name}: ${notice()}`);
     }
   }
@@ -1466,7 +1535,7 @@ async function villainsTab(figures: Partial<Figure>[], on = ["", "", "", ""]) {
 test("A villain in no trap gets a new one with one press, and only one", async () => {
   const figures: Partial<Figure>[] = [water("Full one", { empty: false, holds: { villain: 1014, variant: false, evolved: false } })];
   const { menu, portal, card, hinted, press } = await villainsTab(figures);
-  check(card().includes("Water TikiNew Water trap") && hinted(), card());
+  check(card().includes("Tidal TikiNew Water trap") && hinted(), card());
   let makes = 0;
   answer("portal_create", ({ slot, character }) => {
     makes += 1;
@@ -1478,7 +1547,7 @@ test("A villain in no trap gets a new one with one press, and only one", async (
   await until(() => notice().includes("isn't caught yet"), "what a press on the villain says");
   check(makes === 0 && !portal.some(Boolean), "looking at a villain puts nothing on");
   await press();
-  await until(() => notice().includes("Water Tiki is on the portal"), "the trap on the portal");
+  await until(() => notice().includes("Tidal Tiki is on the portal"), "the trap on the portal");
   await until(() => card().includes("Empty Water trapOn the portal"), "the card saying it is on");
   check(!hinted() && !menu.querySelector(".portal-card-action"), "nothing more to press");
   await press();
@@ -1522,11 +1591,11 @@ test("A trap that filled up since it was shown stays off, and one that can't be 
   figures[0] = water("My flask", { empty: false });
   await press();
   check(!portal.some(Boolean) && notice().includes("Your traps have changed"), `${portal} ${notice()}`);
-  check(card().includes("Water TikiNew Water trap"), card());
-  const other = await villainsTab([], ["Water Tiki", "", "", ""]);
+  check(card().includes("Tidal TikiNew Water trap"), card());
+  const other = await villainsTab([], ["Tidal Tiki", "", "", ""]);
   check(other.card().includes("can't tell if it is empty") && !other.hinted(), other.card());
   await other.press();
-  check(other.portal.join() === "Water Tiki,,,", `${other.portal}`);
+  check(other.portal.join() === "Tidal Tiki,,,", `${other.portal}`);
 });
 
 test("Moving on while an available trap goes on keeps the new place, and the trap is the pressed villain's", async () => {
@@ -1620,10 +1689,10 @@ test("A villain moved to another trap shows only in the one it was moved to", as
 
 test("A friend's trap stays, and a game mode with new figures uses only traps of its own", async () => {
   answer("portal_guests", () => [{ slot: 1, id: 212, variant: 0x300e }]);
-  const friends = await villainsTab([water("My flask")], ["", "Mia's Air Hourglass", "", ""]);
+  const friends = await villainsTab([water("My flask")], ["", "Mia's Tempest Timer", "", ""]);
   check(friends.card().includes("A friend's trap is on the portal") && !friends.hinted(), friends.card());
   await friends.press();
-  check(friends.portal.join() === ",Mia's Air Hourglass,,", `${friends.portal}`);
+  check(friends.portal.join() === ",Mia's Tempest Timer,,", `${friends.portal}`);
 
   answer("portal_guests", () => []);
   const run = {
@@ -1635,10 +1704,10 @@ test("A friend's trap stays, and a game mode with new figures uses only traps of
   const now = () => ({ run, slots, others: [], unread: 0 });
   answer("run_here", now);
   answer("run_pictures", () => []);
-  const traps = [water("Water Tiki", { variant: 0x3001, empty: false })];
+  const traps = [water("Tidal Tiki", { variant: 0x3001, empty: false })];
   answer("run_traps", () => traps);
   const { portal, card, press } = await villainsTab([water("My flask")]);
-  check(card().includes("Water Log HolderNew Water trap"), card());
+  check(card().includes("Wet WalterNew Water trap"), card());
   answer("run_put_other", ({ character, slot }) => {
     slots = [[slot, character.id, character.name]];
     traps.push(water(character.name, { variant: character.variant }));
@@ -1646,12 +1715,26 @@ test("A friend's trap stays, and a game mode with new figures uses only traps of
     return { names: [...portal], here: now(), note: null };
   });
   await press();
-  await until(() => card().includes("Water Log HolderEmpty Water trapOn the portal"), "the mode's own trap on");
+  await until(() => card().includes("Wet WalterEmpty Water trapOn the portal"), "the mode's own trap on");
   check(!called.includes("portal_load") && !called.includes("portal_create"), "none of the player's own");
   answer("run_here", () => ({ run: null, slots: [], others: [], unread: 0 }));
   send("portal-menu", { open: false, family: "keyboard" });
   send("portal-menu", { open: true, family: "keyboard" });
   await until(() => !document.getElementById("portal")!.textContent!.includes("One element"), "the menu without the mode");
+});
+
+test("SWAP Force on the Wii U says how player 2 joins once both have a whole Skylander", async () => {
+  const half = [saved("Wash Buckler (Top)", 2015), saved("Wash Buckler (Bottom)", 1015)];
+  const menu = await portalMenu("swapforce", "wiiu", "none", [...half, saved("Snap Shot", 455)], MADE);
+  const on = workingPortal(["", "", "", ""]);
+  await pressSaved(menu, "Snap Shot");
+  await until(() => notice().includes("Snap Shot is on the portal"), "player 1's");
+  await pressSaved(menu, "Wash Buckler (Top)");
+  await until(() => on.includes("Wash Buckler (Top)") && notice().includes("is on the portal"), "the first half on");
+  await new Promise((done) => setTimeout(done, 50));
+  check(!notice().includes("shows Join."), `half a swapper: ${notice()}`);
+  await pressSaved(menu, "Wash Buckler (Bottom)");
+  await until(() => on.includes("Wash Buckler (Bottom)") && notice().includes("shows Join."), "the word about player 2");
 });
 
 test("An item put on beside two Skylanders says nothing about player 2", async () => {
@@ -1662,7 +1745,7 @@ test("An item put on beside two Skylanders says nothing about player 2", async (
     await pressSaved(menu, name);
     await until(() => notice().includes(`${name} is on the portal`), name);
   }
-  await until(() => notice().includes("Join Game"), "the word about player 2");
+  await until(() => notice().includes("shows Join."), "the word about player 2");
   // An empty portal has it said again, and then both are back.
   await portalMenu("trapteam", "wiiu", "none", figures, MADE);
   await new Promise((done) => setTimeout(done, 50));
@@ -1673,7 +1756,7 @@ test("An item put on beside two Skylanders says nothing about player 2", async (
   await pressSaved(menu, "Anvil Rain");
   await until(() => notice().includes("Anvil Rain is on the portal"), "the item on the portal");
   await new Promise((done) => setTimeout(done, 50));
-  check(!notice().includes("Join Game"), notice());
+  check(!notice().includes("shows Join."), notice());
 });
 
 test("A game mode for two on the Wii U says how player 2 joins too", async () => {
@@ -1696,7 +1779,7 @@ test("A game mode for two on the Wii U says how player 2 joins too", async () =>
   await pressSaved(menu, "Snap Shot");
   await until(() => slots.length === 1, "the first one on");
   await pressSaved(menu, "Wildfire");
-  await until(() => slots.length === 2 && notice().includes("Join Game"), "the word about player 2");
+  await until(() => slots.length === 2 && notice().includes("shows Join."), "the word about player 2");
   answer("run_here", () => ({ run: null, slots: [], others: [], unread: 0 }));
   send("portal-menu", { open: false, family: "keyboard" });
   send("portal-menu", { open: true, family: "keyboard" });
@@ -1992,6 +2075,27 @@ test("Big Picture gets the firmware from a game's page", async () => {
   await until(() => !page.querySelector('[data-key="game:firmware"]'), "the page without the question");
   store.setBigPicture({ on: false, suspended: false });
   document.body.classList.remove("bp-on");
+});
+
+test("A 3DS game has No sound? too, without the game settings its emulator lacks", async () => {
+  answer("pads_connected", () => [PAD]);
+  answer("get_settings", () => ({}));
+  answer("portal_button", () => "Guide");
+  const page = onScreen(renderBigPicture());
+  store.setGames([{ ...OWNED, title_id: "0004000000030800", console: "n3ds", features: { saves: true, quiet_behind: true }, set_up: true, available: true, last_played: 1_700_000_000, size_bytes: 0 } as Game]);
+  document.body.classList.add("bp-on");
+  store.setBigPicture({ on: true, suspended: false });
+  const there = (key: string) => page.querySelector(`[data-key="game:${key}"][data-game="0004000000030800"]`);
+  try {
+    await until(() => page.querySelector('[data-game="0004000000030800"]'), "the game");
+    page.querySelector<HTMLElement>('[data-game="0004000000030800"]')!.click();
+    await until(() => there("sound"), "No sound?");
+    check(!there("settings") && !there("slow"), "settings Azahar hasn't got");
+  } finally {
+    store.setBigPicture({ on: false, suspended: false });
+    document.body.classList.remove("bp-on");
+    store.setGames([]);
+  }
 });
 
 /// The player's own portal, as real_portal.rs says it is.
@@ -2307,6 +2411,15 @@ test("A player who left a friend's game can still host their own, and finds the 
   send("coop", NOBODY_THERE);
 });
 
+test("A friend is told when the host's Omoio gives up on the picture", async () => {
+  const playing = after({ ...start, met: true, picture: true, host: "Mia" }, { t: "phase", now: "playing" });
+  check(over(playing) === null, "nothing is over the picture");
+  const gaveUp = after(playing, { t: "no-picture" });
+  check(over(gaveUp)?.title === "Mia's PC can't send the picture any more", "said: " + over(gaveUp)?.title);
+  const next = after(after(gaveUp, { t: "phase", now: "waiting" }), { t: "phase", now: "playing" });
+  check(over(next) === null, "the next game begins afresh");
+});
+
 test("Cancel stops a friend the host has let in again", async () => {
   answer("coop_seated", () => null);
   answer("coop_waits", () => null);
@@ -2585,7 +2698,7 @@ test("A game mode is set to two players when two play, and can be changed", asyn
 test("A friend with no figures of their own reads who puts one on", async () => {
   answer("visit_figures", () => []);
   const now: Figures = { t: "figures", on: [], mine: [], said: null };
-  const menu = figureMenu(now, { host: "Mia" }, () => {}, () => {});
+  const menu = figureMenu(now, { host: "Mia" }, [], (place) => place, () => {}, () => {});
   onScreen(menu.box);
   await until(() => menu.box.textContent!.includes("none for this game yet"), "what the menu is for");
   check(menu.box.textContent!.includes("Mia puts one on for you"), menu.box.textContent!);
@@ -2593,11 +2706,133 @@ test("A friend with no figures of their own reads who puts one on", async () => 
   check(menu.does() === "", "a button that does nothing is offered");
 });
 
+const offered = (id: number, name: string, element: string, more = {}) => ({ id, variant: 0, name, element, kind: "character", half: null, same_look: false, picture: null, ...more }) as OfferedFigure;
+
+test("A friend picks any Skylander, and one saved already isn't made again", async () => {
+  const bash = { path: "C:/figures/Bash.sky", name: "Bash", id: 4, variant: 0, element: "earth", kind: "character", picture: null } as OwnFigure;
+  let saved: OwnFigure[] = [];
+  const asked: string[] = [];
+  answer("visit_figures", () => saved);
+  answer("visit_make", ({ character }: any) => void asked.push(`make ${character.name}`));
+  answer("visit_put", ({ path }: any) => void asked.push(`put ${path}`));
+  answer("visit_off", ({ path }: any) => void asked.push(`off ${path}`));
+  const now: Figures = { t: "figures", on: [], mine: [], said: null };
+  const menu = figureMenu(now, { host: "Mia" }, [], (place) => place, () => {}, () => {});
+  onScreen(menu.box);
+  await until(() => menu.box.textContent!.includes("none for this game yet"), "the saved ones");
+  check(Boolean(menu.box.querySelector<HTMLElement>(".visit-nav")!.hidden), "tabs with nothing in them");
+
+  menu.offer([offered(4, "Bash", "earth"), offered(6, "Terrafin", "earth"), offered(0, "Whirlwind", "air"), offered(1000, "Blast Zone (Bottom)", "fire", { half: "bottom" }), offered(6, "Old Terrafin", "earth", { variant: 9, same_look: true })]);
+  const labels = () => [...menu.box.querySelectorAll(".visit-tab")].map((each) => each.textContent).join();
+  const names = () => [...menu.box.querySelectorAll(".visit-tile-name")].map((each) => each.textContent).join();
+  check(labels() === "Saved,Air,Earth,Swappers", labels());
+  check(names() === "Whirlwind", `it opens where there is something to pick: ${names()}`);
+  menu.press("RB");
+  check(names() === "Bash,Terrafin", names());
+  check(menu.does() === "Put on", menu.does());
+  menu.press("South");
+  await until(() => asked.length === 1, "the first");
+  check(asked[0] === "make Bash", asked.join());
+
+  // On its way it can't be asked for twice.
+  menu.told({ ...now, making: [4, 0] });
+  check(menu.box.querySelector(".sel .visit-tile-state")!.textContent === "Going on", "that it is on its way");
+  menu.press("South");
+  // It is saved now, and out.
+  saved = [bash];
+  menu.told({ ...now, mine: [{ path: bash.path, slot: 1, leaving: false }] });
+  await until(() => menu.does() === "Take off", "that it is on");
+  menu.press("South");
+  await until(() => asked.length === 2, "the second");
+  check(asked[1] === `off ${bash.path}`, asked.join());
+  menu.told(now);
+  menu.press("South");
+  await until(() => asked.length === 3, "the third");
+  check(asked[2] === `put ${bash.path}`, asked.join());
+});
+
+test("A friend can pick from the host's list when it comes before the game is on", async () => {
+  const asked: string[] = [];
+  answer("visit_offers", ({ console, title, list }: any) => {
+    asked.push(`${console}, ${title}: ${list.map((one: any) => one.name).join()}`);
+    return list.map((one: any) => offered(one.id, one.name, "earth"));
+  });
+  const part = (part: number, id: number, name: string) => ({ t: "characters" as const, part, of: 2, list: [{ name, id, variant: 0 }] });
+  const visit = after(start, { t: "welcome", v: 1, pc: "", name: "Mia", console: "wiiu", title_id: "", title: "Skylanders Trap Team" });
+  check(visit.phase === "waiting", "the game isn't on yet");
+  const offers = new Offers();
+  check(!(await offers.hear(part(1, 4, "Bash"), visit)), "half the list isn't it");
+  check(await offers.hear(part(2, 6, "Terrafin"), visit), "the whole list");
+  check(asked.join("; ") === "wiiu, Skylanders Trap Team: Bash,Terrafin", asked.join("; "));
+  check(offers.all.map((one) => one.name).join() === "Bash,Terrafin", "both can be picked");
+});
+
+test("A friend finds a Skylander by typing, and goes back from it", async () => {
+  answer("visit_figures", () => []);
+  const now: Figures = { t: "figures", on: [], mine: [], said: null };
+  const menu = figureMenu(now, { host: "Mia" }, [offered(4, "Bash", "earth"), offered(6, "Old Terrafin", "earth", { variant: 9, same_look: true })], (place) => place, () => {}, () => {});
+  onScreen(menu.box);
+  // A sheet an earlier test left open holds the page behind it.
+  document.getElementById("app")!.inert = false;
+  await until(() => menu.does() === "Put on", "something to pick");
+  check(!menu.back(), "nothing to go back from");
+  check(menu.types(new KeyboardEvent("keydown", { key: "t" })), "a letter begins a search");
+  const field = menu.box.querySelector<HTMLInputElement>(".visit-search")!;
+  check(document.activeElement === field, "the letter goes in the box");
+  field.value = "terra";
+  field.oninput!(new Event("input") as InputEvent);
+  check(menu.box.querySelector(".visit-tile-name")!.textContent === "Old Terrafin", "a special edition is found");
+  check(document.activeElement === field, "typing goes on");
+  check(!menu.types(new KeyboardEvent("keydown", { key: "Enter" })), "Enter puts it on");
+  check(menu.back(), "out of the search");
+  check(!field.value, "and nothing is typed any more");
+  check(!menu.back(), "and then out of the menu");
+});
+
 test("A friend whose game takes no figures of theirs is told who puts them on", async () => {
   const visit = { ...start, host: "Mia", title: "Skylanders Giants", way: "two" as const, phase: "playing" as const };
   check(hostPuts(visit)!.startsWith("Mia puts the figures on for both of you."), "who puts them on");
   check(hostPuts({ ...visit, figures: true }) === null, "they have a menu for it");
   check(hostPuts({ ...visit, title: "Tekken 6" }) === null, "a game without figures");
+
+  // The host's side of it, before anyone is invited.
+  const line = (console: Console, figures: boolean) => toyLine({ console, toy: "skylanders", toy_menu: true } as Game, { ways: ["two"], tried: [], figures }, "two");
+  check(line("wiiu", true) === "Your friend can put their own figures on the portal.", line("wiiu", true));
+  for (const console of ["ps3", "wii"] as Console[]) {
+    check(line(console, true) === `${line("wiiu", true)} The game may not hear your controller for a second as one goes on.`, line(console, true));
+    check(line(console, false) === "You put on the figures for both of you.", line(console, false));
+  }
+});
+
+test("A friend is told how player 2 gets into a Skylanders game", async () => {
+  const of = (console: Console, title: string, figures: boolean) => {
+    const met = after(start, { t: "welcome", v: 1, pc: "", name: "Mia", console, title_id: "", title });
+    return after(after(met, { t: "plays", way: "two", figures }), { t: "phase", now: "playing" });
+  };
+  const trapTeam = of("wiiu", "Skylanders Trap Team", true);
+  check(turnNote(trapTeam, joinWords(trapTeam, "Circle")) === "You are player 2. In the game, press Circle when it shows Join. Your Skylander goes on after that.", "the button by its name");
+  check(joinWords(of("wiiu", "Skylanders SWAP Force", true), "B")!.startsWith("In the game, press B"), "SWAP Force has them join first too");
+  check(joinWords(trapTeam, null) === null, "no button to name");
+  const giants = of("ps3", "Skylanders Giants", false);
+  check(joinWords(giants, "B")!.startsWith("In the story, your buttons work once Mia is in a level"), "nothing they press works yet");
+  for (const own of [of("ps3", "Skylanders Trap Team", true), of("wii", "Skylanders Spyro's Adventure", true)]) {
+    check(joinWords(own, "B")!.endsWith("your own Skylander is on. Choose one in the portal menu."), "they pick it themselves");
+  }
+  for (const other of [of("ps3", "Tekken 6", false), of("ps3", "LEGO Dimensions", false), { ...giants, way: "turns" as const }]) {
+    check(joinWords(other, "B") === null, `${other.title}, ${other.way}`);
+  }
+  for (const title of ["Skylanders SuperChargers", "Skylanders Imaginators"]) {
+    check(joinWords(of("ps3", title, false), "B")!.startsWith("In the story, "), `${title} has races too`);
+  }
+  const racing = of("wii", "Skylanders SuperChargers Racing", false);
+  check(turnNote(racing, joinWords(racing, "B")) === "You are player 2. Press a button to join in.", "races only, with no level to wait for");
+  check(turnNote(of("ps3", "Tekken 6", false), null) === "You are player 2. Press a button to join in.", "any button does");
+
+  const ready = { ...NOBODY_THERE, side: "host", step: "ready", way: "two", name: "Mia", title: "Skylanders Giants" } as CoopState;
+  const strip = (more: object) => stripSays({ ...ready, ...more }, { ...ready, ...more, step: "playing" }, undefined)!.text;
+  check(strip({}) === "Mia is here as player 2. If only one Skylander is on, put one on for them.", strip({}));
+  check(strip({ console: "wii", title: "Skylanders SuperChargers Racing" }) === "Mia is here as player 2.", "races only");
+  check(strip({ figures: true }) === "Mia is here as player 2.", "they bring their own");
 });
 
 test("A villain on the Skylanders page says whether its quest is done and where it is", async () => {
@@ -2630,6 +2865,541 @@ test("A villain on the Skylanders page says whether its quest is done and where 
   check(left.includes("QuestNot done in this trap") && left.includes("Switch to the villain there"), left);
   const loose = open("Kaos");
   check(loose.includes("Quest is inSkylanders Academy") && !loose.includes("done") && !loose.includes("Chapter") && !loose.includes("Given by"), loose);
+});
+
+const NO_BONUS = { critical: 0, armor: 0, speed: 0, elemental: 0 };
+
+/// A Skylander with a hat on, saved as `name`.
+function wearing(name: string, id: number, more: Partial<UsedSkylander>): UsedSkylander {
+  return {
+    name, id, variant: 0, element: "fire", kind: "character", class: null, half: null, picture: null, symbol: null,
+    seconds: 600, level: 3, experience: 900, gold: 10, path: null, upgrades: null, nickname: null, hat: null, hat_id: null,
+    hat_does: null, hat_picture: null, hero_points: null, last_used: null, ...more,
+  };
+}
+
+type ReadHat = SkylanderHats["hats"][number];
+
+/// A hat as read from these games, with what it adds in each.
+function hatOf(id: number, name: string, read: ReadHat["read"], picture: string | null = null): ReadHat {
+  return { id, name, picture, games: read.map(({ game }) => game), read };
+}
+
+/// The Skylanders page at its hats, with these figures, what was read and
+/// what the saves say.
+async function atHats(used: UsedSkylander[], read: Partial<SkylanderHats>, collected: CollectedHats[] = []): Promise<HTMLElement> {
+  const hats: SkylanderHats = { hats: [], names: {}, read_from: [], locked: null, ...read };
+  const figure = (id: number) => {
+    const saved = used.filter((each) => each.id === id).map(({ name }) => ({ name, at: 1 }));
+    return { id, variant: 0, name: saved[0].name, kind: "character", element: "fire", class: null, half: null, games: ["giants"], nintendo_only: false, picture: null, saved } as unknown as CollectedFigure;
+  };
+  const figures = [...new Set(used.map(({ id }) => id))].map(figure);
+  answer("skylanders_collection", () => ({ games: ["giants", "trapteam"], used: [], figures, pictures: {} }));
+  answer("used_skylanders", () => used);
+  answer("villains", () => []);
+  answer("skylander_hats", () => hats);
+  answer("collected_hats", () => collected);
+  store.setGames((hats.read_from as (SkylanderHats["read_from"][number] & Partial<Game>)[]).map((from) => ({ ...OWNED, available: true, ...from }) as Game));
+  store.setView("library");
+  const page = onScreen(skylandersPlace);
+  store.setView("skylanders");
+  // A sheet an earlier test left open holds the page behind it.
+  document.getElementById("app")!.inert = false;
+  const rail = () => [...page.querySelectorAll<HTMLButtonElement>(".rail-item")].find((each) => each.textContent!.startsWith("Hats"));
+  await until(() => rail() && called.includes("skylander_hats"), "the hats in the rail");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  rail()!.click();
+  return page;
+}
+
+test("What a hat adds stands under it, with the game when it isn't the last one played", async () => {
+  const hat = (figure: Partial<UsedSkylander>) => skylanderFacts(wearing("Bash", 4, figure)).find(([label]) => label === "Hat");
+  const bonuses = { ...NO_BONUS, critical: 3, armor: 5 };
+  check(hat({ hat: "Viking Helmet", hat_does: { bonuses, from: null } })!.slice(0, 3).join("|") === "Hat|Viking Helmet|+3 critical hit, +5 armor", "from the game last played");
+  check(hat({ hat: "Viking Helmet", hat_does: { bonuses, from: "trapteam" } })![2] === "+3 critical hit, +5 armor in Trap Team", "from another");
+  check(hat({ hat: "Viking Helmet", hat_does: { bonuses: NO_BONUS, from: null } })![2] === "No bonus", "one that adds nothing");
+  check(hat({ hat: "Viking Helmet" })![2] === undefined, "one not read has its name alone");
+  check(hat({}) === undefined, "no hat");
+});
+
+const hatTiles = (page: HTMLElement) => [...page.querySelectorAll<HTMLButtonElement>(".hats .fig")];
+const hatNames = (page: HTMLElement) => hatTiles(page).map((tile) => tile.querySelector(".fig-name")!.textContent).join();
+const railItem = (page: HTMLElement, label: string) => [...page.querySelectorAll<HTMLButtonElement>(".rail-item")].find((each) => each.textContent!.startsWith(label))!;
+const choose = (page: HTMLElement, label: string, value: string) => {
+  const select = page.querySelector<HTMLSelectElement>(`select[aria-label="${label}"]`)!;
+  select.value = value;
+  select.dispatchEvent(new Event("change"));
+};
+
+/// Bash and Eruptor, three hats of two games, and Trap Team's save.
+const rocky = () => wearing("Bash", 4, { hat: "Viking Helmet", hat_id: 12, nickname: "Rocky", hat_picture: "viking.png", hat_does: { bonuses: { ...NO_BONUS, critical: 3 }, from: null } });
+const threeHats = () => [
+  hatOf(1, "Combat Hat", [{ game: "trapteam", bonuses: { ...NO_BONUS, armor: 7 } }], "combat.png"),
+  hatOf(12, "Viking Helmet", [{ game: "trapteam", bonuses: { ...NO_BONUS, armor: 2 } }, { game: "giants", bonuses: { ...NO_BONUS, critical: 3 } }], "viking.png"),
+  hatOf(15, "Beret", [{ game: "giants", bonuses: { ...NO_BONUS, speed: 4 } }]),
+];
+const inTrapTeam = (has: number[], lacks: number[], whole = true): CollectedHats => ({ game: "trapteam", collected: { has, lacks }, whole });
+
+test("Every hat has its picture, and those collected stand apart from those missing", async () => {
+  const page = await atHats([rocky(), wearing("Eruptor", 10, {})], { hats: threeHats() }, [inTrapTeam([15], [1]), { game: "giants", collected: null, whole: true }]);
+  check(hatNames(page) === "Beret,Viking Helmet,Combat Hat", `collected first: ${hatNames(page)}`);
+  const [beret, viking, combat] = hatTiles(page);
+  const picture = (tile: HTMLElement) => tile.querySelector<HTMLImageElement>(".hat-art > img");
+  check(picture(viking)!.getAttribute("src") === "viking.png" && picture(viking)!.loading === "lazy", "its picture, as it comes near");
+  check(beret.querySelector(".hat-art")!.textContent === "No picture" && !beret.querySelector(".hat-art > svg"), "said in words without one, and nothing drawn");
+  check(Boolean(beret.querySelector(".fig-have") && viking.querySelector(".fig-have")), "one in a save and one worn are ticked");
+  check(combat.classList.contains("not") && !combat.querySelector(".fig-have") && combat.querySelector(".fig-facts")!.textContent === "Missing · +7 armor", combat.textContent!);
+  check(viking.getAttribute("aria-label")!.includes("Collected. Worn by Rocky") && viking.querySelectorAll(".hat-on .sky-art").length === 1, viking.getAttribute("aria-label")!);
+  check(page.querySelector(".stage-h")!.textContent!.includes("2 of 3 collected"), page.querySelector(".stage-h")!.textContent!);
+  check(railItem(page, "Hats").textContent!.endsWith("2/3"), railItem(page, "Hats").textContent!);
+  check(page.querySelector(".hats-note")!.textContent === "Omoio can't see which hats you've collected in Giants, only the ones your Skylanders wear.", page.querySelector(".hats-note")!.textContent!);
+
+  buttonSaying("Missing", page).click();
+  check(hatNames(page) === "Combat Hat", `missing: ${hatNames(page)}`);
+  buttonSaying("Have", page).click();
+  check(hatNames(page) === "Beret,Viking Helmet", `had: ${hatNames(page)}`);
+  buttonSaying("All", page).click();
+
+  choose(page, "Sort", "armor");
+  check(hatNames(page) === "Combat Hat,Viking Helmet,Beret", `by armor: ${hatNames(page)}`);
+  check(hatTiles(page)[1].querySelector(".fig-facts")!.textContent === "+2 armor", "only what it goes by");
+  check(hatTiles(page)[2].querySelector(".fig-facts")!.textContent === "+4 speed", "one without it isn't said to add nothing");
+  choose(page, "Sort", "have");
+
+  const search = page.querySelector<HTMLInputElement>(".search input")!;
+  const type = (text: string) => {
+    search.value = text;
+    search.dispatchEvent(new Event("input"));
+  };
+  type("rocky");
+  check(hatNames(page) === "Viking Helmet", "found by who wears it");
+  type("");
+
+  // The arrows move among them, and Tab goes past them all at once.
+  const tiles = hatTiles(page);
+  check(tiles.filter((tile) => tile.tabIndex === 0).length === 1, "one stop for Tab");
+  tiles[0].focus();
+  tiles[0].dispatchEvent(new KeyboardEvent("keydown", { key: "End", bubbles: true, cancelable: true }));
+  check(document.activeElement === tiles[2], "to the last one");
+});
+
+test("A picture of a hat that won't load gives way to words, never to a drawing", async () => {
+  const page = await atHats([], { hats: threeHats() }, [inTrapTeam([1], [12])]);
+  const art = hatTiles(page)[0].querySelector(".hat-art")!;
+  art.querySelector("img")!.dispatchEvent(new Event("error"));
+  check(!art.querySelector("img") && !art.querySelector(":scope > svg") && art.textContent === "No picture" && art.querySelector(".fig-have") !== null, art.innerHTML);
+});
+
+test("A hat tells in the drawer what it adds, in which saves it is and who wears it", async () => {
+  const page = await atHats([rocky()], { hats: threeHats() }, [inTrapTeam([15], [1, 12]), { game: "giants", collected: { has: [12], lacks: [] }, whole: true }]);
+  const drawer = page.querySelector<HTMLElement>(".fig-drawer")!;
+  const tile = (name: string) => hatTiles(page).find((each) => each.textContent!.includes(name))!;
+  tile("Viking").click();
+  check(tile("Viking").getAttribute("aria-pressed") === "true", "the one open");
+  const said = drawer.textContent!;
+  check(said.includes("What it addsTrap Team+2 armorGiants+3 critical hit"), said);
+  check(said.includes("In your savesTrap TeamNot collected yetGiantsCollected") && said.includes("Worn byRocky"), said);
+  tile("Combat").click();
+  check(drawer.textContent!.startsWith("Combat HatNot collected yetWhat it addsArmor+7"), `the same in every game: ${drawer.textContent}`);
+
+  // From the hat to who wears it, and back to the hat's place.
+  tile("Viking").click();
+  drawer.querySelector<HTMLButtonElement>(".hat-who")!.click();
+  check(drawer.getAttribute("aria-label") === "Bash" && drawer.textContent!.includes("HatViking Helmet+3 critical hit"), `what the figure's own game says: ${drawer.textContent}`);
+  check(drawer.querySelector(".fig-row-pic")!.getAttribute("src") === "viking.png", "with the hat's picture");
+  drawer.querySelector<HTMLElement>(".d-close")!.focus();
+  drawer.querySelector<HTMLElement>(".d-close")!.click();
+  check(drawer.classList.contains("hidden") && document.activeElement === tile("Viking"), `on ${document.activeElement?.className}`);
+  tile("Viking").click();
+  tile("Viking").click();
+  check(drawer.classList.contains("hidden"), "pressed again it closes");
+});
+
+test("With a game chosen, only its hats and what is collected in it are shown", async () => {
+  const collected = [inTrapTeam([1], [12]), { game: "giants", collected: { has: [12], lacks: [15] }, whole: false } as CollectedHats];
+  const page = await atHats([], { hats: threeHats() }, collected);
+  check(hatNames(page) === "Combat Hat,Viking Helmet,Beret" && page.querySelector(".stage-h")!.textContent!.includes("2 of 3"), "had in any of them");
+  choose(page, "Game", "trapteam");
+  check(hatNames(page) === "Combat Hat,Viking Helmet" && hatTiles(page)[1].classList.contains("not"), `Trap Team's: ${hatNames(page)}`);
+  check(!page.querySelector(".hats-note"), "all of it is known");
+  choose(page, "Game", "giants");
+  check(hatNames(page) === "Viking Helmet,Beret" && hatTiles(page)[0].querySelector(".fig-facts")!.textContent === "+3 critical hit", "Giants' own number");
+  check(page.querySelector(".hats-note")!.textContent!.startsWith("Not every save from Giants"), page.querySelector(".hats-note")!.textContent!);
+  buttonSaying("Missing", page).click();
+  check(!page.querySelector(".stage")!.textContent!.includes("No hat is missing"), "with one save unread");
+  buttonSaying("All", page).click();
+  hatTiles(page)[0].click();
+  check(page.querySelector(".fig-drawer")!.textContent!.includes("Trap TeamNot collected yet"), "the drawer tells of every game");
+  choose(page, "Game", "");
+});
+
+test("Where no save tells, a hat worn is had and the rest are not called missing", async () => {
+  const page = await atHats([rocky()], { hats: threeHats() }, [{ game: "trapteam", collected: null, whole: false }, { game: "giants", collected: null, whole: true }]);
+  check(page.querySelector(".stage-h")!.textContent!.includes("3 hats · 1 worn") && railItem(page, "Hats").textContent!.endsWith("s3"), page.querySelector(".stage-h")!.textContent!);
+  check(!page.querySelector(".hats .not") && page.querySelectorAll(".hats .fig-have").length === 1, "only the one worn is ticked");
+  check(page.querySelectorAll(".hats-note").length === 1 && page.querySelector(".hats-note")!.textContent!.includes("Trap Team and Giants"), "said once");
+  buttonSaying("Missing", page).click();
+  check(page.querySelector(".stage")!.textContent!.includes("Omoio can't tell which hats you're missing"), page.querySelector(".stage")!.textContent!);
+  buttonSaying("All", page).click();
+  hatTiles(page).find((tile) => tile.textContent!.includes("Beret"))!.click();
+  check(page.querySelector(".fig-drawer")!.textContent!.includes("Omoio can't tell if you have it"), "nor in the drawer");
+});
+
+test("A hat isn't called missing, nor none missing, on the word of saves that weren't read", async () => {
+  const part = await atHats([], { hats: threeHats() }, [{ game: "trapteam", collected: { has: [12], lacks: [] }, whole: false }]);
+  buttonSaying("Missing", part).click();
+  check(part.querySelector(".stage")!.textContent!.includes("Omoio can't tell which hats you're missing"), part.querySelector(".stage")!.textContent!);
+  buttonSaying("All", part).click();
+
+  // SWAP Force's saves can't be read, and Trap Team's lack a hat it has too.
+  const zombeanie = hatOf(106, "Zombeanie Hat", [{ game: "trapteam", bonuses: NO_BONUS }], "z.png");
+  const page = await atHats([], { hats: [zombeanie, ...threeHats()] }, [inTrapTeam([1], [12, 106]), { game: "swapforce", collected: null, whole: true }]);
+  hatTiles(page).find((tile) => tile.textContent!.includes("Zombeanie"))!.click();
+  const drawer = page.querySelector<HTMLElement>(".fig-drawer")!;
+  check(drawer.textContent!.includes("Not in the saves Omoio can read") && drawer.textContent!.includes("SWAP ForceOmoio can't tell"), drawer.textContent!);
+  drawer.querySelector<HTMLButtonElement>(".d-close")!.click();
+
+  answer("skylanders_collection", () => ({ games: ["swapforce", "trapteam"], used: [], figures: [], pictures: {} }));
+  store.setView("library");
+  store.setView("skylanders");
+  await until(() => page.querySelector('select[aria-label="Game"] option[value="swapforce"]'), "SWAP Force among the games");
+  choose(page, "Game", "swapforce");
+  check(!page.querySelector(".hats .not") && !page.querySelector(".stage-h")!.textContent!.includes("collected"), `none by Trap Team's word: ${page.querySelector(".stage-h")!.textContent}`);
+  buttonSaying("Missing", page).click();
+  check(page.querySelector(".stage")!.textContent!.includes("Omoio can't tell which hats you're missing"), page.querySelector(".stage")!.textContent!);
+  buttonSaying("All", page).click();
+  choose(page, "Game", "");
+});
+
+const readBoxes = (page: HTMLElement) => [...page.querySelectorAll<HTMLElement>(".hats-read:not(.gone)")];
+const readBox = (page: HTMLElement) => readBoxes(page)[0];
+const reads = () => called.filter((command) => command === "get_figure_pictures").length;
+/// Long enough for whatever starts by itself to have started.
+const settle = () => new Promise((resolve) => setTimeout(resolve, 60));
+
+/// A read under way, ended by the test.
+function reading(): { end: (got: object) => void; fail: (why: string) => void } {
+  const now = { end: (_: object) => {}, fail: (_: string) => {} };
+  answer("may_read_by_itself", () => true);
+  answer("stop_figure_pictures", () => now.fail("Stopped. The pictures from before are kept."));
+  answer("get_figure_pictures", () => new Promise((resolve, reject) => Object.assign(now, { end: resolve, fail: reject })));
+  return now;
+}
+
+test("The hats' pictures come by themselves, and a game that needs a copy is asked about", async () => {
+  const imaginators = { title_id: "HATS1", title: "Skylanders Imaginators", console: "wiiu" };
+  const trapTeam = { title_id: "HATS2", title: "Skylanders Trap Team" };
+  const read = reading();
+  const asked: object[] = [];
+  answer("get_figure_pictures", (args) => {
+    asked.push(args);
+    if (args.titleId === "HATS1") return { copy: { need: 20 * 2 ** 30, free: 60 * 2 ** 30 } };
+    return new Promise((resolve) => (read.end = resolve));
+  });
+  const page = await atHats([rocky()], { names: { 1: "Combat Hat", 15: "Beret" }, read_from: [imaginators, trapTeam] }, [inTrapTeam([15], [1])]);
+  await until(() => asked.length === 2, "the next game, once the first needs a copy");
+  await until(() => readBox(page)?.textContent!.includes("Taking the hat pictures from Skylanders Trap Team"), "what is going on");
+  send("figure-pictures", { title_id: "HATS2", step: "read", done: 4, of: 10 });
+  check(readBox(page).classList.contains("alone") && readBox(page).textContent!.includes("40%"), readBox(page).textContent!);
+  check(readBox(page).querySelector('[role="progressbar"]')!.getAttribute("aria-valuenow") === "40", "for a screen reader too");
+  // What is known already is there without any art.
+  check(hatNames(page) === "Beret,Viking Helmet,Combat Hat" && !page.querySelector(".hats img, .hats .hat-art, .hats .fig > svg"), page.querySelector(".hats")!.innerHTML);
+
+  // One that loads, since a hat's picture goes again when it doesn't.
+  const loads = "data:image/gif;base64,R0lGODlhAQABAAAAACwAAAAAAQABAAA=";
+  answer("skylander_hats", () => ({ hats: threeHats().map((hat) => ({ ...hat, picture: hat.picture && loads })), names: {}, read_from: [imaginators], locked: null }));
+  read.end({ pictures: 9 });
+  await until(() => page.querySelector(".hats .hat-art > img"), "the pictures");
+  check(!readBox(page).classList.contains("alone") && readBox(page).textContent!.includes("haven't been taken from Skylanders Imaginators yet") && readBox(page).textContent!.includes("Cemu has to make a temporary copy") && readBox(page).textContent!.includes("20 GB"), readBox(page).textContent!);
+  await settle();
+  check(asked.length === 2, "no copy is made unasked");
+  buttonSaying("Make a copy", page).click();
+  await until(() => asked.length === 3, "the copy");
+  check((asked[2] as { copy: boolean }).copy && (asked[2] as { titleId: string }).titleId === "HATS1", JSON.stringify(asked[2]));
+});
+
+test("A read of the hats that fails is told once and not begun again unasked", async () => {
+  const read = reading();
+  const from = { names: { 1: "Combat Hat" }, read_from: [{ title_id: "HATS3", title: "Skylanders Trap Team" }] };
+  const page = await atHats([], from, [inTrapTeam([], [1])]);
+  await until(() => reads() === 1, "the read");
+  read.fail("Couldn't read the pictures out of the game.");
+  await until(() => readBox(page).textContent!.includes("Couldn't take the hat pictures from Skylanders Trap Team"), "that it failed");
+  check(readBox(page).textContent!.includes("Couldn't read the pictures out of the game."), "and why");
+  store.setView("library");
+  store.setView("skylanders");
+  await settle();
+  check(reads() === 1, "not again by itself");
+  buttonSaying("Try again", page).click();
+  await until(() => reads() === 2, "again when asked");
+  read.fail("Couldn't read the pictures out of the game.");
+  await settle();
+});
+
+test("Stop keeps the hats from being read by themselves again", async () => {
+  const read = reading();
+  const from = { names: { 1: "Combat Hat" }, read_from: [{ title_id: "HATS4", title: "Skylanders Trap Team" }, { title_id: "HATS5", title: "Skylanders Giants" }] };
+  const page = await atHats([], from, [inTrapTeam([], [1])]);
+  await until(() => reads() === 1, "the read");
+  buttonSaying("Stop", page).click();
+  await until(() => readBox(page).textContent!.includes("You stopped it."), "that it was stopped");
+  check(localStorage.getItem("pictures-stopped-HATS4") === "yes", "kept for the next start");
+  store.setView("library");
+  store.setView("skylanders");
+  await settle();
+  check(reads() === 1, "nor another game's");
+  buttonSaying("Get pictures", page).click();
+  await until(() => reads() === 2, "when asked");
+  check(localStorage.getItem("pictures-stopped-HATS4") === null, "it is wanted now");
+  // Asked for again, so the next one goes on by itself.
+  read.fail("over");
+  await until(() => reads() === 3, "the next game");
+  check(readBox(page).textContent!.includes("Taking the hat pictures from Skylanders Giants"), readBox(page).textContent!);
+  // Nothing is left running for the next test.
+  read.fail("over");
+  await settle();
+});
+
+const COPY = { copy: { need: 20 * 2 ** 30, free: 60 * 2 ** 30 } };
+
+test("A copy that was told of on a game's page isn't made by the Skylanders page, or by Get pictures", async () => {
+  const asked: { titleId: string; copy: boolean }[] = [];
+  answer("may_read_by_itself", () => true);
+  answer("get_figure_pictures", (args) => {
+    asked.push(args as (typeof asked)[number]);
+    return COPY;
+  });
+  await readFigures("HATS10");
+  const from = { read_from: [{ title_id: "HATS10", title: "Skylanders Imaginators", console: "wiiu" } as SkylanderHats["read_from"][number]] };
+  const page = await atHats([rocky()], from);
+  await settle();
+  check(asked.length === 1, "the page asked again by itself");
+  check(readBox(page).textContent!.includes("20 GB") && buttonSaying("Make a copy", page) !== null, readBox(page).textContent!);
+  await readFigures("HATS10");
+  check(asked.length === 2 && asked.every(({ copy }) => !copy), JSON.stringify(asked));
+});
+
+test("Big Picture asks before it makes a copy it already knew of", async () => {
+  const asked: { copy: boolean }[] = [];
+  answer("get_figure_pictures", (args) => {
+    asked.push(args as (typeof asked)[number]);
+    return COPY;
+  });
+  answer("figure_pictures", () => ({ folder: "", names: [], elsewhere: {}, to_get: true }));
+  answer("pads_connected", () => [PAD]);
+  answer("get_settings", () => ({}));
+  answer("portal_button", () => "Guide");
+  await readFigures("HATS11");
+  const page = onScreen(renderBigPicture());
+  store.setGames([{ ...OWNED, title_id: "HATS11", console: "wiiu", toy_menu: true, figure_pictures: true, set_up: true, available: true, last_played: 1_700_000_000, size_bytes: 0 } as Game]);
+  document.body.classList.add("bp-on");
+  store.setBigPicture({ on: true, suspended: false });
+  const dialog = () => page.querySelector<HTMLElement>(".bp-dialog.open");
+  try {
+    await until(() => page.querySelector('[data-game="HATS11"]'), "the game");
+    page.querySelector<HTMLElement>('[data-game="HATS11"]')!.click();
+    const get = () => page.querySelector<HTMLElement>('[data-key="game:pictures"]:not(.gone)');
+    await until(get, "Get pictures");
+    get()!.click();
+    await until(dialog, "the question");
+    check(dialog()!.textContent!.includes("Make a temporary copy?") && asked.length === 2 && asked.every(({ copy }) => !copy), JSON.stringify(asked));
+    buttonSaying("Make a copy", dialog()!).click();
+    await until(() => asked.length === 3, "the copy");
+    check(asked[2].copy, "once it was said yes to");
+    await settle();
+  } finally {
+    document.dispatchEvent(new KeyboardEvent("keydown", { key: "Escape", bubbles: true, cancelable: true }));
+    store.setBigPicture({ on: false, suspended: false });
+    document.body.classList.remove("bp-on");
+    store.setGames([]);
+  }
+});
+
+test("A game stopped before Omoio was opened again says how asking for it went", async () => {
+  for (const [id, title] of [["HATS12", "Skylanders Giants"], ["HATS13", "Skylanders Imaginators"]]) {
+    localStorage.setItem(`pictures-stopped-${id}`, "yes");
+    const read = reading();
+    const page = await atHats([rocky()], { read_from: [{ title_id: id, title, console: "wiiu" } as SkylanderHats["read_from"][number]] });
+    await settle();
+    check(reads() === (id === "HATS12" ? 0 : 1) && readBox(page).textContent!.includes("You stopped it."), readBox(page).textContent!);
+    buttonSaying("Get pictures", page).click();
+    if (id === "HATS12") read.fail("No internet.");
+    else read.end(COPY);
+    await settle();
+    check(!readBox(page).textContent!.includes("Taking"), "as if it were still read");
+    if (id === "HATS12") check(readBox(page).textContent!.includes("No internet.") && buttonSaying("Try again", page) !== null, readBox(page).textContent!);
+    else check(readBox(page).textContent!.includes("20 GB") && buttonSaying("Make a copy", page) !== null, readBox(page).textContent!);
+    const before = reads();
+    store.setView("library");
+    store.setView("skylanders");
+    await settle();
+    check(reads() === before, "again by itself");
+  }
+});
+
+test("A read that failed is told beside the game that waits for a copy", async () => {
+  answer("may_read_by_itself", () => true);
+  answer("get_figure_pictures", ({ titleId }) => {
+    if (titleId === "HATS14") return COPY;
+    throw "The disc is damaged.";
+  });
+  const from = [{ title_id: "HATS14", title: "Skylanders Imaginators", console: "wiiu" }, { title_id: "HATS15", title: "Skylanders Trap Team" }];
+  const page = await atHats([rocky()], { read_from: from });
+  await until(() => readBoxes(page).length === 2, "both");
+  const [copy, failed] = readBoxes(page);
+  check(copy.textContent!.includes("20 GB") && buttonSaying("Make a copy", copy) !== null, copy.textContent!);
+  check(failed.textContent!.includes("The disc is damaged.") && buttonSaying("Try again", failed) !== null, failed.textContent!);
+});
+
+test("The hats wait for a game that runs, and go on after it", async () => {
+  answer("may_read_by_itself", () => false);
+  const from = { names: { 1: "Combat Hat" }, read_from: [{ title_id: "HATS6", title: "Skylanders Trap Team" }] };
+  const page = await atHats([], from, [inTrapTeam([], [1])]);
+  await until(() => readBox(page).textContent!.includes("once no game or emulator is open"), "why nothing happens");
+  check(reads() === 0, "beside an open emulator");
+  const read = reading();
+  const comeBack = () => {
+    store.setView("library");
+    store.setView("skylanders");
+  };
+  comeBack();
+  await until(() => reads() === 1, "once it is closed");
+  store.setPlaying({ title_id: "X", title: "A game", console: "ps3" });
+  check(called.includes("stop_figure_pictures"), "it gives way to a game");
+  await settle();
+  check(reads() === 1 && localStorage.getItem("pictures-stopped-HATS6") === null, "and isn't taken for a Stop");
+  store.setPlaying(null);
+  await until(() => reads() === 2, "after the game");
+  read.fail("over");
+  await settle();
+});
+
+test("Where no hat picture can come from is said plainly", async () => {
+  answer("may_read_by_itself", () => true);
+  const none = await atHats([rocky()], {}, []);
+  check(readBox(none).textContent!.includes("Imaginators, SuperChargers or Trap Team on Wii U, Trap Team or Giants on PS3, or Spyro's Adventure on Wii") && !readBox(none).querySelector("button"), readBox(none).textContent!);
+  const locked = await atHats([rocky()], { locked: "Skylanders Trap Team" }, []);
+  check(readBox(locked).textContent!.includes("from Skylanders Trap Team") && readBox(locked).textContent!.includes("encrypted PS3 disc image") && !readBox(locked).textContent!.includes("your own copy"), readBox(locked).textContent!);
+  const away = await atHats([rocky()], { read_from: [{ title_id: "HATS7", title: "Skylanders Trap Team", available: false } as SkylanderHats["read_from"][number]] }, []);
+  check(readBox(away).textContent!.includes("Connect its drive"), readBox(away).textContent!);
+  await settle();
+  check(reads() === 0, "with its drive away");
+});
+
+test("Closing a Skylander among the hats keeps the keyboard's place", async () => {
+  const page = await atHats([rocky(), wearing("Eruptor", 10, {})], {});
+  const openThenClose = (first = () => {}) => {
+    railItem(page, "Every element").click();
+    page.querySelector<HTMLElement>('.fig[data-key="10-0"]')!.click();
+    railItem(page, "Hats").click();
+    first();
+    const close = page.querySelector<HTMLElement>(".fig-drawer .d-close")!;
+    close.focus();
+    close.click();
+  };
+  openThenClose();
+  check(document.activeElement === hatTiles(page)[0], `on ${document.activeElement?.className}`);
+  openThenClose(() => buttonSaying("Missing", page).click());
+  check(document.activeElement !== document.body && page.contains(document.activeElement), "with none listed");
+  buttonSaying("All", page).click();
+});
+
+test("Hats read while another element is shown are there on the way back", async () => {
+  const read = reading();
+  const page = await atHats([rocky()], { read_from: [{ title_id: "HATS8", title: "Skylanders Giants" }] });
+  await until(() => reads() === 1, "the read");
+  railItem(page, "Every element").click();
+  answer("skylander_hats", () => ({ hats: [hatOf(12, "Viking Helmet", [{ game: "giants", bonuses: { ...NO_BONUS, critical: 3 } }], "viking.png")], names: {}, read_from: [], locked: null }));
+  const looks = () => called.filter((command) => command === "skylander_hats").length;
+  const before = looks();
+  read.end({ pictures: 5 });
+  await until(() => looks() > before, "the hats read anew");
+  await new Promise((resolve) => setTimeout(resolve, 20));
+  railItem(page, "Hats").click();
+  check(hatTiles(page)[0].textContent!.includes("+3") && hatTiles(page)[0].querySelector(".hat-art > img") !== null && !readBox(page), page.querySelector(".stage")!.textContent!);
+});
+
+test("The figures are shown before the hats have been looked for", async () => {
+  let hatsRead!: (hats: SkylanderHats) => void;
+  await atHats([rocky()], {});
+  store.setView("library");
+  answer("skylander_hats", () => new Promise((resolve) => (hatsRead = resolve)));
+  answer("used_skylanders", () => [rocky(), wearing("Hex", 28, {})]);
+  answer("skylanders_collection", () => ({
+    games: ["giants"], used: [], pictures: {},
+    figures: [{ id: 28, variant: 0, name: "Hex", kind: "character", element: "undead", class: null, half: null, games: ["giants"], nintendo_only: false, picture: null, saved: [{ name: "Hex", at: 1 }] }],
+  }));
+  store.setView("skylanders");
+  await until(() => railItem(skylandersPlace, "Undead"), "the figures while the hats wait");
+  hatsRead({ hats: [hatOf(1, "Combat Hat", [{ game: "giants", bonuses: NO_BONUS }])], names: {}, read_from: [], locked: null });
+  await until(() => railItem(skylandersPlace, "Hats")?.textContent!.includes("1"), "the hats once they come");
+});
+
+test("A game whose drive comes back is no longer Offline, without a restart", async () => {
+  const game = (available: boolean) => ({ ...OWNED, set_up: true, available }) as Game;
+  const reads = () => called.filter((command) => command === "list_games").length;
+  const settled = () => new Promise((resolve) => setTimeout(resolve, 20));
+  const clock = performance.now.bind(performance);
+  let later = 0;
+  performance.now = () => clock() + later;
+  const comeBack = async () => {
+    later += 6000;
+    window.dispatchEvent(new Event("focus"));
+    await settled();
+  };
+  try {
+    store.setPlaying(null);
+    store.setBigPicture({ on: false, suspended: false });
+    let there = false;
+    answer("list_games", () => [game(there)]);
+    watchForOffline();
+
+    store.setGames([game(true)]);
+    await comeBack();
+    check(reads() === 0, "looked with every game there");
+
+    const shown = [game(false)];
+    store.setGames(shown);
+    await comeBack();
+    check(reads() === 1 && store.get().games === shown, "a list that says the same isn't shown again");
+    window.dispatchEvent(new Event("focus"));
+    await settled();
+    check(reads() === 1, "looked twice within a few seconds");
+
+    there = true;
+    store.setPlaying({ ...OWNED } as unknown as Parameters<typeof store.setPlaying>[0]);
+    await comeBack();
+    check(reads() === 1, "looked while a game runs");
+    store.setPlaying(null);
+    await comeBack();
+    check(reads() === 2 && store.get().games![0].available, "it can be played again");
+
+    store.setGames([game(false)]);
+    later += 6000;
+    store.setBigPicture({ on: true, suspended: false });
+    await settled();
+    check(reads() === 3 && store.get().games![0].available, "and in Big Picture, as it opens");
+    store.setGames([game(false)]);
+    await comeBack();
+    check(reads() === 3, "looked from under Big Picture");
+
+    store.setBigPicture({ on: false, suspended: false });
+    let say!: (games: Game[]) => void;
+    answer("list_games", () => new Promise<Game[]>((resolve) => (say = resolve)));
+    const other = (there: boolean) => ({ ...game(there), title_id: "BLES00000" });
+    store.setGames([game(false), other(false)]);
+    await comeBack();
+    check(reads() === 4, "looks again");
+    const found = [game(true), other(false)];
+    store.setGames(found);
+    say([game(false), other(true)]);
+    await settled();
+    check(store.get().games === found, "a slow look put its old list over a newer one");
+  } finally {
+    performance.now = clock;
+    store.setBigPicture({ on: false, suspended: false });
+    store.setGames([]);
+  }
 });
 
 const results: { name: string; failed?: string }[] = [];
