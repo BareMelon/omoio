@@ -510,9 +510,9 @@ function drawHats(top: boolean): void {
   const none = !read.some(({ picture }) => picture);
   if (!words) {
     if (sources.length > 0) parts.push(hatsRead(sources, none));
-    else if (none) parts.push(platform.os === "windows"
+    else if (none) parts.push(platform.os === "windows" || hats.hats.can_read
       ? noHatPictures(locked)
-      : node("p", "hats-note", t("Hat pictures need the Windows extractor. Collection progress comes from your saves and figures.")));
+      : node("p", "hats-note", t("Install the optional picture reader to see hat pictures and bonuses.")));
   }
   const note = hatsNote(hats, game);
   if (note && all.length > 0) parts.push(node("p", "hats-note", note));

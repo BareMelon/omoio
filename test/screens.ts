@@ -2940,6 +2940,25 @@ const threeHats = () => [
 ];
 const inTrapTeam = (has: number[], lacks: number[], whole = true): CollectedHats => ({ game: "trapteam", collected: { has, lacks }, whole });
 
+test("Native hats list the bundled names without fetching a reader", async () => {
+  const { platform } = await import("../src/platform");
+  const original = platform.os;
+  try {
+    for (const os of ["linux", "macos"]) {
+      platform.os = os;
+      const page = await atHats([wearing("Bash", 4, {})], {
+        names: { 1: "Combat Hat", 12: "Viking Helmet" }, can_read: false,
+      }, [inTrapTeam([1], [])]);
+      check(hatNames(page).includes("Viking Helmet"), "the name absent from the save");
+      check(Boolean(page.querySelector(".fig-have")), "the collected hat");
+      check(page.textContent!.includes("optional picture reader"), "how to enable pictures");
+      check(!called.includes("get_figure_pictures"), "no automatic Windows download");
+    }
+  } finally {
+    platform.os = original;
+  }
+});
+
 test("Every hat has its picture, and those collected stand apart from those missing", async () => {
   const page = await atHats([rocky(), wearing("Eruptor", 10, {})], { hats: threeHats() }, [inTrapTeam([15], [1]), { game: "giants", collected: null, whole: true }]);
   check(hatNames(page) === "Beret,Viking Helmet,Combat Hat", `collected first: ${hatNames(page)}`);

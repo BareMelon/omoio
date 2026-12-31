@@ -1529,5 +1529,6 @@
   },
   "{whose} isn't in the game any more. Stop the game, then invite {name} again.": {
     "whose": "phrase"
-  }
+  },
+  "Install the optional picture reader to see hat pictures and bonuses.": {}
 }

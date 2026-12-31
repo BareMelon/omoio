@@ -4041,11 +4041,11 @@
   "Check the output volume and speakers": "Tjek lydstyrken og højttalerne",
   "Check the selected speakers or headphones and their volume.": "Tjek de valgte højttalere eller hovedtelefoner og deres lydstyrke.",
   "Turn on Bluetooth or connect a Bluetooth adapter before playing.": "Slå Bluetooth til, eller tilslut en Bluetooth-adapter, før du spiller.",
-  "Hat pictures need the Windows extractor. Collection progress comes from your saves and figures.": "Billeder af hatte kræver udtræksværktøjet til Windows. Dine gemte spil og figurer viser, hvilke hatte du har samlet.",
   "Couldn't change the game volume.": "Kunne ikke ændre spillets lydstyrke.",
   "Open Sound in your system settings.": "Åbn Lyd i systemindstillingerne.",
   "Open sound settings": "Åbn lydindstillinger",
   "Output volume": "Lydstyrke",
   "Switch between a controller and the keyboard while playing as a guest. Keep the guest window in focus.": "Skift mellem controller og tastatur, når du spiller som gæst. Hold gæstevinduet aktivt.",
-  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Vælg ”Ingen lyd?” på spillets side for at tjekke lydstyrken og åbne lydindstillingerne."
+  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Vælg ”Ingen lyd?” på spillets side for at tjekke lydstyrken og åbne lydindstillingerne.",
+  "Install the optional picture reader to see hat pictures and bonuses.": "Installer den valgfrie billedlæser for at se billeder af hattene og deres bonusser."
 }

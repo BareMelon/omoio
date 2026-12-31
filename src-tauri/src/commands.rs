@@ -4101,13 +4101,13 @@ pub async fn used_skylanders(app: AppHandle) -> Vec<crate::portal_menu::UsedSkyl
 /// it. `None` for one with no upgrades to show.
 #[tauri::command]
 pub async fn skylander_upgrades(app: AppHandle, name: String) -> Result<Option<crate::upgrades::SkylanderUpgrades>, String> {
-    Ok(crate::upgrades::of(&omoio_data_dir(&app)?, &name, cfg!(windows) && crate::figure_pictures::READS_UPGRADES))
+    Ok(crate::upgrades::of(&omoio_data_dir(&app)?, &name, crate::figure_pictures::available(&app) && crate::figure_pictures::READS_UPGRADES))
 }
 
 /// What every hat read from the user's games does, for the Skylanders page.
 #[tauri::command]
 pub async fn skylander_hats(app: AppHandle) -> Result<crate::hat_stats::Overview, String> {
-    Ok(crate::hat_stats::overview(&omoio_data_dir(&app)?, cfg!(windows) && crate::figure_pictures::READS_HATS))
+    Ok(crate::hat_stats::overview(&omoio_data_dir(&app)?, crate::figure_pictures::available(&app) && crate::figure_pictures::READS_HATS))
 }
 
 /// Which hats the player has collected in each of their Skylanders games, from

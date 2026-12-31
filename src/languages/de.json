@@ -4041,11 +4041,11 @@
   "Check the output volume and speakers": "Lautstärke und Lautsprecher prüfen",
   "Check the selected speakers or headphones and their volume.": "Prüfe die ausgewählten Lautsprecher oder Kopfhörer und ihre Lautstärke.",
   "Turn on Bluetooth or connect a Bluetooth adapter before playing.": "Schalte Bluetooth ein oder schließe vor dem Spielen einen Bluetooth-Adapter an.",
-  "Hat pictures need the Windows extractor. Collection progress comes from your saves and figures.": "Hutbilder benötigen das Extraktionsprogramm für Windows. Deine Spielstände und Figuren zeigen, welche Hüte du gesammelt hast.",
   "Couldn't change the game volume.": "Die Lautstärke des Spiels konnte nicht geändert werden.",
   "Open Sound in your system settings.": "Öffne „Ton“ in den Systemeinstellungen.",
   "Open sound settings": "Toneinstellungen öffnen",
   "Output volume": "Ausgabelautstärke",
   "Switch between a controller and the keyboard while playing as a guest. Keep the guest window in focus.": "Als Gast kannst du zwischen Controller und Tastatur wechseln. Lass das Gastfenster aktiv.",
-  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Wähle „Kein Ton?“ auf der Spielseite, um die Lautstärke zu prüfen und die Toneinstellungen zu öffnen."
+  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Wähle „Kein Ton?“ auf der Spielseite, um die Lautstärke zu prüfen und die Toneinstellungen zu öffnen.",
+  "Install the optional picture reader to see hat pictures and bonuses.": "Installiere den optionalen Bildleser, um Hutbilder und Boni zu sehen."
 }

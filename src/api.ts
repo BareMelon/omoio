@@ -2287,6 +2287,7 @@ export interface HatBonuses {
 
 /// Every hat read from the player's games, by number.
 export interface SkylanderHats {
+  can_read?: boolean;
   hats: {
     id: number;
     name: string;

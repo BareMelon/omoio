@@ -1,9 +1,9 @@
 //! Pictures of the Skylanders figures for the portal menu, read out of the
 //! user's own copy of the game. The reading is done by a separate program,
 //! omoio-portraits, kept in its own repository so that the game-format
-//! readers it needs don't live in Omoio. Omoio downloads it only when the
-//! user asks for the pictures, and checks it against the fingerprint below
-//! every time before it runs, so nothing else can stand in for it.
+//! readers it needs don't live in Omoio. Windows downloads it on demand.
+//! On Linux and macOS the user can build a pinned revision with
+//! scripts/install-portraits.sh. Both paths check the binary before use.
 //!
 //! A Wii U or Wii disc image is encrypted, so for one Omoio has the emulator
 //! make a copy it can read (Cemu a .wua, Dolphin's own DolphinTool the
@@ -38,8 +38,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Mutex;
 use tauri::{AppHandle, Emitter, Manager};
 
+#[cfg(any(windows, test))]
 const READER_URL: &str = "https://github.com/Bertrram/omoio-portraits/releases/download/v0.6.0/omoio-portraits.exe";
+#[cfg(windows)]
 const READER_SHA256: &str = "50bfe6cf33dfafbd9cf2d0a62033628e00398828d1a32903c907629acb1fc5fe";
+#[cfg(windows)]
 const READER: &str = "omoio-portraits.exe";
 /// Whether the reader at `READER_URL` writes each Skylander's upgrades too
 /// (upgrades.rs) and takes the language for them. v0.5.0 is the first that
@@ -167,11 +170,73 @@ fn fingerprint(bytes: &[u8]) -> String {
     Sha256::digest(bytes).iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The reader, downloaded the first time and checked every time.
-async fn reader(app: &AppHandle) -> Result<PathBuf, String> {
-    if !cfg!(windows) {
-        return Err("The Skylanders picture reader currently has a Windows build only.".into());
+/// Only use the private installation. Never search game folders or PATH.
+/// The local checksum detects a changed or incomplete build, not its origin.
+#[cfg(unix)]
+fn native_reader(root: &Path) -> Option<PathBuf> {
+    use std::os::unix::fs::MetadataExt;
+    let dir = root.join("tools/portraits-v0.6.0");
+    let path = dir.join("omoio-portraits");
+    let sum = dir.join("sha256");
+    for item in [&root.join("tools"), &dir, &path, &sum] {
+        let meta = item.symlink_metadata().ok()?;
+        // SAFETY: geteuid has no preconditions.
+        if meta.uid() != unsafe { libc::geteuid() } || meta.mode() & 0o022 != 0 { return None; }
+        if item == &path {
+            if !meta.is_file() || meta.mode() & 0o100 == 0 || meta.len() > 64 * 1024 * 1024 { return None; }
+        } else if item == &sum {
+            if !meta.is_file() || meta.len() > 66 { return None; }
+        } else if !meta.is_dir() {
+            return None;
+        }
     }
+    let digest = std::fs::read_to_string(sum).ok()?;
+    (fingerprint(&std::fs::read(&path).ok()?) == digest.trim()).then_some(path)
+}
+
+#[cfg(unix)]
+pub fn available(app: &AppHandle) -> bool {
+    local_dir(app).is_ok_and(|root| native_reader(&root).is_some())
+}
+
+#[cfg(windows)]
+pub fn available(_: &AppHandle) -> bool { true }
+
+#[cfg(unix)]
+async fn reader(app: &AppHandle) -> Result<PathBuf, String> {
+    native_reader(&local_dir(app)?).ok_or_else(|| "Install the optional picture reader to see hat pictures and bonuses.".into())
+}
+
+#[cfg(all(test, unix))]
+#[test]
+fn the_optional_reader_requires_the_installed_executable_and_its_checksum() {
+    use std::os::unix::fs::{symlink, PermissionsExt};
+    let temp = std::env::temp_dir().join(format!("omoio-portraits-check-{}", std::process::id()));
+    let dir = temp.join("tools/portraits-v0.6.0");
+    let path = dir.join("omoio-portraits");
+    std::fs::create_dir_all(&dir).unwrap();
+    for folder in [&temp.join("tools"), &dir] {
+        std::fs::set_permissions(folder, std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(native_reader(&temp), None);
+    std::fs::write(&path, b"example").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o700)).unwrap();
+    assert_eq!(native_reader(&temp), None);
+    let sum = dir.join("sha256");
+    std::fs::write(&sum, fingerprint(b"example")).unwrap();
+    std::fs::set_permissions(&sum, std::fs::Permissions::from_mode(0o600)).unwrap();
+    assert_eq!(native_reader(&temp), Some(path.clone()));
+    std::fs::write(&path, b"changed").unwrap();
+    assert_eq!(native_reader(&temp), None);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::write(dir.join("other"), b"example").unwrap();
+    symlink(dir.join("other"), &path).unwrap();
+    assert_eq!(native_reader(&temp), None);
+    std::fs::remove_dir_all(&temp).unwrap();
+}
+
+#[cfg(windows)]
+async fn reader(app: &AppHandle) -> Result<PathBuf, String> {
     let path = app
         .path()
         .local_data_dir()

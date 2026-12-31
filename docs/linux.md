@@ -41,7 +41,7 @@ Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only
 
 - **Skylanders → Hats** shows names, hats worn by figures and collection
   progress from supported Trap Team and Wii Spyro's Adventure saves.
-  Automatic picture and bonus extraction still needs the Windows helper.
+  Pictures and bonuses use the [optional reader](#optional-picture-reader).
 - Cemu can use motion sensors on supported SDL controllers. For games such
   as Giants, a controller without a gyroscope can tilt with the right stick.
   Global mouse tilt is unavailable. Omoio also maps older Logitech Dual
@@ -59,6 +59,21 @@ Skylanders Portal** in Dolphin; Omoio's automated portal overlay is Windows-only
   *pavucontrol*, GNOME Sound or KDE Audio.
 - Save backups keep the newest ten copies plus the last copy from each of
   the four most recent days played. Reconnected drives are checked again.
+
+### Optional picture reader
+
+Hat tracking works without this step. To read pictures and bonuses from
+your own games, install Rust with Cargo and a C compiler, then run
+`sh scripts/install-portraits.sh` from the fork's source directory as your
+regular user. Restart Omoio and open **Skylanders → Hats**. Omoio reads
+supported games automatically and asks before making a temporary copy.
+
+The [installer](../scripts/install-portraits.sh) builds the pinned
+[omoio-portraits 0.6.0 source](https://github.com/Bertrram/omoio-portraits/tree/360c0e3fd0222ef2d5d196d216e6d6222196800d)
+and stores the executable and its checksum under `tools/portraits-v0.6.0`
+in Omoio's data directory. No reader or game pictures are bundled.
+Use a Wii U game folder or Cemu .wua, a decrypted PS3 game, or an unpacked
+Wii game. Wii disc images also need a working DolphinTool installation.
 
 ## Omoio 0.6.0
 

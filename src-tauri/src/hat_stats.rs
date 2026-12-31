@@ -118,6 +118,7 @@ struct Listed {
 /// Every hat Omoio has read, for the Skylanders page.
 #[derive(Debug, PartialEq, Serialize)]
 pub struct Overview {
+    can_read: bool,
     hats: Vec<Listed>,
     /// The names of all Omoio knows, for one collected and not read.
     names: BTreeMap<u16, &'static str>,
@@ -307,7 +308,7 @@ pub fn overview(data: &Path, can_read: bool) -> Overview {
     let wanted = |game: &library::Game| known(game).filter(|&which| had.is_none_or(|had| which > had));
     let has = |folder: &Path| read(folder).is_some() && folder.join(PICTURES).is_dir();
     let (read_from, locked) = if can_read { upgrades::sources(data, &library, None, wanted, has) } else { Default::default() };
-    Overview { hats: hats.listed(), names: hats::all().collect(), read_from, locked }
+    Overview { can_read, hats: hats.listed(), names: hats::all().collect(), read_from, locked }
 }
 
 #[cfg(test)]

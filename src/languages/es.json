@@ -4041,11 +4041,11 @@
   "Check the output volume and speakers": "Comprueba el volumen y los altavoces",
   "Check the selected speakers or headphones and their volume.": "Comprueba los altavoces o auriculares seleccionados y su volumen.",
   "Turn on Bluetooth or connect a Bluetooth adapter before playing.": "Activa el Bluetooth o conecta un adaptador Bluetooth antes de jugar.",
-  "Hat pictures need the Windows extractor. Collection progress comes from your saves and figures.": "Las imágenes de los sombreros requieren el extractor de Windows. Tus partidas guardadas y figuras indican qué sombreros has conseguido.",
   "Couldn't change the game volume.": "No se ha podido cambiar el volumen del juego.",
   "Open Sound in your system settings.": "Abre Sonido en los ajustes del sistema.",
   "Open sound settings": "Abrir ajustes de sonido",
   "Output volume": "Volumen de salida",
   "Switch between a controller and the keyboard while playing as a guest. Keep the guest window in focus.": "Cambia entre el mando y el teclado al jugar como invitado. Mantén activa la ventana de invitado.",
-  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Elige «¿Sin sonido?» en la página del juego para comprobar el volumen y abrir los ajustes de sonido."
+  "Choose \"No sound?\" on a game’s page to check the output volume and open sound settings.": "Elige «¿Sin sonido?» en la página del juego para comprobar el volumen y abrir los ajustes de sonido.",
+  "Install the optional picture reader to see hat pictures and bonuses.": "Instala el lector de imágenes opcional para ver los sombreros y sus bonificaciones."
 }
